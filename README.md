@@ -13,3 +13,16 @@ python3 board/jlcpcb/generate_cpl.py
 ```
 
 Upload `board/jlcpcb/Carrier-BOM.csv` and the generated `board/jlcpcb/Carrier-CPL.csv` with Gerbers exported from the same board revision. Save fabrication exports under `board/production/`.
+
+## Build the BIOS and FPGA
+
+`rtl/` contains the 486 Wishbone design. `firmware/seabios/` contains SeaBIOS and SeaVGABIOS, with the board configuration in `firmware/seabios.config`.
+
+Clone with `git clone --recurse-submodules <repo-url>`. In an existing checkout, run `git submodule update --init --recursive` to fetch the pinned UberDDR3 source.
+
+The build uses GNU Make with grouped target support, an x86-targeting GCC and GNU binutils, and Python 3. The bitstream also requires Vivado with Kintex-7 support and a license for the `xc7k325tffg676-1`.
+
+- `make -j24 bios` produces `build/bios/boot.mem` and `build/bios/vga.mem`.
+- `make -j24 bitstream` builds both BIOS images and the FPGA bitstream for FP-486. Set `VIVADO` to the executable path if Vivado is outside `PATH`.
+
+The Pico link is pending, so the FPGA's COM1 and keyboard controller have no external connection yet.

@@ -1,0 +1,382 @@
+module qmtech_486 #(
+    parameter int WB_HZ = 100_000_000,
+    parameter int CPU_DIV = 3,
+    parameter int MMCM_INPUT_DIV = 1,
+    parameter int MMCM_FEEDBACK_EIGHTHS = 32,
+    parameter int MMCM_OUTPUT_DIV = 8,
+    parameter bit REGISTER_CPU_INPUTS = 1'b0,
+    parameter bit CPU_HALF_SHIFT = 1'b0,
+    parameter int WRITE_PHASE = 0,
+    parameter int REPLY_PHASE = 1,
+    parameter bit FAST_KEN = 1'b1,
+    parameter bit KEN_EXTRA_CYCLE = 1'b1,
+    parameter int DDR3_PERIOD_PS = 2500,
+    parameter int RAM_CACHE_LINES = 16384,
+    parameter int RAM_CACHE_WAYS = 2,
+    parameter bit RAM_COMBINE_WRITES = 1'b1,
+    parameter bit HDMI_INVERT = 1'b0
+) (
+    input  wire        clk50,
+    output wire [2:0]  hdmi_p, hdmi_n,
+    output wire        hdmi_clk_p, hdmi_clk_n,
+    output wire        sd_clk,
+    inout  wire        sd_cmd, sd_dat0,
+    output wire [1:0]  led_n,
+    output wire        cpu_clk,
+    inout  wire [31:2] cpu_addr,
+    input  wire [3:0]  cpu_be_n,
+    inout  wire [31:0] cpu_data,
+    input  wire        cpu_ads_n, cpu_mem, cpu_dc, cpu_write, cpu_blast_n, cpu_lock_n, cpu_cache_n, cpu_hlda,
+    input  wire        cpu_hitm_n,
+    output wire        cpu_rdy_n, cpu_brdy_n, cpu_reset, cpu_ken_n,
+    output wire        cpu_intr, cpu_hold, cpu_a20m_n, cpu_ignne_n,
+    output wire        cpu_eads_n, cpu_flush_n, cpu_inv,
+    output wire        cpu_wb_wt,
+    output wire        ddr3_ck_p, ddr3_ck_n,
+    output wire        ddr3_reset_n, ddr3_cke, ddr3_odt,
+    output wire        ddr3_ras_n, ddr3_cas_n, ddr3_we_n,
+    output wire [13:0] ddr3_addr,
+    output wire [2:0]  ddr3_ba,
+    output wire [1:0]  ddr3_dm,
+    inout  wire [1:0]  ddr3_dqs_p, ddr3_dqs_n,
+    inout  wire [15:0] ddr3_dq
+);
+    import memory_map_pkg::*;
+    localparam bit DDR3_ENABLED = DDR3_PERIOD_PS != 0;
+    // Posting is useful when the normal Wishbone reply misses the two-clock slot.
+    localparam bit POST_MEMORY_WRITES = RAM_COMBINE_WRITES && !CPU_HALF_SHIFT && !REGISTER_CPU_INPUTS &&
+                                        (WRITE_PHASE == 0 || WRITE_PHASE >= REPLY_PHASE);
+
+    wire wb_clk, ddr_clk, ref_clk, clock_ready, kbd_restart;
+    wire latch_cpu_inputs, sample_address, sample_write, launch_reply, complete_reply;
+    qmtech_clocks #(
+        .WB_HZ(WB_HZ), .CPU_DIV(CPU_DIV), .MMCM_INPUT_DIV(MMCM_INPUT_DIV),
+        .MMCM_FEEDBACK_EIGHTHS(MMCM_FEEDBACK_EIGHTHS), .MMCM_OUTPUT_DIV(MMCM_OUTPUT_DIV),
+        .DDR3_ENABLED(DDR3_ENABLED), .REGISTER_CPU_INPUTS(REGISTER_CPU_INPUTS),
+        .CPU_HALF_SHIFT(CPU_HALF_SHIFT),
+        .WRITE_PHASE(WRITE_PHASE), .REPLY_PHASE(REPLY_PHASE)
+    ) clocks (
+        .clk50, .restart_cpu(kbd_restart), .wb_clk, .ddr_clk, .ref_clk, .clock_ready, .cpu_clk, .cpu_reset,
+        .latch_cpu_inputs, .sample_address, .sample_write, .launch_reply, .complete_reply
+    );
+
+    // CPU pin wiring and the two Wishbone master ports.
+    // The bridge handles A20 masking. Legacy x87 signaling is pending.
+    assign {cpu_a20m_n, cpu_ignne_n} = '1;
+    wire cpu_data_oe, cpu_addr_oe;
+    wire [31:0] cpu_data_out;
+    wire [31:4] cpu_snoop_addr;
+    assign cpu_data = cpu_data_oe ? cpu_data_out : 32'bz;
+    assign cpu_addr[31:4] = cpu_addr_oe ? cpu_snoop_addr : 28'bz;
+
+    wire [31:2] pin_addr;
+    wire [3:0] pin_be_n;
+    wire [31:0] pin_data;
+    wire pin_ads_n, pin_mem, pin_dc, pin_write, pin_blast_n, pin_lock_n, pin_cache_n, pin_hlda, pin_hitm_n;
+    wire pin_update = REGISTER_CPU_INPUTS ? launch_reply : complete_reply;
+    wire beat_burst;
+    // At 40 MHz the input flops capture the old bus value at the CPU edge.
+    // The bridge then has a full fabric tick for request decode.
+    if (REGISTER_CPU_INPUTS) begin : latch_bus
+        (* IOB = "TRUE" *) logic [74:0] pins;
+        always_ff @(posedge wb_clk)
+            if (latch_cpu_inputs)
+                pins <= {cpu_addr, cpu_be_n, cpu_data, cpu_ads_n, cpu_mem, cpu_dc,
+                         cpu_write, cpu_blast_n, cpu_lock_n, cpu_cache_n, cpu_hlda, cpu_hitm_n};
+        assign {pin_addr, pin_be_n, pin_data, pin_ads_n, pin_mem, pin_dc,
+                pin_write, pin_blast_n, pin_lock_n, pin_cache_n, pin_hlda, pin_hitm_n} = pins;
+    end else begin : direct_bus
+        assign {pin_addr, pin_be_n, pin_data, pin_ads_n, pin_mem, pin_dc,
+                pin_write, pin_blast_n, pin_lock_n, pin_cache_n, pin_hlda, pin_hitm_n} =
+               {cpu_addr, cpu_be_n, cpu_data, cpu_ads_n, cpu_mem, cpu_dc,
+                 cpu_write, cpu_blast_n, cpu_lock_n, cpu_cache_n, cpu_hlda, cpu_hitm_n};
+    end
+
+    wire mem_cyc, mem_stb, mem_lock, mem_we, mem_ack, mem_stall;
+    wire [31:2] mem_addr;
+    wire [3:0] mem_sel;
+    wire [31:0] mem_wdata, mem_rdata;
+    wire io_cyc, io_stb, io_we, io_ack, io_stall;
+    wire [15:2] io_addr;
+    wire [3:0] io_sel;
+    wire [31:0] io_wdata, io_rdata;
+    wire cycle_start, beat_done, cycle_done;
+    wire read_wait_slot, read_reply_held, post_wait_slot;
+    wire inta_start, inta_first, inta_second, irq_pending;
+    wire [7:0] irq_vector;
+    wire a20_enabled, a20_disabling, flush_done;
+    typedef enum logic [1:0] {A20_ON, A20_FLUSH_PULSE, A20_FLUSH_WAIT, A20_OFF} a20_state_t;
+    a20_state_t a20_state = A20_ON;
+    wire a20_mapped = a20_enabled || a20_state != A20_OFF;
+    wire [31:2] bus_addr = {pin_addr[31:21], pin_addr[20] && (a20_mapped || !pin_mem), pin_addr[19:2]};
+    wire cpu_addr_in_ram = ram_address(bus_addr, DDR3_ENABLED);
+    wire cpu_addr_in_video = DDR3_ENABLED && (vga_address(bus_addr) || vesa_linear_address(bus_addr));
+    wire flush_pending = a20_state == A20_ON && !a20_enabled;
+    wire flushing = a20_state == A20_FLUSH_PULSE;
+    // Release the I/O reply after the pulse so the CPU can write back dirty
+    // lines under the old mapping before it acknowledges the flush.
+    always_ff @(posedge wb_clk) begin
+        if (cpu_reset)
+            a20_state <= A20_ON;
+        else
+            case (a20_state)
+                A20_ON: if (pin_update && flush_pending) a20_state <= A20_FLUSH_PULSE;
+                A20_FLUSH_PULSE: if (pin_update) a20_state <= A20_FLUSH_WAIT;
+                A20_FLUSH_WAIT: if (flush_done) a20_state <= A20_OFF;
+                A20_OFF: if (a20_enabled) a20_state <= A20_ON;
+            endcase
+    end
+    assign cpu_flush_n = !flushing;
+
+    wire dma_snoop_req, dma_snoop_grant;
+    wire dma_we;
+    wire [23:0] dma_mem_addr;
+    cpu486_wishbone #(.REGISTER_CPU_INPUTS(REGISTER_CPU_INPUTS), .FAST_KEN(FAST_KEN), .KEN_EXTRA_CYCLE(KEN_EXTRA_CYCLE)) bridge (
+        .clk(wb_clk), .reset(cpu_reset), .memory_reset(!clock_ready),
+        .sample_address, .sample_write, .launch_reply, .complete_reply,
+        .pin_update, .cpu_ads_n(pin_ads_n), .cpu_mem(pin_mem), .cpu_dc(pin_dc),
+        .cpu_write(pin_write), .cpu_blast_n(pin_blast_n), .cpu_lock_n(pin_lock_n),
+        .cpu_cache_n(pin_cache_n), .cpu_addr(bus_addr), .cpu_be_n(pin_be_n), .cpu_data_in(pin_data),
+        .force_read_burst(boot_address(bus_addr)),
+        .memory_cacheable(a20_enabled && (cpu_addr_in_ram || bus_addr[31:4] == BOOT_CACHE_LINE)),
+        .memory_writeback(!DDR3_ENABLED || cpu_addr_in_ram),
+        .post_memory_write(POST_MEMORY_WRITES && pin_mem && (cpu_addr_in_ram || cpu_addr_in_video)),
+        .cpu_rdy_n, .cpu_brdy_n, .cpu_ken_n, .cpu_wb_wt, .cpu_data_oe, .cpu_data_out,
+        .cpu_hlda(pin_hlda), .cpu_hold, .cpu_eads_n, .cpu_inv, .cpu_addr_oe, .cpu_snoop_addr,
+        .cpu_hitm_n(pin_hitm_n), .dma_snoop_req, .dma_snoop_write(dma_we),
+        .dma_snoop_addr(dma_mem_addr[23:4]), .dma_snoop_grant,
+        .irq(irq_pending), .irq_vector, .cpu_intr, .inta_start, .inta_first, .inta_second,
+        .mem_cyc, .mem_stb, .mem_lock, .mem_we, .mem_addr, .mem_sel, .mem_wdata, .mem_rdata,
+        .mem_stall, .mem_ack,
+        .io_cyc, .io_stb, .io_we, .io_addr, .io_sel, .io_wdata, .io_rdata, .io_stall, .io_ack,
+        .trace_hold(1'b0), .hold_reply(a20_disabling || flush_pending || flushing),
+        .cycle_start, .cycle_pending(), .beat_done, .cycle_done, .lock_released(), .flush_done,
+        .beat_burst, .read_wait_slot, .read_reply_held, .post_wait_slot
+    );
+
+    // Memory slaves.
+    wire bram_cyc, ram_cyc, bram_ack, ram_ack, ram_stall;
+    wire [31:0] bram_rdata, ram_rdata;
+    wire ram_slave_cyc, ram_slave_stb, ram_slave_we, ram_slave_lock, ram_slave_stall, ram_slave_ack;
+    wire [27:2] ram_slave_addr;
+    wire [3:0] ram_slave_sel;
+    wire dma_req, dma_busy, dma_mem_ack;
+    wire [7:0] dma_write_data;
+    wire [31:0] ram_slave_wdata;
+    wire [31:0] dma_mem_rdata;
+    wire vga_mem_cyc, vga_mem_ack, vga_mem_stall, vga_rom_cyc, vga_rom_ack;
+    wire [31:0] vga_mem_rdata, vga_rom_rdata;
+    wire video_cyc, video_stb, video_we, video_stall, video_ack;
+    wire [27:4] video_addr;
+    wire [15:0] video_sel;
+    wire [127:0] video_wdata, video_rdata;
+    wire ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write;
+    wire [1:0] ddr_id, ddr_ack_id;
+    wire perf_hit, perf_fill, perf_read_drain, perf_write_drain;
+    wb_mem_decode #(.DDR3_ENABLED(DDR3_ENABLED)) memory_bus (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(mem_cyc), .stb(mem_stb), .addr(mem_addr),
+        .bram_cyc, .ram_cyc, .bram_ack, .ram_ack, .ram_stall, .bram_rdata, .ram_rdata,
+        .vga_cyc(vga_mem_cyc), .vga_ack(vga_mem_ack), .vga_stall(vga_mem_stall), .vga_rdata(vga_mem_rdata),
+        .vga_rom_cyc, .vga_rom_ack, .vga_rom_rdata,
+        .ack(mem_ack), .stall(mem_stall), .rdata(mem_rdata)
+    );
+    boot_bram firmware (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(bram_cyc), .stb(mem_stb),
+        .we(mem_we), .addr(mem_addr[15:2]), .sel(mem_sel), .wdata(mem_wdata),
+        .rdata(bram_rdata), .ack(bram_ack)
+    );
+    if (DDR3_ENABLED) begin : video_firmware
+        boot_bram #(.INIT_FILE("vga.mem")) rom (
+            .clk(wb_clk), .reset(cpu_reset), .cyc(vga_rom_cyc), .stb(mem_stb),
+            .we(mem_we), .addr(mem_addr[15:2]), .sel(mem_sel), .wdata(mem_wdata),
+            .rdata(vga_rom_rdata), .ack(vga_rom_ack)
+        );
+    end else begin : no_video_firmware
+        assign {vga_rom_ack, vga_rom_rdata} = '0;
+    end
+
+    wb_ram_arbiter #(.DDR3_ENABLED(DDR3_ENABLED)) ram_access (
+        .clk(wb_clk), .reset(cpu_reset),
+        .cpu_cyc(ram_cyc), .cpu_stb(mem_stb), .cpu_we(mem_we), .cpu_lock(mem_lock),
+        .cpu_addr(mem_addr[27:2]), .cpu_sel(mem_sel), .cpu_wdata(mem_wdata), .cpu_stall(ram_stall), .cpu_ack(ram_ack),
+        .dma_req, .dma_we, .dma_addr(dma_mem_addr), .dma_wdata(dma_write_data),
+        .dma_snoop_req, .dma_snoop_grant, .dma_busy, .dma_ack(dma_mem_ack), .dma_rdata(dma_mem_rdata),
+        .ram_cyc(ram_slave_cyc), .ram_stb(ram_slave_stb), .ram_we(ram_slave_we), .ram_lock(ram_slave_lock),
+        .ram_addr(ram_slave_addr), .ram_sel(ram_slave_sel), .ram_wdata(ram_slave_wdata), .ram_stall(ram_slave_stall),
+        .ram_ack(ram_slave_ack), .ram_rdata
+    );
+
+    ddr3_ram #(
+        .DDR3_PERIOD_PS(DDR3_PERIOD_PS), .RAM_CACHE_LINES(RAM_CACHE_LINES), .RAM_CACHE_WAYS(RAM_CACHE_WAYS),
+        .RAM_COMBINE_WRITES(RAM_COMBINE_WRITES),
+        .REGISTER_REPLY(REGISTER_CPU_INPUTS || (CPU_HALF_SHIFT && REPLY_PHASE == 1))
+    ) ram (
+        .wb_clk, .ddr_clk, .ref_clk, .clock_ready,
+        .cyc(ram_slave_cyc), .stb(ram_slave_stb), .we(ram_slave_we), .lock(ram_slave_lock),
+        .addr(ram_slave_addr), .sel(ram_slave_sel), .wdata(ram_slave_wdata),
+        .stall(ram_slave_stall), .ack(ram_slave_ack), .rdata(ram_rdata),
+        .video_cyc, .video_stb, .video_we, .video_addr, .video_sel, .video_wdata,
+        .video_stall, .video_ack, .video_rdata,
+        .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_id, .ddr_ack_id,
+        .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,
+        .ddr3_ck_p, .ddr3_ck_n, .ddr3_reset_n, .ddr3_cke, .ddr3_odt,
+        .ddr3_ras_n, .ddr3_cas_n, .ddr3_we_n, .ddr3_addr, .ddr3_ba, .ddr3_dm,
+        .ddr3_dqs_p, .ddr3_dqs_n, .ddr3_dq
+    );
+
+    // I/O slaves.
+    wire com_cyc, com_baud_port, pic_cyc, com_ack, pic_ack, com_irq;
+    wire pit_cyc, pit_system_port, pit_ack, pit_irq, speaker;
+    wire rtc_cyc, rtc_ack, rtc_irq;
+    wire dma_cyc, dma_page_port, dma_ack;
+    wire [31:0] dma_rdata;
+    wire mixer_cyc, mixer_ack, pcm_filter_bypass, pcm_stereo;
+    wire [31:0] mixer_rdata;
+    wire opl_cyc, opl_ack;
+    wire [31:0] opl_rdata;
+    wire dsp_cyc, dsp_ack, dsp_irq, dma_dreq, dma_dack;
+    wire [31:0] dsp_rdata;
+    wire [7:0] dma_data;
+    wire [5:0] master_volume, fm_volume, pcm_volume;
+    wire kbd_cyc, kbd_ack, kbd_irq, fast_a20_port;
+    wire sd_cyc, sd_ack;
+    wire perf_cyc, perf_ack;
+    wire [1:0] led_cyc, led_ack;
+    wire [31:0] com_rdata, pic_rdata, pit_rdata, rtc_rdata, kbd_rdata, sd_rdata, perf_rdata;
+    wire [7:0] led_brightness [0:1];
+    wire vga_io_cyc, vga_io_ack, vga_io_stall, vga_underrun, vga_frame_visible, vga_timing_port, vesa_port;
+    wire [31:0] vga_io_rdata;
+    wb_io_decode #(.VGA_ENABLED(DDR3_ENABLED)) io_bus (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb), .addr(io_addr), .sel(io_sel),
+        .com_cyc, .com_baud_port, .pic_cyc, .pit_cyc, .pit_system_port, .rtc_cyc,
+        .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc, .led_cyc,
+        .com_ack, .pic_ack, .pit_ack, .rtc_ack, .kbd_ack, .sd_ack, .perf_ack, .led_ack,
+        .com_rdata, .pic_rdata, .pit_rdata, .rtc_rdata, .kbd_rdata, .sd_rdata, .perf_rdata, .led_brightness,
+        .vga_cyc(vga_io_cyc), .vga_ack(vga_io_ack), .vga_rdata(vga_io_rdata),
+        .vga_stall(vga_io_stall), .vga_underrun, .vga_frame_visible,
+        .vga_timing_port, .vesa_port,
+        .dma_cyc, .dma_page_port, .dma_ack, .dma_busy, .dma_rdata,
+        .mixer_cyc, .mixer_ack, .mixer_rdata,
+        .opl_cyc, .opl_ack, .opl_rdata,
+        .dsp_cyc, .dsp_ack, .dsp_rdata,
+        .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
+    );
+
+    sbpro_mixer mixer (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(mixer_cyc), .stb(io_stb), .we(io_we),
+        .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(mixer_ack), .rdata(mixer_rdata),
+        .master_volume, .fm_volume, .pcm_volume, .pcm_stereo, .pcm_filter_bypass
+    );
+
+    if (DDR3_ENABLED) begin : video
+        wire pixel_clk, opl_clk, fm_valid;
+        wire signed [15:0] fm_pcm [1:0];
+        wire [15:0] dsp_pcm;
+        sbpro_dsp #(.WB_HZ(WB_HZ)) dsp (
+            .clk(wb_clk), .reset(cpu_reset), .cyc(dsp_cyc), .stb(io_stb), .we(io_we),
+            .addr(io_addr[3:2]), .sel(io_sel), .wdata(io_wdata), .ack(dsp_ack), .rdata(dsp_rdata),
+            // The board has no analog ADC. An idle unsigned input is midscale.
+            .stereo(pcm_stereo), .irq(dsp_irq), .dreq(dma_dreq), .dack(dma_dack), .dma_data,
+            .adc_sample(8'h80), .dma_write_data, .pcm(dsp_pcm)
+        );
+        wire opl_legacy_alias = {io_addr, 2'b00} == 16'h0228;
+        sbpro_fm #(.WB_HZ(WB_HZ)) fm (
+            .clk(wb_clk), .reset(cpu_reset), .opl_clk, .pixel_clk,
+            .cyc(opl_cyc), .stb(io_stb), .we(io_we),
+            .sel(opl_legacy_alias ? {2'b00, io_sel[1:0]} : io_sel), .wdata(io_wdata),
+            .ack(opl_ack), .rdata(opl_rdata), .sample_valid(fm_valid), .sample_pcm(fm_pcm)
+        );
+
+        vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(RAM_COMBINE_WRITES),
+                      .HDMI_INVERT(HDMI_INVERT)) device (
+            .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .speaker,
+            .master_volume, .fm_volume, .pcm_volume, .pcm_filter_bypass,
+            .pixel_clk, .opl_clk, .fm_valid, .fm_pcm, .dsp_pcm,
+            .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
+            .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
+            .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
+            .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_lock, .mem_linear(vesa_linear_address(mem_addr)),
+            .mem_addr(mem_addr[22:2]), .mem_sel, .mem_wdata,
+            .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
+            .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
+            .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
+            .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun), .frame_visible(vga_frame_visible),
+            .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
+        );
+    end else begin : no_video
+        assign {dsp_ack, dsp_rdata, dsp_irq, dma_dreq, dma_write_data} = '0;
+        assign {opl_ack, opl_rdata, vga_io_ack, vga_io_stall, vga_io_rdata, vga_mem_ack, vga_mem_stall, vga_mem_rdata, vga_underrun, vga_frame_visible,
+                video_cyc, video_stb, video_we, video_addr, video_sel, video_wdata} = '0;
+        for (genvar lane = 0; lane < 3; lane++) begin : tmds_idle
+            OBUFDS #(.IOSTANDARD("TMDS_33")) idle (.I(1'b0), .O(hdmi_p[lane]), .OB(hdmi_n[lane]));
+        end
+        OBUFDS #(.IOSTANDARD("TMDS_33")) idle_clock (.I(1'b0), .O(hdmi_clk_p), .OB(hdmi_clk_n));
+    end
+
+    ram_counters #(.WB_HZ(WB_HZ), .CPU_DIV(CPU_DIV)) memory_counters (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(perf_cyc), .stb(io_stb), .we(io_we),
+        .addr(io_addr[6:2]), .start(io_wdata[0]), .ack(perf_ack), .rdata(perf_rdata),
+        .cpu_tick(sample_address), .cycle_start, .beat_done, .cycle_done, .brdy(REGISTER_CPU_INPUTS ? beat_burst : !cpu_brdy_n),
+        .ram_data(pin_mem && pin_dc && cpu_addr_in_ram), .cpu_write(pin_write),
+        .read_wait_slot, .read_reply_held, .post_wait_slot,
+        .ram_stalled(ram_cyc && mem_stb && ram_stall), .ram_we(mem_we),
+        .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,
+        .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_id, .ddr_ack_id
+    );
+    sd_disk #(.WB_HZ(WB_HZ)) storage (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(sd_cyc), .stb(io_stb), .we(io_we),
+        .addr(io_addr[4:2]), .sel(io_sel), .wdata(io_wdata), .ack(sd_ack), .rdata(sd_rdata),
+        .sd_clk, .sd_cmd, .sd_dat0
+    );
+    uart16550 #(.WB_HZ(WB_HZ)) com1 (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(com_cyc), .stb(io_stb), .we(io_we),
+        .addr_high(io_addr[2]), .baud_port(com_baud_port), .sel(io_sel),
+        .wdata(io_wdata), .ack(com_ack), .rdata(com_rdata),
+        .rx(1'b1), .tx(), .irq(com_irq)
+    );
+    dual_pic interrupt_controller (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
+        .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),
+        .irq_inputs({7'b0, rtc_irq, 2'b0, dsp_irq, com_irq, 2'b0, kbd_irq, pit_irq}),
+        .inta_start, .inta_second, .irq(irq_pending), .irq_vector
+    );
+
+    i8042 #(.WB_HZ(WB_HZ)) keyboard (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(kbd_cyc), .stb(io_stb), .we(io_we),
+        .command_port(io_addr[2]), .fast_a20_port,
+        .wdata(fast_a20_port ? io_wdata[23:16] : io_wdata[7:0]), .ack(kbd_ack), .rdata(kbd_rdata),
+        .ps2_clock(1'b1), .ps2_data(1'b1), .clock_low(), .data_low(),
+        .irq(kbd_irq), .a20_enabled, .a20_disabling, .restart(kbd_restart)
+    );
+    pit8254 #(.WB_HZ(WB_HZ)) timer (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(pit_cyc), .stb(io_stb), .we(io_we),
+        .system_port(pit_system_port),
+        .sel(io_sel), .wdata(io_wdata), .ack(pit_ack), .rdata(pit_rdata), .irq(pit_irq), .speaker
+    );
+    pc_rtc #(.WB_HZ(WB_HZ)) real_time_clock (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(rtc_cyc), .stb(io_stb), .we(io_we),
+        .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(rtc_ack), .rdata(rtc_rdata), .irq(rtc_irq)
+    );
+    isa_dma dma_controller (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(dma_cyc), .stb(io_stb), .we(io_we),
+        .page_port(dma_page_port), .addr(io_addr[3:2]), .sel(io_sel), .wdata(io_wdata), .ack(dma_ack), .rdata(dma_rdata),
+        .dreq(dma_dreq), .dack(dma_dack), .terminal(), .data(dma_data),
+        .mem_req(dma_req), .mem_we(dma_we), .mem_addr(dma_mem_addr),
+        .mem_busy(dma_busy), .mem_ack(dma_mem_ack), .mem_rdata(dma_mem_rdata)
+    );
+
+    localparam int PWM_COUNTER_BITS = WB_HZ >= 75_000_000 ? 17 : 16;
+    logic [PWM_COUNTER_BITS-1:0] pwm_counter = '0;
+    always_ff @(posedge wb_clk)
+        pwm_counter <= pwm_counter + 1'b1;
+
+    for (genvar led = 0; led < 2; led++) begin : indicators
+        wire pwm;
+        led_pwm controller (
+            .clk(wb_clk), .reset(cpu_reset), .cyc(led_cyc[led]), .stb(io_stb), .we(io_we),
+            .wdata(io_wdata[7:0]), .phase(pwm_counter[PWM_COUNTER_BITS-1 -: 12]),
+            .rdata(led_brightness[led]), .ack(led_ack[led]), .pwm
+        );
+        assign led_n[led] = !pwm;
+    end
+endmodule

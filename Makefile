@@ -1,0 +1,62 @@
+VIVADO ?= vivado
+UBERDDR3_DIR ?= UberDDR3
+WB_MHZ ?= 100
+ifeq ($(WB_MHZ),120)
+CPU_DIV ?= 3
+ALLOW_OVERCLOCK ?= $(if $(filter 3,$(CPU_DIV)),1,0)
+RAM_CACHE ?= combine
+else
+CPU_DIV ?= $(if $(filter 100,$(WB_MHZ)),3,6)
+RAM_CACHE ?= assoc
+endif
+ALLOW_OVERCLOCK ?= 0
+BITSTREAM := build/wb-$(WB_MHZ)-div-$(CPU_DIV)$(if $(filter 1,$(ALLOW_OVERCLOCK)),-oc)-cache-$(RAM_CACHE)/qmtech_486.bit
+OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
+RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
+RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
+	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv cpu/cpu486_wishbone.sv \
+	memory/boot_bram.sv memory/ddr3_ram.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
+	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv \
+	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
+	io/sbpro_mixer.sv io/sbpro_fm.sv io/sbpro_dsp.sv \
+	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
+	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv \
+	debug/ram_counters.sv)
+RTL += $(wildcard rtl/video/hdmi/*.sv) rtl/video/vga_types.sv \
+       rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_memory.sv rtl/video/vga_scanout.sv \
+       rtl/video/vga_display.sv
+DDR3_RTL := $(addprefix $(UBERDDR3_DIR)/rtl/,ddr3_top.v ddr3_controller.v ddr3_phy.v)
+SEABIOS := firmware/seabios
+SEABIOS_OUT := $(abspath build/seabios)
+BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
+
+.PHONY: all bios bitstream
+
+all: bios
+
+bios: $(BOOT_MEM)
+
+bitstream: $(BITSTREAM)
+
+$(SEABIOS_OUT)/.config: firmware/seabios.config $(SEABIOS)/src/Kconfig $(SEABIOS)/vgasrc/Kconfig
+	mkdir -p $(@D)
+	cp $< $@
+	$(MAKE) -C $(SEABIOS) OUT=$(SEABIOS_OUT)/ KCONFIG_CONFIG=$@ olddefconfig
+
+build/bios/boot.bin build/bios/vga.bin &: $(SEABIOS_OUT)/.config $(shell find $(SEABIOS)/src $(SEABIOS)/scripts $(SEABIOS)/vgasrc -type f ! -name '*.pyc') $(SEABIOS)/.version $(SEABIOS)/Makefile
+	$(MAKE) -C $(SEABIOS) OUT=$(SEABIOS_OUT)/ KCONFIG_CONFIG=$(SEABIOS_OUT)/.config PYTHON='python3 -B' EXTRAVERSION=-qmtech-486 $(SEABIOS_OUT)/bios.bin $(SEABIOS_OUT)/vgabios.bin
+	mkdir -p $(@D)
+	cp $(SEABIOS_OUT)/bios.bin build/bios/boot.bin
+	python3 -c 'from pathlib import Path; Path("build/bios/vga.bin").write_bytes(Path("$(SEABIOS_OUT)/vgabios.bin").read_bytes().ljust(65536, b"\xff"))'
+
+build/%.mem: build/%.bin
+	python3 -c 'from pathlib import Path; from struct import iter_unpack; import sys; Path(sys.argv[2]).write_text("".join(f"{word:08x}\n" for word, in iter_unpack("<I", Path(sys.argv[1]).read_bytes())))' $< $@
+
+build/led_gamma.mem: Makefile
+	mkdir -p build
+	python3 -c 'for level in range(256): print(f"{round(4096 * (level / 255) ** 2.2):04x}")' > $@
+
+$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem
+	mkdir -p "$(@D)"
+	cp $(BOOT_MEM) build/led_gamma.mem "$(@D)/"
+	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

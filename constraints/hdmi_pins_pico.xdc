@@ -1,0 +1,10 @@
+# Pico carrier with full-size Type A HDMI. All four differential pairs use native polarity.
+set_false_path -to [get_ports {hdmi_p[*] hdmi_n[*] hdmi_clk_p hdmi_clk_n}]
+set_property -dict {PACKAGE_PIN AE22 IOSTANDARD TMDS_33} [get_ports {hdmi_p[0]}]
+set_property -dict {PACKAGE_PIN AF22 IOSTANDARD TMDS_33} [get_ports {hdmi_n[0]}]
+set_property -dict {PACKAGE_PIN AE23 IOSTANDARD TMDS_33} [get_ports {hdmi_p[1]}]
+set_property -dict {PACKAGE_PIN AF23 IOSTANDARD TMDS_33} [get_ports {hdmi_n[1]}]
+set_property -dict {PACKAGE_PIN V21 IOSTANDARD TMDS_33} [get_ports {hdmi_p[2]}]
+set_property -dict {PACKAGE_PIN W21 IOSTANDARD TMDS_33} [get_ports {hdmi_n[2]}]
+set_property -dict {PACKAGE_PIN AD21 IOSTANDARD TMDS_33} [get_ports hdmi_clk_p]
+set_property -dict {PACKAGE_PIN AE21 IOSTANDARD TMDS_33} [get_ports hdmi_clk_n]
