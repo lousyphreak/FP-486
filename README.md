@@ -31,6 +31,11 @@ The Pico link is pending, so the FPGA's COM1 and keyboard controller have no ext
 
 Set `PICO_SDK_PATH` to the Pico SDK directory (tested with SDK 2.3.1) and run `make -j24 pico`. The build uses CMake, the Arm GNU toolchain, and `picotool` to produce `build/pico/fp486.uf2`.
 
-Load the first image in BOOTSEL mode with `picotool load -v -x build/pico/fp486.uf2`. Open the new USB serial port, for example with `picocom --baud 115200 /dev/ttyACM0`. The Pico prints `FP-486 Pico USB echo ready` and echoes incoming bytes.
+Load the first image in BOOTSEL mode with `picotool load -v -x build/pico/fp486.uf2`. Open the USB serial port with `picocom --baud 115200 /dev/ttyACM0`.
+
+- `scan` lists nearby 2.4 GHz access points with channel and signal strength.
+- `connect` prompts for an SSID and a WPA2 passphrase. Leave the passphrase empty for an open network. The console hides it as you type. The Pico uses DHCP and keeps the network settings in RAM until reboot.
+- `status` shows link state and the assigned IPv4 address. Ping that address from another host on the same network to check connectivity.
+- `disconnect` leaves the network.
 
 For later updates, run `picotool load -v -x build/pico/fp486.uf2 -f`. The SDK's USB reset interface takes the running Pico into BOOTSEL and the serial port reconnects after the update.
