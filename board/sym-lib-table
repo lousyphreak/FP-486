@@ -1,0 +1,7 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "80486")(type "KiCad")(uri "${KIPRJMOD}/80486.kicad_sym")(options "")(descr ""))
+  (lib (name "qm_xc7k325t")(type "KiCad")(uri "${KIPRJMOD}/qm_xc7k325t.kicad_sym")(options "")(descr ""))
+  (lib (name "My_Schematic_lib2")(type "KiCad")(uri "${KIPRJMOD}/Schematic/My_Schematic_lib2.kicad_sym")(options "")(descr ""))
+  (lib (name "Carrier")(type "KiCad")(uri "${KIPRJMOD}/carrier.kicad_sym")(options "")(descr "Carrier components"))
+)
