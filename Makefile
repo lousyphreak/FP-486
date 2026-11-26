@@ -30,13 +30,17 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream
+.PHONY: all bios bitstream pico
 
 all: bios
 
 bios: $(BOOT_MEM)
 
 bitstream: $(BITSTREAM)
+
+pico:
+	cmake -S firmware/pico -B build/pico
+	+cmake --build build/pico
 
 $(SEABIOS_OUT)/.config: firmware/seabios.config $(SEABIOS)/src/Kconfig $(SEABIOS)/vgasrc/Kconfig
 	mkdir -p $(@D)

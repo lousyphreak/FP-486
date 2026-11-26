@@ -26,3 +26,11 @@ The build uses GNU Make with grouped target support, an x86-targeting GCC and GN
 - `make -j24 bitstream` builds both BIOS images and the FPGA bitstream for FP-486. Set `VIVADO` to the executable path if Vivado is outside `PATH`.
 
 The Pico link is pending, so the FPGA's COM1 and keyboard controller have no external connection yet.
+
+## Pico USB bring-up
+
+Set `PICO_SDK_PATH` to the Pico SDK directory (tested with SDK 2.3.1) and run `make -j24 pico`. The build uses CMake, the Arm GNU toolchain, and `picotool` to produce `build/pico/fp486.uf2`.
+
+Load the first image in BOOTSEL mode with `picotool load -v -x build/pico/fp486.uf2`. Open the new USB serial port, for example with `picocom --baud 115200 /dev/ttyACM0`. The Pico prints `FP-486 Pico USB echo ready` and echoes incoming bytes.
+
+For later updates, run `picotool load -v -x build/pico/fp486.uf2 -f`. The SDK's USB reset interface takes the running Pico into BOOTSEL and the serial port reconnects after the update.
