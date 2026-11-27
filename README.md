@@ -18,24 +18,48 @@ Upload `board/jlcpcb/Carrier-BOM.csv` and the generated `board/jlcpcb/Carrier-CP
 
 `rtl/` contains the 486 Wishbone design. `firmware/seabios/` contains SeaBIOS and SeaVGABIOS, with the board configuration in `firmware/seabios.config`.
 
-Clone with `git clone --recurse-submodules <repo-url>`. In an existing checkout, run `git submodule update --init --recursive` to fetch the pinned UberDDR3 source.
+Clone with `git clone --recurse-submodules <repo-url>`. In an existing checkout, run `git submodule update --init --recursive` to fetch the pinned FPGA and Pico dependencies.
 
 The build uses GNU Make with grouped target support, an x86-targeting GCC and GNU binutils, and Python 3. The bitstream also requires Vivado with Kintex-7 support and a license for the `xc7k325tffg676-1`.
 
 - `make -j24 bios` produces `build/bios/boot.mem` and `build/bios/vga.mem`.
 - `make -j24 bitstream` builds both BIOS images and the FPGA bitstream for FP-486. Set `VIVADO` to the executable path if Vivado is outside `PATH`.
 
-The Pico link is pending, so the FPGA's COM1 and keyboard controller have no external connection yet.
+The [Pico–FPGA link design](docs/pico-link.md) records the planned wiring, packet framing, and peripheral interfaces. The FPGA's COM1 and keyboard controller are awaiting that link.
 
 ## Pico USB bring-up
 
-Set `PICO_SDK_PATH` to the Pico SDK directory (tested with SDK 2.3.1) and run `make -j24 pico`. The build uses CMake, the Arm GNU toolchain, and `picotool` to produce `build/pico/fp486.uf2`.
+Run `make -j24 pico` to produce `build/pico/fp486.uf2`. The build uses CMake, the Arm GNU toolchain and a host C++ compiler. It uses the pinned Pico SDK, Pico DirtyJTAG and Pico-PIO-USB submodules. If a compatible `picotool` is unavailable, the SDK builds its UF2 conversion tool from the picotool submodule. Use a USB-enabled installation of `picotool` to flash the Pico.
 
-Load the first image in BOOTSEL mode with `picotool load -v -x build/pico/fp486.uf2`. Open the USB serial port with `picocom --baud 115200 /dev/ttyACM0`.
+The firmware builds with one guest USB CDC serial port by default. Set `FP486_SERIAL_PORTS` to 0–3 in the CMake cache to choose how many guest ports to expose alongside the console.
+
+```sh
+cmake -S firmware/pico -B build/pico -DFP486_SERIAL_PORTS=3
+make -j24 pico
+```
+
+If `build/pico` was configured against an installed SDK, run `cmake --fresh -S firmware/pico -B build/pico` once before building.
+
+Load the first image in BOOTSEL mode with `picotool load -v -x build/pico/fp486.uf2`. The service USB port exposes a serial console, DirtyJTAG and the Pico reset interface. Open the console with `picocom --baud 115200 /dev/ttyACM0`.
 
 - `scan` lists nearby 2.4 GHz access points with channel and signal strength.
-- `connect` prompts for an SSID and a WPA2 passphrase. Leave the passphrase empty for an open network. The console hides it as you type. The Pico uses DHCP and keeps the network settings in RAM until reboot.
+- `connect` prompts for an SSID and a WPA2 passphrase and starts association in the background. Leave the passphrase empty for an open network. The console hides it as you type. The Pico keeps network settings in RAM until reboot.
 - `status` shows link state and the assigned IPv4 address. Ping that address from another host on the same network to check connectivity.
 - `disconnect` leaves the network.
+- `wlan` shows the MAC address, mode, and frame counters. The default `wlan dhcp` mode gives the Pico its own IP address. Select `wlan raw` and reconnect to exercise the Ethernet queues with `wlan rx` and `wlan tx`. The transmit command accepts a hex Ethernet frame without an FCS.
+- `usb` shows the VID, PID and speed of devices enumerated on the two carrier USB-A host ports. USB-A0 uses GP21 (D+) and GP20 (D−). USB-A1 uses GP27 (D+) and GP26 (D−). The carrier supplies power to the USB-A ports.
+- `rtc` reads the RX8130CE on the powered carrier. Set it with `rtc set YYYY-MM-DD HH:MM:SS`. A successful write enables CR2032 backup and clears the oscillator-stop flag.
+- `serial` shows the guest CDC ports and their line settings. Use `serial 1 loop` to echo data on COM1's separate USB port, and `serial 1 data` to return it to data mode. The ports share the full-speed USB connection.
+- `hdmi` shows monitor hot-plug status. `hdmi edid 0` reads the base EDID block, and higher block numbers read extensions.
+- `sreset` pulses the 486's active-high SRESET input for 1 ms on GP8.
+- `ps2 kbd` and `ps2 mouse` show the active source and queued bytes. The first USB boot keyboard and first USB boot mouse take over their matching PS/2 streams while attached. The USB adapter emits keyboard scan set 2 and standard three-button mouse packets. Append a two-digit hex byte to send a device command. For example, `ps2 mouse f4` enables mouse reporting and `ps2 kbd ed 07` sends the keyboard LED command and its parameter. Read the port again for later replies and input.
 
-For later updates, run `picotool load -v -x build/pico/fp486.uf2 -f`. The SDK's USB reset interface takes the running Pico into BOOTSEL and the serial port reconnects after the update.
+The [serial console bring-up plan](docs/pico-link.md#serial-console-bring-up) lists the diagnostics planned for each peripheral.
+
+With the carrier powered, run `openFPGALoader -c dirtyJtag --detect --freq 1000000` to detect the Kintex-7. JTAG uses GP15 (TCK), GP11 (TDI), GP14 (TDO), and GP10 (TMS), as wired on the carrier. Pico-PIO-USB runs with a 120 MHz system clock. At that clock, a 16 MHz request gives a 15 MHz JTAG shift clock with the upstream PIO divider.
+
+For later updates, target the running firmware by its DirtyJTAG USB ID. The reset interface takes it into BOOTSEL and the serial port reappears after the update.
+
+```sh
+picotool load -v -x -f --vid 0x1209 --pid 0xc0ca build/pico/fp486.uf2
+```

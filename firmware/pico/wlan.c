@@ -1,0 +1,175 @@
+#include "wlan.h"
+
+#include <string.h>
+
+#include "lwip/dhcp.h"
+#include "lwip/pbuf.h"
+#include "pico/error.h"
+
+enum { FRAME_SLOTS = 8 };
+
+struct frame_queue {
+    struct wlan_frame frames[FRAME_SLOTS];
+    unsigned head, count;
+};
+
+static struct {
+    struct frame_queue rx, tx;
+    int init_result;
+    bool raw;
+    unsigned rx_frames, rx_dropped, tx_frames, tx_failed;
+} wlan;
+
+static struct wlan_frame *queue_back(struct frame_queue *queue)
+{
+    return &queue->frames[(queue->head + queue->count) % FRAME_SLOTS];
+}
+
+static void queue_pop(struct frame_queue *queue)
+{
+    queue->head = (queue->head + 1) % FRAME_SLOTS;
+    queue->count--;
+}
+
+static err_t receive_raw(struct pbuf *packet, struct netif *netif)
+{
+    (void)netif;
+    if (wlan.rx.count == FRAME_SLOTS || packet->tot_len > WLAN_FRAME_SIZE) {
+        wlan.rx_dropped++;
+    } else {
+        struct wlan_frame *frame = queue_back(&wlan.rx);
+        frame->length = packet->tot_len;
+        pbuf_copy_partial(packet, frame->bytes, frame->length, 0);
+        wlan.rx.count++;
+        wlan.rx_frames++;
+    }
+    pbuf_free(packet);
+    return ERR_OK;
+}
+
+static void start_station(void)
+{
+    cyw43_arch_enable_sta_mode();
+    if (wlan.raw) {
+        struct netif *netif = &cyw43_state.netif[CYW43_ITF_STA];
+        dhcp_stop(netif);
+        netif_set_addr(netif, IP4_ADDR_ANY4, IP4_ADDR_ANY4, IP4_ADDR_ANY4);
+        netif->input = receive_raw;
+    }
+}
+
+void wlan_init(void)
+{
+    wlan.init_result = cyw43_arch_init();
+    if (!wlan.init_result)
+        start_station();
+}
+
+void wlan_disconnect(void)
+{
+    if (wlan.init_result)
+        return;
+    cyw43_arch_disable_sta_mode();
+    wlan.rx.count = 0;
+    wlan.tx.count = 0;
+    start_station();
+}
+
+int wlan_set_raw(bool raw)
+{
+    if (wlan.init_result)
+        return wlan.init_result;
+    if (wlan.raw != raw) {
+        wlan.raw = raw;
+        wlan_disconnect();
+    }
+    return PICO_OK;
+}
+
+int wlan_connect(const char *ssid, const char *passphrase)
+{
+    if (wlan.init_result)
+        return wlan.init_result;
+    wlan_disconnect();
+    const char *key = *passphrase ? passphrase : NULL;
+    return cyw43_arch_wifi_connect_async(ssid, key,
+                       key ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN);
+}
+
+int wlan_scan(void *context, int (*result)(void *, const cyw43_ev_scan_result_t *))
+{
+    if (wlan.init_result)
+        return wlan.init_result;
+    cyw43_wifi_scan_options_t options = {0};
+    return cyw43_wifi_scan(&cyw43_state, &options, context, result);
+}
+
+bool wlan_scanning(void)
+{
+    return cyw43_wifi_scan_active(&cyw43_state);
+}
+
+void wlan_get_status(struct wlan_status *status)
+{
+    *status = (struct wlan_status) {
+        .result = wlan.init_result,
+        .raw = wlan.raw,
+        .rx_frames = wlan.rx_frames,
+        .rx_pending = wlan.rx.count,
+        .rx_dropped = wlan.rx_dropped,
+        .tx_frames = wlan.tx_frames,
+        .tx_pending = wlan.tx.count,
+        .tx_failed = wlan.tx_failed,
+    };
+    if (wlan.init_result)
+        return;
+
+    const struct netif *netif = &cyw43_state.netif[CYW43_ITF_STA];
+    status->link = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+    memcpy(status->mac, netif->hwaddr, sizeof(status->mac));
+    status->address = *netif_ip4_addr(netif);
+    status->gateway = *netif_ip4_gw(netif);
+}
+
+bool wlan_read(struct wlan_frame *frame)
+{
+    if (!wlan.rx.count)
+        return false;
+    const struct wlan_frame *next = &wlan.rx.frames[wlan.rx.head];
+    frame->length = next->length;
+    memcpy(frame->bytes, next->bytes, next->length);
+    queue_pop(&wlan.rx);
+    return true;
+}
+
+int wlan_send(const uint8_t *bytes, size_t length)
+{
+    if (length < 14 || length > WLAN_FRAME_SIZE)
+        return PICO_ERROR_INVALID_ARG;
+    if (wlan.init_result || !wlan.raw || !netif_is_link_up(&cyw43_state.netif[CYW43_ITF_STA]))
+        return PICO_ERROR_INVALID_STATE;
+    if (wlan.tx.count == FRAME_SLOTS)
+        return PICO_ERROR_RESOURCE_IN_USE;
+
+    struct wlan_frame *frame = queue_back(&wlan.tx);
+    frame->length = length;
+    memcpy(frame->bytes, bytes, length);
+    wlan.tx.count++;
+    return PICO_OK;
+}
+
+void wlan_poll(void)
+{
+    if (wlan.init_result)
+        return;
+    cyw43_arch_poll();
+    if (wlan.tx.count) {
+        const struct wlan_frame *frame = &wlan.tx.frames[wlan.tx.head];
+        if (netif_is_link_up(&cyw43_state.netif[CYW43_ITF_STA]) &&
+            cyw43_send_ethernet(&cyw43_state, CYW43_ITF_STA, frame->length, frame->bytes, false) == 0)
+            wlan.tx_frames++;
+        else
+            wlan.tx_failed++;
+        queue_pop(&wlan.tx);
+    }
+}

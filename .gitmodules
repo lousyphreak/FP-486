@@ -1,3 +1,15 @@
 [submodule "UberDDR3"]
 	path = UberDDR3
 	url = https://github.com/AngeloJacobo/UberDDR3.git
+[submodule "firmware/pico/pico-sdk"]
+	path = firmware/pico/pico-sdk
+	url = https://github.com/raspberrypi/pico-sdk.git
+[submodule "firmware/pico/pico-dirtyJtag"]
+	path = firmware/pico/pico-dirtyJtag
+	url = https://github.com/phdussud/pico-dirtyJtag.git
+[submodule "firmware/pico/pico-pio-usb"]
+	path = firmware/pico/pico-pio-usb
+	url = https://github.com/sekigon-gonnoc/Pico-PIO-USB.git
+[submodule "firmware/pico/picotool"]
+	path = firmware/pico/picotool
+	url = https://github.com/raspberrypi/picotool.git
