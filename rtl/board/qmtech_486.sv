@@ -29,7 +29,8 @@ module qmtech_486 #(
     input  wire        cpu_ads_n, cpu_mem, cpu_dc, cpu_write, cpu_blast_n, cpu_lock_n, cpu_cache_n, cpu_hlda,
     input  wire        cpu_hitm_n,
     output wire        cpu_rdy_n, cpu_brdy_n, cpu_reset, cpu_ken_n,
-    output wire        cpu_intr, cpu_hold, cpu_a20m_n, cpu_ignne_n,
+    output wire        cpu_intr, cpu_hold, cpu_ignne_n,
+    output logic       cpu_a20m_n = 1'b1,
     output wire        cpu_eads_n, cpu_flush_n, cpu_inv,
     output wire        cpu_wb_wt,
     output wire        ddr3_ck_p, ddr3_ck_n,
@@ -61,8 +62,7 @@ module qmtech_486 #(
     );
 
     // CPU pin wiring and the two Wishbone master ports.
-    // The bridge handles A20 masking. Legacy x87 signaling is pending.
-    assign {cpu_a20m_n, cpu_ignne_n} = '1;
+    assign {cpu_flush_n, cpu_ignne_n} = '1;
     wire cpu_data_oe, cpu_addr_oe;
     wire [31:0] cpu_data_out;
     wire [31:4] cpu_snoop_addr;
@@ -104,29 +104,14 @@ module qmtech_486 #(
     wire read_wait_slot, read_reply_held, post_wait_slot;
     wire inta_start, inta_first, inta_second, irq_pending;
     wire [7:0] irq_vector;
-    wire a20_enabled, a20_disabling, flush_done;
-    typedef enum logic [1:0] {A20_ON, A20_FLUSH_PULSE, A20_FLUSH_WAIT, A20_OFF} a20_state_t;
-    a20_state_t a20_state = A20_ON;
-    wire a20_mapped = a20_enabled || a20_state != A20_OFF;
-    wire [31:2] bus_addr = {pin_addr[31:21], pin_addr[20] && (a20_mapped || !pin_mem), pin_addr[19:2]};
-    wire cpu_addr_in_ram = ram_address(bus_addr, DDR3_ENABLED);
-    wire cpu_addr_in_video = DDR3_ENABLED && (vga_address(bus_addr) || vesa_linear_address(bus_addr));
-    wire flush_pending = a20_state == A20_ON && !a20_enabled;
-    wire flushing = a20_state == A20_FLUSH_PULSE;
-    // Release the I/O reply after the pulse so the CPU can write back dirty
-    // lines under the old mapping before it acknowledges the flush.
-    always_ff @(posedge wb_clk) begin
-        if (cpu_reset)
-            a20_state <= A20_ON;
-        else
-            case (a20_state)
-                A20_ON: if (pin_update && flush_pending) a20_state <= A20_FLUSH_PULSE;
-                A20_FLUSH_PULSE: if (pin_update) a20_state <= A20_FLUSH_WAIT;
-                A20_FLUSH_WAIT: if (flush_done) a20_state <= A20_OFF;
-                A20_OFF: if (a20_enabled) a20_state <= A20_ON;
-            endcase
-    end
-    assign cpu_flush_n = !flushing;
+    wire a20_enabled;
+    // The CPU applies the mask before looking up an address in L1.
+    always_ff @(posedge wb_clk)
+        if (pin_update)
+            cpu_a20m_n <= a20_enabled;
+
+    wire cpu_addr_in_ram = ram_address(pin_addr, DDR3_ENABLED);
+    wire cpu_addr_in_video = DDR3_ENABLED && (vga_address(pin_addr) || vesa_linear_address(pin_addr));
 
     wire dma_snoop_req, dma_snoop_grant;
     wire dma_we;
@@ -136,9 +121,9 @@ module qmtech_486 #(
         .sample_address, .sample_write, .launch_reply, .complete_reply,
         .pin_update, .cpu_ads_n(pin_ads_n), .cpu_mem(pin_mem), .cpu_dc(pin_dc),
         .cpu_write(pin_write), .cpu_blast_n(pin_blast_n), .cpu_lock_n(pin_lock_n),
-        .cpu_cache_n(pin_cache_n), .cpu_addr(bus_addr), .cpu_be_n(pin_be_n), .cpu_data_in(pin_data),
-        .force_read_burst(boot_address(bus_addr)),
-        .memory_cacheable(a20_enabled && (cpu_addr_in_ram || bus_addr[31:4] == BOOT_CACHE_LINE)),
+        .cpu_cache_n(pin_cache_n), .cpu_addr(pin_addr), .cpu_be_n(pin_be_n), .cpu_data_in(pin_data),
+        .force_read_burst(boot_address(pin_addr)),
+        .memory_cacheable(cpu_addr_in_ram || pin_addr[31:4] == BOOT_CACHE_LINE),
         .memory_writeback(!DDR3_ENABLED || cpu_addr_in_ram),
         .post_memory_write(POST_MEMORY_WRITES && pin_mem && (cpu_addr_in_ram || cpu_addr_in_video)),
         .cpu_rdy_n, .cpu_brdy_n, .cpu_ken_n, .cpu_wb_wt, .cpu_data_oe, .cpu_data_out,
@@ -149,8 +134,8 @@ module qmtech_486 #(
         .mem_cyc, .mem_stb, .mem_lock, .mem_we, .mem_addr, .mem_sel, .mem_wdata, .mem_rdata,
         .mem_stall, .mem_ack,
         .io_cyc, .io_stb, .io_we, .io_addr, .io_sel, .io_wdata, .io_rdata, .io_stall, .io_ack,
-        .trace_hold(1'b0), .hold_reply(a20_disabling || flush_pending || flushing),
-        .cycle_start, .cycle_pending(), .beat_done, .cycle_done, .lock_released(), .flush_done,
+        .trace_hold(1'b0),
+        .cycle_start, .cycle_pending(), .beat_done, .cycle_done, .lock_released(),
         .beat_burst, .read_wait_slot, .read_reply_held, .post_wait_slot
     );
 
@@ -346,7 +331,7 @@ module qmtech_486 #(
         .command_port(io_addr[2]), .fast_a20_port,
         .wdata(fast_a20_port ? io_wdata[23:16] : io_wdata[7:0]), .ack(kbd_ack), .rdata(kbd_rdata),
         .ps2_clock(1'b1), .ps2_data(1'b1), .clock_low(), .data_low(),
-        .irq(kbd_irq), .a20_enabled, .a20_disabling, .restart(kbd_restart)
+        .irq(kbd_irq), .pin_update, .a20_enabled, .restart(kbd_restart)
     );
     pit8254 #(.WB_HZ(WB_HZ)) timer (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pit_cyc), .stb(io_stb), .we(io_we),

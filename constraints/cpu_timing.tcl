@@ -1,4 +1,4 @@
-# Enhanced Am486DX data sheet t6, t8a, t10, t14–t17 and t22–t23.
+# Enhanced Am486DX data sheet t6, t8a, t10, t14–t17 and t20–t23.
 # Include 2 ns of board allowance for input flight and output skew.
 set cpu_clock [get_clocks cpu_bus]
 set wb_clock [get_clocks -of_objects $cpu_clock_source]
@@ -7,12 +7,12 @@ set cpu_control [get_ports {cpu_addr* cpu_be_n* cpu_ads_n cpu_mem cpu_dc cpu_wri
 set cpu_inputs [concat $cpu_control $cpu_data]
 set cpu_reply [concat [get_ports {cpu_rdy_n cpu_brdy_n cpu_wb_wt}] $cpu_data]
 set cpu_ken [get_ports cpu_ken_n]
-set cpu_pin_update_ports {cpu_flush_n cpu_hold cpu_eads_n cpu_inv}
+set cpu_pin_update_ports {cpu_a20m_n cpu_hold cpu_eads_n cpu_inv}
 for {set bit 4} {$bit <= 31} {incr bit} {
     lappend cpu_pin_update_ports [format {cpu_addr[%d]} $bit]
 }
 if {$staged_input} {
-    # INTR and FLUSH# both update on the reply launch edge.
+    # INTR also updates on the reply launch edge.
     lappend cpu_pin_update_ports cpu_intr
 }
 set cpu_pin_update [get_ports $cpu_pin_update_ports]
@@ -36,7 +36,7 @@ foreach {pins steps} [list $cpu_control $address_steps $cpu_data $write_steps] {
 # after the first fabric edge on or after acceptance before a reply changes.
 set_multicycle_path -setup -start $reply_steps -from $wb_clock -to $cpu_reply
 set_multicycle_path -hold -start $reply_steps -from $wb_clock -to $cpu_reply
-# Snoop pins, FLUSH# and registered KEN# change on the pin-update phase.
+# Snoop pins, A20M# and registered KEN# change on the pin-update phase.
 set post_sample_steps [expr {$cpu_div - 1}]
 set_multicycle_path -setup -start $post_sample_steps -from $wb_clock -to $cpu_pin_update
 set_multicycle_path -hold -start $post_sample_steps -from $wb_clock -to $cpu_pin_update

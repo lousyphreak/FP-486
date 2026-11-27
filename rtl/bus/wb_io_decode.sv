@@ -42,6 +42,9 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
                               (dsp_selected ? dsp_rdata : 32'hffffffff);
     assign fast_a20_port = port_addr == 16'h0090 && sel[2];
     wire kbd_selected = ((port_addr == 16'h0060 || port_addr == 16'h0064) && sel[0]) || fast_a20_port;
+    // A wide write to 0x60 can also reach the PIT at 0x61. Wait for the
+    // keyboard controller, since an A20 write takes longer than the PIT access.
+    wire kbd_pit_ack = kbd_selected ? kbd_ack : pit_ack;
     assign com_baud_port = port_addr == 16'h0520 && sel[0];
     wire com_selected = port_addr[15:3] == 13'h07f || com_baud_port;
     wire sd_selected = port_addr[15:5] == 11'h028;
@@ -66,8 +69,8 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
                         !dma_selected && !sound_selected &&
                         !kbd_selected && !sd_selected && !perf_selected && !vga_selected;
 
-    assign ack = |led_ack || com_ack || pic_ack || pit_ack || rtc_ack || dma_ack || sound_ack ||
-                 kbd_ack || sd_ack || perf_ack || vga_ack || unmapped_ack;
+    assign ack = |led_ack || com_ack || pic_ack || kbd_pit_ack || rtc_ack || dma_ack || sound_ack ||
+                 sd_ack || perf_ack || vga_ack || unmapped_ack;
     assign stall = (dma_selected && dma_busy) || (vga_selected && vga_stall);
     assign rdata = vga_status ? {30'b0, vga_frame_visible, vga_underrun} :
                    vga_selected ? vga_rdata :

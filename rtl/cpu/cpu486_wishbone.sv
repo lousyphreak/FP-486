@@ -36,8 +36,8 @@ module cpu486_wishbone #(
     output wire [31:0]  io_wdata,
     input  wire [31:0]  io_rdata,
     input  wire         io_stall, io_ack,
-    input  wire         trace_hold, hold_reply,
-    output wire         cycle_start, cycle_pending, beat_done, cycle_done, lock_released, flush_done,
+    input  wire         trace_hold,
+    output wire         cycle_start, cycle_pending, beat_done, cycle_done, lock_released,
     output wire         beat_burst,
     output wire         read_wait_slot, read_reply_held, post_wait_slot
 );
@@ -91,7 +91,7 @@ module cpu486_wishbone #(
             snoop_state <= SNOOP_IDLE;
         else if (pin_update)
             case (snoop_state)
-                SNOOP_IDLE: if (dma_snoop_req && !hold_reply)
+                SNOOP_IDLE: if (dma_snoop_req)
                     snoop_state <= SNOOP_HOLD;
                 SNOOP_HOLD: if (hold_acknowledged && state == IDLE && !posted_busy) begin
                     // CPU I/O can still change the DMA address until HLDA.
@@ -136,8 +136,6 @@ module cpu486_wishbone #(
     wire inta_cycle = wb_special && !wb_we;
     assign inta_first = beat_done && inta_cycle && wb_addr[2];
     assign inta_second = beat_done && inta_cycle && !wb_addr[2];
-    // The second FLUSH# acknowledge uses address 4 and byte lane 1.
-    assign flush_done = cycle_done && wb_special && wb_we && wb_addr == 30'd1 && wb_sel == 4'b0010;
 
     wire unlocked_read = cpu_mem && !cpu_write && cpu_lock_n;
     wire allow_cache = unlocked_read && memory_cacheable;
@@ -199,7 +197,7 @@ module cpu486_wishbone #(
     wire ack = (request_io ? io_ack : mem_ack) && (waiting_ack || request_accepted);
     wire [31:0] read_response = request_io ? io_rdata : mem_rdata;
     wire reply_pending = state == REPLY || (beat_done && state == CPU_COMPLETE_REPLY);
-    wire reply_slot = launch_reply && !trace_hold && !hold_reply;
+    wire reply_slot = launch_reply && !trace_hold;
     wire next_write = beat_done && !last_beat && wb_we;
     wire post_reply_now = reply_slot && (state == POST_WRITE || (next_write && post_write_cycle)) &&
                           (!posted_valid || posted_accept);

@@ -1,14 +1,13 @@
 module i8042 #(
     parameter int WB_HZ = 100_000_000
 ) (
-    input  wire        clk, reset, cyc, stb, we, command_port, fast_a20_port,
+    input  wire        clk, reset, cyc, stb, we, command_port, fast_a20_port, pin_update,
     input  wire [7:0]  wdata,
     output logic       ack,
     output logic [31:0] rdata,
     input  wire        ps2_clock, ps2_data,
     output wire        clock_low, data_low, irq,
     output logic       a20_enabled,
-    output wire        a20_disabling,
     output logic       restart
 );
     typedef enum logic [2:0] {KEYBOARD, CONFIG, OUTPUT_PORT, INSERT, AUXILIARY} data_target_t;
@@ -78,8 +77,9 @@ module i8042 #(
     wire write_output_port = execute && !input_command && target == OUTPUT_PORT;
     wire a20_command = execute && input_command && (input_byte == 8'hdd || input_byte == 8'hdf);
     wire a20_write = fast_write || write_output_port || a20_command;
-    wire next_a20 = fast_write ? wdata[1] : input_byte[1];
-    assign a20_disabling = a20_write && a20_enabled && !next_a20;
+    wire buffered_a20_write = buffered_write &&
+                              (command_port ? (wdata == 8'hdd || wdata == 8'hdf) : target == OUTPUT_PORT);
+    logic [1:0] a20_ack_delay;
 
     ps2_host #(.WB_HZ(WB_HZ)) link (
         .clk, .reset, .clock_pin(ps2_clock), .data_pin(ps2_data),
@@ -90,7 +90,8 @@ module i8042 #(
     );
 
     always_ff @(posedge clk) begin
-        ack <= access;
+        ack <= (access && !fast_write && !buffered_a20_write) ||
+               (!reset && pin_update && a20_ack_delay == 1);
         restart <= 1'b0;
         if (reset) begin
             config_byte <= 8'h30;
@@ -100,6 +101,7 @@ module i8042 #(
             output_full <= 1'b0;
             output_byte <= '0;
             a20_enabled <= 1'b1;
+            a20_ack_delay <= '0;
             break_pending <= 1'b0;
             parity_error <= 1'b0;
             timeout_error <= 1'b0;
@@ -212,8 +214,13 @@ module i8042 #(
                     endcase
                 end
             end
-            if (a20_write)
-                a20_enabled <= next_a20;
+            // The first pin-update phase drives A20M#. Leave two CPU clocks
+            // before acknowledging the write (Am486 Hardware Reference Manual, 6.2.15).
+            if (a20_write) begin
+                a20_enabled <= fast_write ? wdata[1] : input_byte[1];
+                a20_ack_delay <= 2'd3;
+            end else if (pin_update && a20_ack_delay != 0)
+                a20_ack_delay <= a20_ack_delay - 1'b1;
             if (fast_write && wdata[0])
                 restart <= 1'b1;
         end
