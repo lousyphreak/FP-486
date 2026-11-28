@@ -1,0 +1,25 @@
+BUILD := $(abspath .build)
+VERILATOR ?= verilator
+PYTHON ?= python3
+RTL := gp_math.sv h8_532.sv h8_peripherals.sv gp.sv midi_wire.sv sc55.sv
+
+.PHONY: all lint sim validate replay-gp
+all: lint
+lint:
+	$(VERILATOR) --lint-only --top-module sc55 $(RTL)
+sim: $(BUILD)/sim/Vsc55
+validate: sim
+	$(PYTHON) sim/validate.py "$(ROM_DIR)" "$(BUILD)" $(CASE) $(if $(REFERENCE_DIR),--reference "$(REFERENCE_DIR)")
+replay-gp: $(BUILD)/gp/Vsc55_gp
+	$(PYTHON) sim/roms.py "$(ROM_DIR)" "$(BUILD)/gp/sc55.rom.pack"
+	$(BUILD)/gp/Vsc55_gp "$(BUILD)/gp/sc55.rom.pack" "$(REFERENCE_TRACE)" "$(BUILD)/gp-replay.pcm" 288000000
+
+$(BUILD)/sim/Vsc55: $(RTL) sim/rtl.cpp sim/sim_inputs.h
+	mkdir -p "$(BUILD)/sim"
+	+$(VERILATOR) --cc --exe --build -j 24 --top-module sc55 --Mdir "$(BUILD)/sim" \
+	    $(RTL) "$(abspath sim/rtl.cpp)"
+
+$(BUILD)/gp/Vsc55_gp: gp_math.sv gp.sv sim/replay_gp.cpp sim/sim_inputs.h
+	mkdir -p "$(BUILD)/gp"
+	+$(VERILATOR) --cc --exe --build -j 24 --top-module sc55_gp --Mdir "$(BUILD)/gp" \
+	    gp_math.sv gp.sv "$(abspath sim/replay_gp.cpp)"

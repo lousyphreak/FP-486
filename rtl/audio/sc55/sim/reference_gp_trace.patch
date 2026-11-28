@@ -1,0 +1,92 @@
+--- a/src/backend/pcm.cpp
++++ b/src/backend/pcm.cpp
+@@ -23,6 +23,7 @@
+ #include "pcm.h"
+ #include "mcu.h"
+ #include "mcu_interrupt.h"
++#include <cstdlib>
+ #include <cstdint>
+ #include <cstring>
+ 
+@@ -62,9 +63,18 @@
+     return 0;
+ }
+ 
++static void TraceGP(uint32_t type, uint32_t a, uint32_t b)
++{
++    static const char* path = getenv("SC55_REFERENCE_TRACE");
++    static FILE* out = path ? fopen(path, "wb") : nullptr;
++    uint32_t record[] = {type, a, b};
++    if (out) fwrite(record, sizeof(record), 1, out);
++}
++
+ void PCM_Write(pcm_t& pcm, uint32_t address, uint8_t data)
+ {
+     address &= 0x3f;
++    TraceGP('W', address, data);
+     if (address < 0x4) // voice enable
+     {
+         switch (address & 3)
+@@ -178,7 +188,7 @@
+ // rv: [30][2], [30][3]
+ // ch: [31][2], [31][5]
+ 
+-uint8_t PCM_Read(pcm_t& pcm, uint32_t address)
++static uint8_t PCM_ReadImpl(pcm_t& pcm, uint32_t address)
+ {
+     address &= 0x3f;
+     //fprintf(stderr, "PCM Read: %.2x\n", address);
+@@ -571,10 +581,18 @@
+     }
+ }
+ 
++uint8_t PCM_Read(pcm_t& pcm, uint32_t address)
++{
++    const uint8_t data = PCM_ReadImpl(pcm, address);
++    TraceGP('R', address & 0x3f, data);
++    return data;
++}
++
+ void PCM_Update(pcm_t& pcm, uint64_t cycles)
+ {
+     while (pcm.cycles < cycles)
+     {
++        TraceGP('F', static_cast<uint32_t>(cycles), static_cast<uint32_t>(cycles >> 32));
+         const uint32_t voice_active = pcm.voice_mask & pcm.voice_mask_pending;
+         { // final mixing
+             int shifter = pcm.ram2[30][10];
+@@ -598,6 +616,7 @@
+             int32_t samp_l = (int32_t)((pcm.ram1[30][2] & (uint32_t)(~pcm.config.write_mask)) << 12);
+             int32_t samp_r = (int32_t)((pcm.ram1[30][4] & (uint32_t)(~pcm.config.write_mask)) << 12);
+ 
++            TraceGP('S', static_cast<uint32_t>(samp_l), static_cast<uint32_t>(samp_r));
+             MCU_PostSample(*pcm.mcu, {samp_l, samp_r});
+ 
+             xr = ((shifter >> 0) ^ (shifter >> 1) ^ (shifter >> 7) ^ (shifter >> 12)) & 1;
+@@ -623,6 +642,7 @@
+                 samp_l = (int32_t)((pcm.ram1[30][3] & (uint32_t)(~pcm.config.write_mask)) << 12);
+                 samp_r = (int32_t)((pcm.ram1[30][5] & (uint32_t)(~pcm.config.write_mask)) << 12);
+ 
++                TraceGP('S', static_cast<uint32_t>(samp_l), static_cast<uint32_t>(samp_r));
+                 MCU_PostSample(*pcm.mcu, {samp_l, samp_r});
+             }
+         }
+@@ -1556,6 +1576,7 @@
+ 
+         pcm.nfs = true;
+ 
++        TraceGP('E', static_cast<uint32_t>(pcm.accum_l), static_cast<uint32_t>(pcm.accum_r));
+         uint64_t new_cycles = (uint64_t)(pcm.config.reg_slots + 1) * 25;
+ 
+         pcm.cycles += pcm.mcu->is_jv880 ? (new_cycles * 25) / 29 : new_cycles;
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -47,7 +47,7 @@
+     set(USE_RTMIDI TRUE)
+ endif()
+ 
+-if(USE_RTMIDI)
++if(USE_RTMIDI AND SDL2_FOUND)
+     find_package(rtmidi MODULE REQUIRED)
+ endif()
+ 
