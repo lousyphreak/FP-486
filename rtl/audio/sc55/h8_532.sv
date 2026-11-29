@@ -245,9 +245,16 @@ module sc55_h8_532 (
             major = operation[7:3];
             case (state)
                 RESET_VECTOR: read_bus(24'b0, 3'd4, VECTOR_LOAD);
-                BUS_READ, BUS_WRITE: if (bus_response || bus_ready) begin
-                    if (state == BUS_READ)
-                        read_value <= {read_value[23:0], bus_response ? bus_reply : bus_rdata};
+                // A transfer completes on the phi edge after its response
+                // was captured, so the execute logic never sees the bus
+                // combinationally. A response on this clock waits one phi.
+                BUS_READ, BUS_WRITE: if (!bus_response) begin
+                    if (bus_ready) begin
+                        bus_response <= 1'b1;
+                        bus_reply <= bus_rdata;
+                    end
+                end else begin
+                    if (state == BUS_READ) read_value <= {read_value[23:0], bus_reply};
                     bus_response <= 1'b0;
                     bus_bytes <= bus_bytes - 1'b1;
                     bus_addr[15:0] <= bus_addr[15:0] + 1'b1;

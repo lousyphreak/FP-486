@@ -40,8 +40,23 @@ module sc55_h8_peripherals (
         return {pending ? level : 3'd0, vector};
     endfunction
 
+    // The requests and the highest-priority request are registered in turn.
+    // The CPU samples the result at phi, so a request raised on one of the two
+    // clocks before phi is taken one phi later. A pairwise tree keeps the
+    // lowest-numbered source among those with the highest level.
+    logic [8:0] sources [0:17], requests [0:31];
+    always_ff @(posedge clk) begin : interrupt_priority
+        logic [8:0] tree [0:31];
+        for (int index = 0; index < 32; ++index) tree[index] = requests[index];
+        for (int width = 16; width >= 1; width /= 2)
+            for (int index = 0; index < width; ++index)
+                tree[index] = tree[2 * index + 1][8:6] > tree[2 * index][8:6] ? tree[2 * index + 1] : tree[2 * index];
+        for (int index = 0; index < 32; ++index)
+            requests[index] <= reset || index >= 18 ? 9'd0 : sources[index < 18 ? index : 0];
+        {irq_level, irq_vector} <= reset || tree[0][8:6] == 0 ? 9'd0 : tree[0];
+    end
+
     always_comb begin : interrupts
-        logic [8:0] sources [0:17];
         logic [2:0] level;
         sources[0] = interrupt_source(gp_irq && registers[7'h7c][5], registers[7'h70][6:4], 6'd32);
         sources[1] = interrupt_source(gate_irq && registers[7'h7c][6], registers[7'h70][2:0], 6'd33);
@@ -62,14 +77,6 @@ module sc55_h8_peripherals (
         sources[15] = interrupt_source(sci_status[6] && registers[SCI_SCR][6], registers[7'h73][6:4], 6'd53);
         sources[16] = interrupt_source(sci_status[7] && registers[SCI_SCR][7], registers[7'h73][6:4], 6'd54);
         sources[17] = interrupt_source(registers[ADCSR][7] && registers[ADCSR][6], registers[7'h73][2:0], 6'd56);
-        irq_level = 0;
-        irq_vector = 0;
-        for (int index = 0; index < 18; ++index) begin
-            if (sources[index][8:6] > irq_level) begin
-                irq_level = sources[index][8:6];
-                irq_vector = sources[index][5:0];
-            end
-        end
     end
 
     always_comb begin

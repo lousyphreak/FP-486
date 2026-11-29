@@ -70,6 +70,11 @@ package sc55_gp_math;
         logic [19:0] out;
     } gp4_filter_t;
 
+    // Rounded arithmetic shift of a GP4 filter product.
+    function automatic int gp4_round(input int product, input int shift);
+        return (product >>> shift) + ((product >>> (shift - 1)) & 1);
+    endfunction
+
     // Non-Mk I voice filter. Products and sums use 32-bit wrapping arithmetic
     // without 20-bit saturation, following the reference's separate GP4 path.
     function automatic gp4_filter_t gp4_filter(input logic [31:0] band_in, low_in,
@@ -87,14 +92,12 @@ package sc55_gp_math;
         product_coarse = band * coarse;
         product_fine = band * fine;
         product_resonance = band * resonance;
-        lowpass = int'(low_in) + (product_coarse >>> 6) + ((product_coarse >>> 5) & 1);
-        lowpass = lowpass + (product_fine >>> 13) + ((product_fine >>> 12) & 1);
-        feedback = lowpass + (product_resonance >>> 6) + ((product_resonance >>> 5) & 1);
+        lowpass = int'(low_in) + gp4_round(product_coarse, 6) + gp4_round(product_fine, 13);
+        feedback = lowpass + gp4_round(product_resonance, 6);
         highpass = int'($signed(sample)) - feedback;
         product_coarse = highpass * coarse;
         product_fine = highpass * fine;
-        band = band + (product_coarse >>> 6) + ((product_coarse >>> 5) & 1);
-        band = band + (product_fine >>> 13) + ((product_fine >>> 12) & 1);
+        band = band + gp4_round(product_coarse, 6) + gp4_round(product_fine, 13);
         result.band = band;
         result.low = lowpass;
         result.out = 20'(select_highpass ? highpass : lowpass);
@@ -106,11 +109,21 @@ package sc55_gp_math;
         logic [15:0] gain;
     } ramp_t;
 
-    function automatic ramp_t ramp(input int lane, input logic [15:0] adjust, current_level,
-                                    input logic active, running, input logic [13:0] counter);
-        ramp_t result;
-        logic w1, w2, w3, slope, update_level, approach;
-        int speed, target, kind, phase_shift, jitter, prior, error, shift, delta, level;
+    // Envelope ramp in three steps: operand selection, the shifted sum and
+    // the final comparison. Each step is registered in the voice pipeline.
+    typedef struct packed {
+        logic w3, update, lane1, error_sign;
+        logic [3:0] shift;
+        logic [31:0] source, addend, level;
+        logic [7:0] target;
+        logic [14:0] prior;
+    } ramp_step_t;
+
+    function automatic ramp_step_t ramp_start(input int lane, input logic [15:0] adjust, current_level,
+                                              input logic active, running, input logic [13:0] counter);
+        ramp_step_t result;
+        logic w1, w2, w3, slope, update_level;
+        int speed, target, kind, phase_shift, jitter, prior, error, delta;
         speed = int'(adjust[7:0]);
         target = int'(adjust[15:8]);
         prior = int'(current_level[14:0]);
@@ -126,23 +139,53 @@ package sc55_gp_math;
         if (!slope && kind == 3)
             jitter = {28'b0, counter[8], counter[9], counter[10], counter[11]};
         error = (target << 11) - ((lane != 2 || active) ? prior << 4 : 0);
-        result.level = 16'(prior);
+        result.w3 = w3;
+        result.update = update_level && running;
+        result.lane1 = lane == 1;
+        result.error_sign = error[19];
+        result.target = adjust[15:8];
+        result.prior = current_level[14:0];
+        result.level = 0;
         if (!w3) begin
-            shift = (10 - (speed & 15)) & 15;
-            level = ((target << 11) + jitter + (error >>> shift) - error) >>> 4;
-            if (update_level && running) result.level = 16'(level & 'h7fff);
-            result.gain = 16'(level & 'h7ffe);
+            result.shift = 4'(10 - (speed & 15));
+            result.source = error;
+            result.addend = (target << 11) + jitter - error;
         end else begin
-            shift = (10 - (((speed >> 4) & 14) | int'(w2))) & 15;
+            result.shift = 4'(10 - (((speed >> 4) & 14) | int'(w2)));
             delta = ((speed & 15) << 9) | (w1 ? 0 : 'h2000);
             if (error[19]) delta ^= ~'h3f;
-            level = ((delta >>> shift) + ((lane != 2 || active) ? ((prior << 4) | jitter) : 0)) >>> 4;
-            approach = 1'(((target << 11) - (level << 4)) >> 19) == error[19];
-            if (update_level && running)
-                result.level = 16'(approach ? level & 'h7fff : target << 7);
-            result.gain = 16'(lane == 1 && !approach ? target << 7 : level & 'h7ffe);
+            result.source = delta;
+            result.addend = (lane != 2 || active) ? ((prior << 4) | jitter) : 0;
         end
         return result;
+    endfunction
+
+    function automatic ramp_step_t ramp_level(input ramp_step_t step);
+        step.level = (int'(step.addend) + (int'(step.source) >>> step.shift)) >>> 4;
+        return step;
+    endfunction
+
+    function automatic ramp_t ramp_finish(input ramp_step_t step);
+        ramp_t result;
+        int level, target;
+        logic approach;
+        level = int'(step.level);
+        target = int'(step.target);
+        result.level = 16'(step.prior);
+        if (!step.w3) begin
+            if (step.update) result.level = 16'(level & 'h7fff);
+            result.gain = 16'(level & 'h7ffe);
+        end else begin
+            approach = 1'(((target << 11) - (level << 4)) >> 19) == step.error_sign;
+            if (step.update) result.level = 16'(approach ? level & 'h7fff : target << 7);
+            result.gain = 16'(step.lane1 && !approach ? target << 7 : level & 'h7ffe);
+        end
+        return result;
+    endfunction
+
+    function automatic ramp_t ramp(input int lane, input logic [15:0] adjust, current_level,
+                                    input logic active, running, input logic [13:0] counter);
+        return ramp_finish(ramp_level(ramp_start(lane, adjust, current_level, active, running, counter)));
     endfunction
 
     function automatic logic [15:0] dac_word(input logic signed [17:0] value);

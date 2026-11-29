@@ -34,23 +34,26 @@ module sc55 #(
     localparam int ACC_BITS = $clog2(CLOCK_HZ);
     localparam int SUB_OSC_HZ = 10_000_000;
     // Every clock enable below must fit in one fabric clock. The GP4 sample
-    // accumulator runs at twice the 24 MHz GP clock.
-    if (CLOCK_HZ < 48_000_000 || CLOCK_HZ < H8_HZ)
-        $error("sc55: CLOCK_HZ must be at least 48 MHz and at least H8_HZ");
+    // accumulator runs at twice the 24 MHz GP clock. sc55_timing.tcl gives
+    // the CPU cores four fabric clocks per enable.
+    if (CLOCK_HZ < 48_000_000 || CLOCK_HZ < 4 * H8_HZ)
+        $error("sc55: CLOCK_HZ must be at least 48 MHz and at least four times H8_HZ");
     logic [1:0] model;
     wire gp4 = model != 0;
+    // Each clock enable is the registered carry of a phase accumulator, so
+    // the enabled logic starts its clock with a flip-flop output.
     logic [ACC_BITS-1:0] phi_phase, audio_phase, sub_phase;
-    logic [9:0] gp4_divider;
+    logic phi, audio_enable, sub_osc_enable;
+    logic [9:0] gp4_divider, gp4_last_tick;
     logic [1:0] sub_divider;
     wire [4:0] last_voice_slot;
-    wire [9:0] gp4_period = 10'd25 * (10'(last_voice_slot) + 10'd2);
     wire [ACC_BITS:0] phi_sum = {1'b0, phi_phase} + (gp4 ? (ACC_BITS+1)'(12_000_000) : (ACC_BITS+1)'(H8_HZ));
     wire [ACC_BITS:0] audio_sum = {1'b0, audio_phase} + (gp4 ? (ACC_BITS+1)'(48_000_000) : (ACC_BITS+1)'(64_000));
     wire [ACC_BITS:0] sub_sum = {1'b0, sub_phase} + (ACC_BITS+1)'(SUB_OSC_HZ);
-    wire phi = phi_sum >= (ACC_BITS+1)'(CLOCK_HZ);
-    wire audio_enable = audio_sum >= (ACC_BITS+1)'(CLOCK_HZ);
-    wire sub_osc_enable = sub_sum >= (ACC_BITS+1)'(CLOCK_HZ);
-    wire sample_tick = audio_enable && (!gp4 || gp4_divider >= gp4_period - 1'b1);
+    wire phi_carry = phi_sum >= (ACC_BITS+1)'(CLOCK_HZ);
+    wire audio_carry = audio_sum >= (ACC_BITS+1)'(CLOCK_HZ);
+    wire sub_carry = sub_sum >= (ACC_BITS+1)'(CLOCK_HZ);
+    wire sample_tick = audio_enable && (!gp4 || gp4_divider >= gp4_last_tick);
 
     logic [14:0] clear_address;
     logic memory_ready;
@@ -96,7 +99,7 @@ module sc55 #(
     logic [7:0] iram [0:1023];
     logic [7:0] irom [0:32767];
     logic ram_read_ready;
-    logic [7:0] ram_read_data, irom_read_data;
+    logic [7:0] sram_read_data, iram_read_data, irom_read_data;
     wire [14:0] irom_address = reset ? irom_load_addr : local_addr[14:0];
     always_ff @(posedge clk) begin
         if (reset && irom_load_valid && !irom_load_sub)
@@ -105,19 +108,23 @@ module sc55 #(
             irom_read_data <= irom[irom_address];
     end
 
+    // One port and one read register per memory, so each maps to block RAM.
+    wire sram_access = memory_ready && bus_valid && sram_sel;
+    wire iram_access = memory_ready && bus_valid && iram_sel;
+    wire [14:0] sram_address = memory_ready ? local_addr[14:0] : clear_address;
+    wire [9:0] iram_port = memory_ready ? iram_address : clear_address[9:0];
     always_ff @(posedge clk) begin
-        if (!memory_ready) begin
-            sram[clear_address] <= 0;
-            if (clear_address[14:10] == 0) iram[clear_address[9:0]] <= 0;
-        end else if (ram_access) begin
-            if (bus_write) begin
-                if (iram_sel) iram[iram_address] <= bus_wdata;
-                else sram[local_addr[14:0]] <= bus_wdata;
-            end else if (!ram_read_ready) begin
-                if (iram_sel) ram_read_data <= iram[iram_address];
-                else ram_read_data <= sram[local_addr[14:0]];
-            end
-        end
+        if (!memory_ready || (sram_access && bus_write))
+            sram[sram_address] <= memory_ready ? bus_wdata : 8'h00;
+        else if (sram_access && !ram_read_ready)
+            sram_read_data <= sram[sram_address];
+    end
+
+    always_ff @(posedge clk) begin
+        if ((!memory_ready && clear_address[14:10] == 0) || (iram_access && bus_write))
+            iram[iram_port] <= memory_ready ? bus_wdata : 8'h00;
+        else if (iram_access && !ram_read_ready)
+            iram_read_data <= iram[iram_port];
     end
 
     logic [8:0] lcd_timer;
@@ -139,7 +146,7 @@ module sc55 #(
         .clk, .reset(device_reset || !gp4), .enable(sub_osc_enable && sub_divider == 3),
         .rom_load(reset && irom_load_valid && irom_load_sub),
         .rom_addr(irom_load_addr[11:0]), .rom_data(irom_load_data),
-        .host_select(sub_sel && h8_transfer), .host_write(bus_write),
+        .host_select(sub_sel), .host_write(bus_write),
         .host_addr(local_addr[7:0]), .host_wdata(bus_wdata), .host_rdata(sub_rdata),
         .midi_valid(gp4 && midi_frame_valid), .midi_data(midi_frame), .host_irq(sub_irq),
         .illegal(sub_fault), .illegal_pc(sub_fault_pc)
@@ -177,7 +184,7 @@ module sc55 #(
     always_comb begin
         if (h8_rom) bus_rdata = selected_rom_byte;
         else if (irom_read) bus_rdata = irom_read_data;
-        else if (ram_access) bus_rdata = ram_read_data;
+        else if (ram_access) bus_rdata = iram_sel ? iram_read_data : sram_read_data;
         else if (io_sel) bus_rdata = io_rdata;
         else if (gp_sel) bus_rdata = gp_reg_data;
         else if (sub_sel) bus_rdata = sub_rdata;
@@ -194,16 +201,20 @@ module sc55 #(
             model <= model_select;
             {clear_address, memory_ready, ram_read_ready} <= '0;
             {rom_pending, rom_owner_gp, phi_phase, audio_phase} <= '0;
-            {sub_phase, sub_divider, gp4_divider} <= '0;
+            {sub_phase, sub_divider, gp4_divider, gp4_last_tick} <= '0;
+            {phi, audio_enable, sub_osc_enable} <= '0;
             {lcd_timer, lcd_irq, sub_irq_enable, sub_irq_pending, sub_irq_previous, adc_mux} <= '0;
         end else begin
             if (!memory_ready) begin
                 clear_address <= clear_address + 1'b1;
                 if (&clear_address) memory_ready <= 1'b1;
             end
-            phi_phase <= ACC_BITS'(phi ? phi_sum - (ACC_BITS+1)'(CLOCK_HZ) : phi_sum);
-            audio_phase <= ACC_BITS'(audio_enable ? audio_sum - (ACC_BITS+1)'(CLOCK_HZ) : audio_sum);
-            sub_phase <= ACC_BITS'(sub_osc_enable ? sub_sum - (ACC_BITS+1)'(CLOCK_HZ) : sub_sum);
+            phi_phase <= ACC_BITS'(phi_carry ? phi_sum - (ACC_BITS+1)'(CLOCK_HZ) : phi_sum);
+            audio_phase <= ACC_BITS'(audio_carry ? audio_sum - (ACC_BITS+1)'(CLOCK_HZ) : audio_sum);
+            sub_phase <= ACC_BITS'(sub_carry ? sub_sum - (ACC_BITS+1)'(CLOCK_HZ) : sub_sum);
+            {phi, audio_enable, sub_osc_enable} <= {phi_carry, audio_carry, sub_carry};
+            // A GP4 sample spans 25 GP clocks per programmed voice slot plus two.
+            gp4_last_tick <= 10'd25 * (10'(last_voice_slot) + 10'd2) - 10'd1;
             if (gp4) begin
                 if (sub_osc_enable) sub_divider <= sub_divider + 1'b1;
                 if (audio_enable) gp4_divider <= sample_tick ? 10'd0 : gp4_divider + 1'b1;

@@ -121,7 +121,9 @@ static int render(Vsc55 &dut, char **argv)
         throw std::runtime_error("SC-55 simulation exceeded its cycle limit");
     if (next != input.events.end())
         throw std::runtime_error("SC-55 did not receive every scheduled MIDI byte");
-    if (max_interval > (model == 0 ? 1564 : 1512))
+    // The GP emits a frame's first sample two clocks after its sample tick and
+    // the second sample on the tick, so gaps alternate around the period.
+    if (max_interval > (model == 0 ? 1565 : 1513))
         throw std::runtime_error("SC-55 missed a PCM output slot");
     std::printf("%u PCM frames, %llu clocks (%llu after first frame), max gap %llu clocks, %llu ROM reads, %u startup frames\n",
                 frames, static_cast<unsigned long long>(cycles),
