@@ -187,6 +187,10 @@ module qmtech_486 #(
     wire [27:4] video_addr;
     wire [15:0] video_sel;
     wire [127:0] video_wdata, video_rdata;
+    wire sc55_cyc, sc55_stb, sc55_we, sc55_stall, sc55_ack;
+    wire [27:4] sc55_addr;
+    wire [15:0] sc55_sel;
+    wire [127:0] sc55_wdata, sc55_rdata;
     wire ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write;
     wire [1:0] ddr_id, ddr_ack_id;
     wire perf_hit, perf_fill, perf_read_drain, perf_write_drain;
@@ -231,9 +235,8 @@ module qmtech_486 #(
         .stall(ram_slave_stall), .ack(ram_slave_ack), .rdata(ram_rdata),
         .video_cyc, .video_stb, .video_we, .video_addr, .video_sel, .video_wdata,
         .video_stall, .video_ack, .video_rdata,
-        // The SC-55 ROM port is not connected yet.
-        .sc55_cyc(1'b0), .sc55_stb(1'b0), .sc55_we(1'b0), .sc55_addr(24'b0), .sc55_sel(16'b0),
-        .sc55_wdata(128'b0), .sc55_stall(), .sc55_ack(), .sc55_rdata(),
+        .sc55_cyc, .sc55_stb, .sc55_we, .sc55_addr, .sc55_sel, .sc55_wdata,
+        .sc55_stall, .sc55_ack, .sc55_rdata,
         .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_id, .ddr_ack_id,
         .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,
         .ddr3_ck_p, .ddr3_ck_n, .ddr3_reset_n, .ddr3_cke, .ddr3_odt,
@@ -254,11 +257,13 @@ module qmtech_486 #(
     wire dsp_cyc, dsp_ack, dsp_irq, dma_dreq, dma_dack;
     wire [31:0] dsp_rdata;
     wire [7:0] dma_data;
-    wire [5:0] master_volume, fm_volume, pcm_volume;
+    wire [5:0] master_volume, fm_volume, pcm_volume, line_volume;
     wire mpu_cyc, mpu_ack, mpu_irq;
     wire [31:0] mpu_rdata;
-    wire dsp_midi_valid, mpu_midi_valid, midi_ready;
-    wire [7:0] dsp_midi_data, mpu_midi_data;
+    wire dsp_midi_valid, mpu_midi_valid, midi_ready, midi_byte_valid;
+    wire [7:0] dsp_midi_data, mpu_midi_data, midi_byte;
+    wire sc55_io_cyc, sc55_io_ack;
+    wire [31:0] sc55_io_rdata;
     wire kbd_cyc, kbd_ack, kbd_irq, fast_a20_port;
     wire sd_cyc, sd_ack;
     wire perf_cyc, perf_ack;
@@ -281,17 +286,19 @@ module qmtech_486 #(
         .opl_cyc, .opl_ack, .opl_rdata,
         .dsp_cyc, .dsp_ack, .dsp_rdata,
         .mpu_cyc, .mpu_ack, .mpu_rdata,
+        .sc55_cyc(sc55_io_cyc), .sc55_ack(sc55_io_ack), .sc55_rdata(sc55_io_rdata),
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );
 
     sbpro_mixer mixer (
         .clk(wb_clk), .reset(cpu_reset), .cyc(mixer_cyc), .stb(io_stb), .we(io_we),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(mixer_ack), .rdata(mixer_rdata),
-        .master_volume, .fm_volume, .pcm_volume, .pcm_stereo, .pcm_filter_bypass
+        .master_volume, .fm_volume, .pcm_volume, .line_volume, .pcm_stereo, .pcm_filter_bypass
     );
 
-    // General MIDI output. The DSP's MIDI commands and the MPU-401 share one
-    // 31,250-baud port. The line and byte strobe await a synthesizer.
+    // General MIDI. The DSP's MIDI commands and the MPU-401 share one
+    // 31,250-baud port, which paces the bytes to the SC-55. The board has no
+    // MIDI connector.
     mpu401 mpu (
         .clk(wb_clk), .reset(cpu_reset), .cyc(mpu_cyc), .stb(io_stb), .we(io_we),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(mpu_ack), .rdata(mpu_rdata), .irq(mpu_irq),
@@ -300,13 +307,37 @@ module qmtech_486 #(
     midi_port #(.WB_HZ(WB_HZ)) midi (
         .clk(wb_clk), .reset(cpu_reset), .dsp_valid(dsp_midi_valid), .mpu_valid(mpu_midi_valid),
         .dsp_data(dsp_midi_data), .mpu_data(mpu_midi_data), .ready(midi_ready),
-        .tx(), .byte_valid(), .byte_data()
+        .tx(), .byte_valid(midi_byte_valid), .byte_data(midi_byte)
     );
 
     if (DDR3_ENABLED) begin : video
         wire pixel_clk, opl_clk, fm_valid;
         wire signed [15:0] fm_pcm [1:0];
         wire [15:0] dsp_pcm;
+        // The SC-55 survives CPU resets. Its output reaches the mixer's line
+        // input through the resampler.
+        wire sc55_pcm_valid, sc55_running, line_request, line_valid;
+        wire signed [15:0] sc55_left, sc55_right;
+        wire signed [15:0] line_pcm [1:0];
+        wire [1:0] sc55_model;
+        wire [4:0] sc55_slots;
+        sc55_host #(.CLOCK_HZ(WB_HZ)) sc55 (
+            .clk(wb_clk), .reset(!clock_ready),
+            .io_cyc(sc55_io_cyc), .io_stb, .io_we, .io_addr(io_addr[3:2]), .io_sel, .io_wdata,
+            .io_ack(sc55_io_ack), .io_rdata(sc55_io_rdata),
+            .midi_valid(midi_byte_valid), .midi_data(midi_byte),
+            .ddr_cyc(sc55_cyc), .ddr_stb(sc55_stb), .ddr_we(sc55_we), .ddr_addr(sc55_addr),
+            .ddr_sel(sc55_sel), .ddr_wdata(sc55_wdata), .ddr_stall(sc55_stall), .ddr_ack(sc55_ack),
+            .ddr_rdata(sc55_rdata),
+            .pcm_valid(sc55_pcm_valid), .pcm_left(sc55_left), .pcm_right(sc55_right),
+            .model(sc55_model), .voice_slots(sc55_slots), .running(sc55_running)
+        );
+        sc55_resampler resampler (
+            .clk(wb_clk), .reset(!clock_ready), .active(sc55_running), .gp4(sc55_model != 0),
+            .voice_slots(sc55_slots), .in_valid(sc55_pcm_valid), .in_left(sc55_left), .in_right(sc55_right),
+            .request(line_request), .out_valid(line_valid), .out_left(line_pcm[0]), .out_right(line_pcm[1]),
+            .slips()
+        );
         sbpro_dsp #(.WB_HZ(WB_HZ)) dsp (
             .clk(wb_clk), .reset(cpu_reset), .cyc(dsp_cyc), .stb(io_stb), .we(io_we),
             .addr(io_addr[3:2]), .sel(io_sel), .wdata(io_wdata), .ack(dsp_ack), .rdata(dsp_rdata),
@@ -326,8 +357,8 @@ module qmtech_486 #(
         vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(RAM_COMBINE_WRITES),
                       .HDMI_INVERT(HDMI_INVERT)) device (
             .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .speaker,
-            .master_volume, .fm_volume, .pcm_volume, .pcm_filter_bypass,
-            .pixel_clk, .opl_clk, .fm_valid, .fm_pcm, .dsp_pcm,
+            .master_volume, .fm_volume, .pcm_volume, .line_volume, .pcm_filter_bypass,
+            .pixel_clk, .opl_clk, .fm_valid, .fm_pcm, .dsp_pcm, .line_request, .line_valid, .line_pcm,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
             .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
@@ -341,6 +372,7 @@ module qmtech_486 #(
         );
     end else begin : no_video
         assign {dsp_ack, dsp_rdata, dsp_irq, dma_dreq, dma_write_data, dsp_midi_valid, dsp_midi_data} = '0;
+        assign {sc55_io_ack, sc55_io_rdata, sc55_cyc, sc55_stb, sc55_we, sc55_addr, sc55_sel, sc55_wdata} = '0;
         assign {opl_ack, opl_rdata, vga_io_ack, vga_io_stall, vga_io_rdata, vga_mem_ack, vga_mem_stall, vga_mem_rdata, vga_underrun, vga_frame_visible,
                 video_cyc, video_stb, video_we, video_addr, video_sel, video_wdata} = '0;
         for (genvar lane = 0; lane < 3; lane++) begin : tmds_idle

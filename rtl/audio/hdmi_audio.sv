@@ -1,11 +1,15 @@
 module hdmi_audio (
     input  wire        wb_clk, speaker, pixel_clk, pixel_reset,
-    input  wire [5:0]  master_volume, fm_volume, pcm_volume,
+    input  wire [5:0]  master_volume, fm_volume, pcm_volume, line_volume,
     input  wire        pcm_filter_bypass,
     // FM is in the pixel clock domain. The DSP supplies signed bytes on WB.
     input  wire        fm_valid,
     input  wire signed [15:0] fm_pcm [1:0],
     input  wire [15:0] dsp_pcm,
+    // The line input asks its source for one sample per HDMI tick on WB.
+    output wire        line_request,
+    input  wire        line_valid,
+    input  wire signed [15:0] line_pcm [1:0],
     output wire        audio_clk,
     output logic [15:0] samples [1:0]
 );
@@ -38,9 +42,9 @@ module hdmi_audio (
         .measure_tick(audio_divider != HALF_PERIOD), .pcm(speaker_pcm)
     );
 
-    wire [34:0] audio_inputs = {dsp_pcm, pcm_filter_bypass, master_volume, fm_volume, pcm_volume};
-    logic [34:0] sending = '0;
-    wire [34:0] received;
+    wire [40:0] audio_inputs = {line_volume, dsp_pcm, pcm_filter_bypass, master_volume, fm_volume, pcm_volume};
+    logic [40:0] sending = '0;
+    wire [40:0] received;
     logic send = 1'b0;
     wire received_ack;
     always_ff @(posedge wb_clk) begin
@@ -51,17 +55,55 @@ module hdmi_audio (
             send <= 1'b1;
         end
     end
-    xpm_cdc_handshake #(.WIDTH(35), .DEST_EXT_HSK(0)) audio_crossing (
+    xpm_cdc_handshake #(.WIDTH(41), .DEST_EXT_HSK(0)) audio_crossing (
         .src_clk(wb_clk), .src_in(sending), .src_send(send), .src_rcv(received_ack),
         .dest_clk(pixel_clk), .dest_out(received), .dest_req(), .dest_ack(1'b0)
     );
 
-    logic [18:0] sample_controls;
+    logic [24:0] sample_controls;
     logic [1:0] mix_pipeline;
     always_ff @(posedge pixel_clk) begin
         mix_pipeline <= pixel_reset ? 2'b0 : {mix_pipeline[0], sample_tick};
         if (sample_tick)
-            sample_controls <= received;
+            sample_controls <= {received[40:35], received[18:0]};
+    end
+    wire [5:0] line_levels = sample_controls[24:19];
+
+    // Each HDMI tick requests the next line sample, which arrives well
+    // before the following tick and is mixed then.
+    logic line_toggle = 1'b0;
+    always_ff @(posedge pixel_clk)
+        if (sample_tick) line_toggle <= !line_toggle;
+    wire line_toggle_wb;
+    xpm_cdc_single #(.SRC_INPUT_REG(0)) line_request_crossing (
+        .src_clk(pixel_clk), .src_in(line_toggle), .dest_clk(wb_clk), .dest_out(line_toggle_wb)
+    );
+    logic line_toggle_seen = 1'b0;
+    always_ff @(posedge wb_clk)
+        line_toggle_seen <= line_toggle_wb;
+    assign line_request = line_toggle_wb != line_toggle_seen;
+    logic [31:0] line_sending = '0;
+    logic line_send = 1'b0;
+    wire line_received_ack, line_arrived;
+    wire [31:0] line_received;
+    always_ff @(posedge wb_clk) begin
+        if (line_received_ack)
+            line_send <= 1'b0;
+        else if (!line_send && line_valid) begin
+            line_sending <= {line_pcm[1], line_pcm[0]};
+            line_send <= 1'b1;
+        end
+    end
+    xpm_cdc_handshake #(.WIDTH(32), .DEST_EXT_HSK(0)) line_crossing (
+        .src_clk(wb_clk), .src_in(line_sending), .src_send(line_send), .src_rcv(line_received_ack),
+        .dest_clk(pixel_clk), .dest_out(line_received), .dest_req(line_arrived), .dest_ack(1'b0)
+    );
+    logic signed [15:0] line_samples [1:0];
+    always_ff @(posedge pixel_clk) begin
+        if (pixel_reset)
+            line_samples <= '{default: '0};
+        else if (line_arrived)
+            {line_samples[1], line_samples[0]} <= line_received;
     end
     wire bypass_filter = sample_controls[18];
     wire [5:0] master_levels = sample_controls[17:12];
@@ -123,9 +165,9 @@ module hdmi_audio (
         // volume product. Keep the full result until the HDMI output clips.
         wire signed [27:0] fm_product = resampled_fm * gain(fm_levels[LEVEL_OFFSET +: 3]);
         wire signed [17:0] fm = 18'((fm_product + 28'sd128) >>> 8);
-        logic signed [18:0] mixed;
-        wire signed [30:0] master_product = mixed * gain(master_levels[LEVEL_OFFSET +: 3]);
-        wire signed [18:0] output_sample = 19'((master_product + 31'sd512) >>> 10);
+        logic signed [19:0] mixed;
+        wire signed [31:0] master_product = mixed * gain(master_levels[LEVEL_OFFSET +: 3]);
+        wire signed [19:0] output_sample = 20'((master_product + 32'sd512) >>> 10);
 
         always_ff @(posedge pixel_clk) begin
             if (pixel_reset) begin
@@ -148,7 +190,8 @@ module hdmi_audio (
                     filtered_voice_q6 <= 22'(27'(filtered_voice_q6) + (filter_delta >>> 5));
                 end
                 if (mix_pipeline[0])
-                    mixed <= 19'(speaker_pcm) + 19'(fm) + 19'(scale(voice, voice_levels[LEVEL_OFFSET +: 3]));
+                    mixed <= 20'(speaker_pcm) + 20'(fm) + 20'(scale(voice, voice_levels[LEVEL_OFFSET +: 3])) +
+                             20'(scale(line_samples[ch], line_levels[LEVEL_OFFSET +: 3]));
                 if (mix_pipeline[1])
                     samples[ch] <= output_sample > 32767 ? 16'sh7fff :
                                    output_sample < -32768 ? 16'sh8000 : 16'(output_sample);

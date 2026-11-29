@@ -1,0 +1,37 @@
+// The SC-55 host with taps on its core for the C++ driver.
+module sc55_host_tb (
+    input  wire         clk, reset,
+    input  wire         io_cyc, io_stb, io_we,
+    input  wire [3:2]   io_addr,
+    input  wire [3:0]   io_sel,
+    input  wire [31:0]  io_wdata,
+    output wire         io_ack,
+    output wire [31:0]  io_rdata,
+    input  wire         midi_valid,
+    input  wire [7:0]   midi_data,
+    output wire         ddr_cyc, ddr_stb, ddr_we,
+    output wire [27:4]  ddr_addr,
+    output wire [15:0]  ddr_sel,
+    output wire [127:0] ddr_wdata,
+    input  wire         ddr_stall, ddr_ack,
+    input  wire [127:0] ddr_rdata,
+    output wire         pcm_valid,
+    output wire signed [15:0] pcm_left, pcm_right,
+    output wire [1:0]   model,
+    output wire [4:0]   voice_slots,
+    output wire         running,
+    output wire         gp_write,
+    output wire [5:0]   gp_addr,
+    output wire [7:0]   gp_data,
+    output wire         rom_ready,
+    output wire [21:0]  rom_addr,
+    output wire [31:0]  rom_data
+);
+    sc55_host host (.*);
+    assign gp_write = host.synth.gp_write;
+    assign gp_addr = host.synth.gp_addr;
+    assign gp_data = host.synth.gp_data;
+    assign rom_ready = host.rom_ready;
+    assign rom_addr = host.rom_addr;
+    assign rom_data = host.rom_data;
+endmodule

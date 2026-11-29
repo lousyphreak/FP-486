@@ -4,12 +4,15 @@ module vga_display #(
     parameter bit HDMI_INVERT = 1'b1
 ) (
     input  wire clk, clock_ready, ref_clk, cpu_reset, speaker,
-    input  wire [5:0] master_volume, fm_volume, pcm_volume,
+    input  wire [5:0] master_volume, fm_volume, pcm_volume, line_volume,
     input  wire pcm_filter_bypass,
     output wire pixel_clk, opl_clk,
     input  wire fm_valid,
     input  wire signed [15:0] fm_pcm [1:0],
     input  wire [15:0] dsp_pcm,
+    output wire line_request,
+    input  wire line_valid,
+    input  wire signed [15:0] line_pcm [1:0],
     input  wire io_cyc, io_stb, io_we, io_timing_port, io_vesa_port,
     input  wire [5:2] io_addr,
     input  wire [3:0] io_sel,
@@ -158,8 +161,8 @@ module vga_display #(
     wire [15:0] samples [1:0];
     hdmi_audio audio (
         .wb_clk(clk), .speaker, .pixel_clk, .pixel_reset,
-        .master_volume, .fm_volume, .pcm_volume, .pcm_filter_bypass,
-        .fm_valid, .fm_pcm, .dsp_pcm,
+        .master_volume, .fm_volume, .pcm_volume, .line_volume, .pcm_filter_bypass,
+        .fm_valid, .fm_pcm, .dsp_pcm, .line_request, .line_valid, .line_pcm,
         .audio_clk, .samples
     );
 

@@ -4,14 +4,15 @@ module sbpro_mixer (
     input  wire [15:0] wdata,
     output logic       ack,
     output logic [31:0] rdata,
-    output logic [5:0] master_volume, fm_volume, pcm_volume,
+    output logic [5:0] master_volume, fm_volume, pcm_volume, line_volume,
     output logic       pcm_stereo, pcm_filter_bypass
 );
     localparam logic [5:0] RESET_MASTER_VOLUME = {3'd2, 3'd2};
     localparam logic [5:0] RESET_SOURCE_VOLUME = {3'd4, 3'd4};
     logic [7:0] index;
-    // CT1345 controls for the board's unconnected analog sources.
-    logic [5:0] cd_volume, line_volume;
+    // CT1345 controls for the board's unconnected analog sources. Line in
+    // carries the SC-55.
+    logic [5:0] cd_volume;
     logic [1:0] mic_volume;
     logic [3:0] input_control;
     wire access = cyc && stb && !reset;

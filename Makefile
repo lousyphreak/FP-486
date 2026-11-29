@@ -20,8 +20,11 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech
 	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
 	io/sbpro_mixer.sv io/sbpro_fm.sv io/sbpro_dsp.sv io/mpu401.sv io/midi_port.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
+	audio/sc55_host.sv audio/sc55_rom_cache.sv audio/sc55_resampler.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv \
 	debug/ram_counters.sv)
+SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
+RTL += $(SC55_RTL)
 RTL += $(wildcard rtl/video/hdmi/*.sv) rtl/video/vga_types.sv \
        rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_memory.sv rtl/video/vga_scanout.sv \
        rtl/video/vga_display.sv
@@ -30,13 +33,22 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico midi-test cache-test shadow-test arbiter-test
+.PHONY: all bios bitstream pico dos midi-test cache-test shadow-test arbiter-test resampler-test sc55-test
 
 all: bios
 
 bios: $(BOOT_MEM)
 
 bitstream: $(BITSTREAM)
+
+# DOS tools, built with Open Watcom (WATCOM, default /opt/watcom).
+WATCOM ?= /opt/watcom
+dos: build/dos/SC55.EXE
+
+build/dos/SC55.EXE: firmware/dos/sc55.c
+	mkdir -p $(@D)
+	cd $(@D) && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$$PATH \
+	    wcl -q -bt=dos -ms -3 -os -wx -we -fe=SC55.EXE $(abspath $<)
 
 pico:
 	cmake -S firmware/pico -B build/pico
@@ -68,6 +80,32 @@ build/arbiter-tb/Vddr_arbiter_tb: $(ARBITER_TB_RTL) rtl/memory/sim/ddr_arbiter_t
 	mkdir -p $(@D)
 	+verilator --cc --exe --build -j 8 --top-module ddr_arbiter_tb --Mdir $(@D) \
 	    $(ARBITER_TB_RTL) $(abspath rtl/memory/sim/ddr_arbiter_tb.cpp)
+
+resampler-test: build/resampler-tb/Vsc55_resampler
+	$< rtl/audio/sc55_resampler.mem
+
+build/resampler-tb/Vsc55_resampler: rtl/audio/sc55_resampler.sv rtl/audio/sc55_resampler.mem rtl/audio/sim/sc55_resampler_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module sc55_resampler --Mdir $(@D) \
+	    -GCOEFFICIENT_FILE='"$(abspath rtl/audio/sc55_resampler.mem)"' \
+	    rtl/audio/sc55_resampler.sv $(abspath rtl/audio/sim/sc55_resampler_tb.cpp)
+
+# Uses your own SC-55 ROM dumps, one directory per release as in
+# rtl/audio/sc55/README.md. Runs each model at typical and 200-clock DDR3 latency.
+SC55_ROMS ?= $(wildcard firmware/roland/sc55/mk1-v1.21 firmware/roland/sc55/mk2-v1.01 firmware/roland/sc55/st-v1.01)
+SC55_CASES ?= gm-note polyphony
+SC55_HOST_TB_RTL := rtl/board/memory_map_pkg.sv $(SC55_RTL) rtl/audio/sc55_rom_cache.sv rtl/audio/sc55_host.sv \
+	rtl/audio/sim/sc55_host_tb.sv
+
+sc55-test: build/sc55-host-tb/Vsc55_host_tb
+	$(if $(SC55_ROMS),,$(error Set SC55_ROMS to one or more SC-55 ROM directories))
+	python3 rtl/audio/sim/sc55_host_test.py $< build/sc55-host-tb/run $(foreach rom,$(SC55_ROMS),--rom $(rom)) \
+	    $(foreach case,$(SC55_CASES),--case $(case)) --latency typ --latency 200
+
+build/sc55-host-tb/Vsc55_host_tb: $(SC55_HOST_TB_RTL) rtl/audio/sim/sc55_host_tb.cpp rtl/audio/sc55/sim/sim_inputs.h
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 24 -O3 --top-module sc55_host_tb --Mdir $(@D) \
+	    -CFLAGS "-O2 -I$(abspath rtl/audio/sc55/sim)" $(SC55_HOST_TB_RTL) $(abspath rtl/audio/sim/sc55_host_tb.cpp)
 
 SHADOW_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/ddr_write_buffer.sv rtl/memory/ram_cache.sv \
 	rtl/bus/wb_ram_arbiter.sv rtl/memory/rom_shadow.sv rtl/memory/sim/rom_shadow_tb.sv
@@ -104,7 +142,7 @@ build/led_gamma.mem: Makefile
 	mkdir -p build
 	python3 -c 'for level in range(256): print(f"{round(4096 * (level / 255) ** 2.2):04x}")' > $@
 
-$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem
+$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/sc55_resampler.mem rtl/audio/sc55/sc55_timing.tcl
 	mkdir -p "$(@D)"
-	cp $(BOOT_MEM) build/led_gamma.mem "$(@D)/"
+	cp $(BOOT_MEM) build/led_gamma.mem rtl/audio/sc55_resampler.mem "$(@D)/"
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

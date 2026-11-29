@@ -21,6 +21,8 @@ set cpu_clock_source [get_pins clocks/cpu_clock_out/C]
 create_generated_clock -name cpu_bus -source $cpu_clock_source -edges $cpu_edges [get_ports cpu_clk]
 source [file join $project_dir constraints cpu_timing.tcl]
 source [file join $project_dir constraints cpu_placement.tcl]
+source [file join $project_dir rtl audio sc55 sc55_timing.tcl]
+sc55_timing video.sc55/synth
 create_clock -name audio_sample -period 20833.333 [get_pins -hier -filter {NAME =~ */audio_clock_q_reg/Q}]
 set pixel_clock [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */pixel_buffer/O}]]
 set opl_clock [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */opl_buffer/O}]]

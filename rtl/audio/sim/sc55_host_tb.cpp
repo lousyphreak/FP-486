@@ -1,0 +1,236 @@
+// Drives the SC-55 host only through its I/O registers and MIDI input, with
+// the ROM window in a DDR3 model. Uploads the packed ROM image, checks
+// read-back, the information words and refused writes, starts the SC-55,
+// plays a MIDI fixture and writes PCM and GP captures for the Python checks.
+// Every word the ROM caches return is compared with the image. The run
+// fails on a skipped synthesis frame, a refused MIDI byte or a CPU fault.
+#include "Vsc55_host_tb.h"
+#include "sim_inputs.h"
+#include <cinttypes>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <fstream>
+#include <iterator>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static Vsc55_host_tb t;
+static std::mt19937_64 rng(5);
+static uint64_t now = 0;
+static int errors = 0;
+#define CHECK(c, ...) do { if (!(c)) { if (errors++ < 20) { std::printf("FAIL line %d at %" PRIu64 ": ", __LINE__, now); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
+
+static constexpr uint32_t WINDOW = 4u << 20;
+static constexpr uint32_t BASE_LINE = 0xe00000;   // E000000h >> 4
+static std::vector<uint8_t> image, ddr(WINDOW, 0xa5);
+static std::string latency_mode;
+
+struct Reply { uint64_t ready; uint32_t data[4]; };
+static std::deque<Reply> replies;
+static uint64_t last_ready = 0, ddr_reads = 0, ddr_writes = 0;
+static uint64_t latency()
+{
+    if (latency_mode == "200") return 200;
+    return 25 + (rng() % 100 < 30 ? rng() % 61 : 0);
+}
+
+static uint64_t rom_checks = 0;
+// One clock with the DDR3 model. Returns after the rising edge.
+static void tick()
+{
+    const bool reply = !replies.empty() && replies.front().ready <= now;
+    t.ddr_ack = reply;
+    for (int i = 0; i < 4; ++i) t.ddr_rdata[i] = reply ? replies.front().data[i] : 0xdeadbeef;
+    t.ddr_stall = rng() % 100 < 15;
+    t.clk = 0;
+    t.eval();
+    if (t.ddr_stb && !t.ddr_stall) {
+        CHECK((t.ddr_addr >> 18) == (BASE_LINE >> 18), "DDR3 line %06x outside the SC-55 window", t.ddr_addr);
+        const uint32_t base = (t.ddr_addr & 0x3ffff) << 4;
+        Reply r{};
+        for (int b = 0; b < 16; ++b) {
+            if (t.ddr_we && (t.ddr_sel >> b & 1)) ddr[base + b] = uint8_t(t.ddr_wdata[b / 4] >> (8 * (b % 4)));
+            r.data[b / 4] |= uint32_t(ddr[base + b]) << (8 * (b % 4));
+        }
+        (t.ddr_we ? ddr_writes : ddr_reads)++;
+        r.ready = std::max(now + latency(), last_ready + 1);
+        last_ready = r.ready;
+        replies.push_back(r);
+    }
+    if (t.rom_ready) {
+        const uint32_t a = t.rom_addr & ~3u;
+        const uint32_t want = image[a] | image[a + 1] << 8 | image[a + 2] << 16 | uint32_t(image[a + 3]) << 24;
+        CHECK(t.rom_data == want, "ROM %06x returned %08x, expected %08x", t.rom_addr, t.rom_data, want);
+        ++rom_checks;
+    }
+    if (reply) replies.pop_front();
+    t.clk = 1;
+    t.eval();
+    ++now;
+}
+
+// One I/O access as the board's I/O stage issues it: STB for one clock,
+// then CYC until ACK.
+static uint32_t io(bool write, int reg, uint32_t data = 0, unsigned sel = 0xf)
+{
+    t.io_cyc = 1;
+    t.io_stb = 1;
+    t.io_we = write;
+    t.io_addr = reg;
+    t.io_sel = sel;
+    t.io_wdata = data;
+    for (int n = 0;; ++n) {
+        t.clk = 0;
+        t.eval();
+        const bool ack = t.io_ack;
+        const uint32_t rdata = t.io_rdata;
+        tick();
+        t.io_stb = 0;
+        if (ack) {
+            t.io_cyc = 0;
+            return rdata;
+        }
+        if (n > 100000) throw std::runtime_error("no I/O ACK");
+    }
+}
+static uint32_t word_at(const std::vector<uint8_t> &m, uint32_t a)
+{
+    return m[a] | m[a + 1] << 8 | m[a + 2] << 16 | uint32_t(m[a + 3]) << 24;
+}
+enum { ID = 0, CONTROL = 1, ADDRESS = 2, DATA = 3 };
+static uint32_t info(int index)
+{
+    io(true, ADDRESS, 0x80000000u + 4 * index);
+    return io(false, DATA);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 7) {
+        std::fprintf(stderr, "usage: ROM.pack events.txt PCM.bin GP.bin MODEL LATENCY(typ|200)\n");
+        return 2;
+    }
+    std::ifstream rom_file(argv[1], std::ios::binary);
+    image.assign(std::istreambuf_iterator<char>{rom_file}, {});
+    image.resize(WINDOW, 0xff);
+    const auto input = read_inputs(argv[2]);
+    std::ofstream audio(argv[3], std::ios::binary), writes(argv[4], std::ios::binary);
+    const unsigned model = std::stoul(argv[5]);
+    latency_mode = argv[6];
+
+    t.reset = 1;
+    for (int i = 0; i < 8; ++i) tick();
+    t.reset = 0;
+    for (int i = 0; i < 600; ++i) tick();   // cache clear
+    CHECK(io(false, ID) == 0x35354353, "ID");
+    CHECK((io(false, CONTROL) & 0xff) == 0, "status after reset");
+    io(true, CONTROL, model << 1);
+
+    // Upload: dword writes, then rewrite one block with byte and word writes.
+    io(true, ADDRESS, 0);
+    for (uint32_t a = 0; a < WINDOW; a += 4) io(true, DATA, word_at(image, a));
+    for (uint32_t a = 0x2000; a < 0x2400; ++a) {
+        io(true, ADDRESS, a & ~3u);
+        io(true, DATA, uint32_t(image[a]) << (8 * (a & 3)), 1u << (a & 3));
+    }
+    for (uint32_t a = 0x2400; a < 0x2800; a += 2) {
+        io(true, ADDRESS, a & ~3u);
+        io(true, DATA, uint32_t(image[a] | image[a + 1] << 8) << (8 * (a & 3)), 3u << (a & 3));
+    }
+    // Read-back, including a run across line boundaries.
+    for (int i = 0; i < 2000; ++i) {
+        const uint32_t a = uint32_t(rng() % WINDOW) & ~3u;
+        io(true, ADDRESS, a);
+        const uint32_t got = io(false, DATA);
+        CHECK(got == word_at(image, a), "read-back %06x: %08x, expected %08x", a, got, word_at(image, a));
+    }
+    io(true, ADDRESS, 0x2000 - 8);
+    for (uint32_t a = 0x2000 - 8; a < 0x2800; a += 4) {
+        const uint32_t got = io(false, DATA);
+        CHECK(got == word_at(image, a), "sequential read-back %06x: %08x", a, got);
+    }
+    CHECK(info(0) == 0x0e000000, "window base");
+    CHECK(info(5) == 1, "version");
+    CHECK(ddr == image, "DDR3 window differs from the image after upload");
+
+    // A write while starting is refused and leaves memory alone.
+    io(true, CONTROL, 1 | model << 1);
+    io(true, ADDRESS, 0x100);
+    io(true, DATA, ~word_at(image, 0x100));
+    CHECK(io(false, CONTROL) & 0x80, "refused write not reported");
+    io(true, CONTROL, 0x81 | model << 1);
+    CHECK(!(io(false, CONTROL) & 0x80), "refused bit not cleared");
+    uint64_t start = now;
+    while (!(io(false, CONTROL) & 8)) {
+        if (now - start > 2'000'000) throw std::runtime_error("SC-55 did not start");
+    }
+    std::printf("start sequence took %" PRIu64 " clocks\n", now - start);
+    CHECK(ddr == image, "DDR3 window changed");
+
+    // Play the fixture as rtl.cpp does: count frames after the firmware
+    // enables oversampling, then skip the warm-up frames.
+    auto next = input.events.begin();
+    bool configured = false;
+    uint32_t frames = 0, warmup = input.warmup;
+    const uint64_t limit = now + 300'000'000ull + (uint64_t(input.frames) + input.warmup) * 80'000ull;
+    while (frames < input.frames && now < limit) {
+        t.clk = 0;
+        t.eval();
+        if (t.pcm_valid && configured) {
+            if (warmup) --warmup;
+            else {
+                write_u32(audio, (uint32_t(uint16_t(t.pcm_right)) << 16) | uint16_t(t.pcm_left));
+                ++frames;
+            }
+        }
+        if (t.gp_write) {
+            write_u32(writes, (uint32_t(t.gp_addr) << 8) | t.gp_data);
+            if (t.gp_addr == 0x3c && (t.gp_data & 0x40)) configured = true;
+        }
+        // The board's MIDI port delivers each byte as a one-clock strobe.
+        const int64_t event_frame = int64_t(frames) - warmup;
+        t.midi_valid = configured && next != input.events.end() && next->frame <= event_frame;
+        if (t.midi_valid) {
+            t.midi_data = next->data;
+            ++next;
+        }
+        tick();
+        t.midi_valid = 0;
+    }
+    if (frames != input.frames) throw std::runtime_error("SC-55 run exceeded its clock limit");
+    CHECK(next == input.events.end(), "MIDI bytes left over");
+    const uint32_t status = io(false, CONTROL);
+    CHECK(!(status & 0x60), "CPU fault, status %02x, H8 PC %06x", status & 0xff, info(1));
+    const uint32_t missed = info(3), refused = info(4);
+    CHECK(missed == 0, "%u skipped synthesis frames", missed);
+    CHECK(refused == 0, "%u refused MIDI bytes", refused);
+
+    // Stop, update one word, start again and wait for output.
+    io(true, CONTROL, model << 1);
+    while (io(false, CONTROL) & 0x18) {}
+    io(true, ADDRESS, 0x3ffffc);
+    io(true, DATA, 0x12345678);
+    io(true, ADDRESS, 0x3ffffc);
+    CHECK(io(false, DATA) == 0x12345678, "upload after stop");
+    image[0x3ffffc] = 0x78; image[0x3ffffd] = 0x56; image[0x3ffffe] = 0x34; image[0x3fffff] = 0x12;
+    io(true, CONTROL, 1 | model << 1);
+    while (!(io(false, CONTROL) & 8)) {}
+    uint64_t restart = now;
+    int samples = 0;
+    while (samples < 64 && now - restart < 50'000'000) {
+        tick();
+        samples += t.pcm_valid;
+    }
+    CHECK(samples == 64, "no output after restart");
+
+    std::printf("%u frames, %" PRIu64 " ROM words checked, %" PRIu64 " DDR3 reads, %" PRIu64
+                " DDR3 writes, %u skipped frames, %u refused MIDI bytes\n",
+                frames, rom_checks, ddr_reads, ddr_writes, missed, refused);
+    t.final();
+    std::printf("%s: %d errors\n", errors ? "FAILED" : "PASSED", errors);
+    return errors != 0;
+}
