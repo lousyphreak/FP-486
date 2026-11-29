@@ -149,14 +149,14 @@ static void directed()
     CHECK(r.ack == r.accept + 1, "write to a cached line took %" PRIu64 " clocks", r.ack - r.accept);
     r = read(line + 8);
     CHECK(r.ack == r.accept + 1, "hit after a store took %" PRIu64 " clocks", r.ack - r.accept);
-    // A read miss of a buffered line waits for that line's drain, then
-    // offers its demand read the next clock at the latest.
+    // A read miss of a buffered line forces that line's drain, which the
+    // buffer offers from registers a clock later. The demand read follows it.
     idle(400);
     write(0x300000, 0x11223344);
     r = read(0x300000);
     // The controller orders commands, so the read need only follow the drain.
     CHECK(drain_ack != UINT64_MAX && drain_ack < r.ack, "dependent read overtook the drain");
-    CHECK(demand_offer <= r.accept + 2, "dependent read offered %+" PRId64 " clocks after acceptance",
+    CHECK(demand_offer <= r.accept + 3, "dependent read offered %+" PRId64 " clocks after acceptance",
           int64_t(demand_offer - r.accept));
     std::printf("dependent read: drain reply %+" PRId64 ", demand offer %+" PRId64 ", ACK %+" PRId64 " clocks\n",
                 int64_t(drain_ack - r.accept), int64_t(demand_offer - r.accept), int64_t(r.ack - r.accept));

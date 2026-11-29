@@ -5,7 +5,7 @@ module ddr_write_buffer (
     input  wire [15:0]  sel,
     input  wire [127:0] wdata,
     input  wire         force_drain, drain_start, drain_done,
-    output wire         ready, pending, submitted, next_dependency, prefetch_pending, drain_ready,
+    output wire         ready, next_ready, pending, submitted, next_dependency, prefetch_pending, drain_ready,
     output wire [27:4]  drain_addr,
     output wire [15:0]  drain_sel,
     output wire [127:0] drain_data
@@ -36,10 +36,34 @@ module ddr_write_buffer (
     wire next_tail_match = tail_valid && addresses[!head] == next_addr;
     assign next_dependency = drain_done ? next_tail_match :
                              (next_head_match && !active && !drain_start) || next_tail_match;
-    assign prefetch_pending = (head_valid && addresses[head] == prefetch_addr) ||
-                              (tail_valid && addresses[!head] == prefetch_addr);
-    assign {drain_addr, drain_sel, drain_data} = {addresses[head], masks[head], data[head]};
-    assign drain_ready = head_valid && !active && (tail_valid || (&drain_sel) || (&age) || force_drain);
+    // Both requests to the controller come from registers, one clock after
+    // the buffer state they describe, so the entry RAMs and address compares
+    // stay off the controller's inputs. A lookahead request to prefetch_addr
+    // waits for the probe and check clocks after the address changes, and a
+    // store to it this clock is included.
+    logic prefetch_pending_q;
+    logic drain_ready_q;
+    logic [27:4] drain_addr_q;
+    logic [15:0] drain_sel_q;
+    logic [127:0] drain_data_q;
+    wire prefetch_match = (head_valid && addresses[head] == prefetch_addr) ||
+                          (tail_valid && addresses[!head] == prefetch_addr);
+    // The drain payload copies the head entry. It is offered only when that
+    // entry was not changed, started or retired in the previous clock.
+    wire drain_now = head_valid && !active && (tail_valid || (&masks[head]) || (&age) || force_drain);
+    wire head_changes = (store && slot == head) || drain_start || drain_done;
+    always_ff @(posedge clk) begin
+        prefetch_pending_q <= !reset && (prefetch_match || (store && addr == prefetch_addr));
+        drain_ready_q <= !reset && drain_now && !head_changes;
+        {drain_addr_q, drain_sel_q, drain_data_q} <= {addresses[head], masks[head], data[head]};
+    end
+    // Whether a store to next_addr can be accepted on the next clock, for a
+    // caller that registers it. Without a store this clock the tail stays,
+    // unless the drain finishes and the tail moves to the head.
+    assign next_ready = drain_done || !tail_valid || next_tail_match;
+    assign prefetch_pending = prefetch_pending_q;
+    assign drain_ready = drain_ready_q;
+    assign {drain_addr, drain_sel, drain_data} = {drain_addr_q, drain_sel_q, drain_data_q};
 
     always_ff @(posedge clk) begin
         if (reset) begin

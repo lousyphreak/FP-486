@@ -67,11 +67,15 @@ module ram_cache #(
     wire [27:4] drain_addr;
     wire [15:0] drain_mask;
     wire [127:0] drain_data;
-    wire buffer_pending, write_pending, store_ready, next_dependency, drain_ready;
+    wire buffer_pending, write_pending, next_store_ready, next_dependency, drain_ready;
     // Whether the read in lookup must wait for a buffered store. Registered
     // from the buffer's prediction to keep the comparison off the path from
     // the lookup decision to the controller.
     logic read_dependency;
+    // Whether the write in lookup can enter the buffer, registered from the
+    // buffer's prediction to keep its address compare off the controller's
+    // inputs. A store is never followed directly by a lookup.
+    logic store_ready;
     wire pf_write_pending;
 
     // A resident line already includes all posted stores. A miss need only
@@ -173,13 +177,13 @@ module ram_cache #(
             .sel(request_mask), .wdata(request_line),
             .force_drain(lookup && (request_lock || (!request_write && read_dependency))),
             .drain_start(accepted && drain), .drain_done(ddr_ack && ddr_ack_id == WRITE_DRAIN),
-            .ready(store_ready), .pending(buffer_pending), .submitted(write_pending),
+            .ready(), .next_ready(next_store_ready), .pending(buffer_pending), .submitted(write_pending),
             .next_dependency, .prefetch_pending(pf_write_pending), .drain_ready,
             .drain_addr, .drain_sel(drain_mask), .drain_data
         );
     end else begin : unbuffered_writes
         assign {drain_addr, drain_mask, drain_data} = '0;
-        assign {buffer_pending, write_pending, store_ready, next_dependency, drain_ready, pf_write_pending} = '0;
+        assign {buffer_pending, write_pending, next_store_ready, next_dependency, drain_ready, pf_write_pending} = '0;
     end
 
     wire demand_fill = completed && !request_write && !request_lock;
@@ -298,8 +302,10 @@ module ram_cache #(
         end
     end
 
-    always_ff @(posedge clk)
+    always_ff @(posedge clk) begin
         read_dependency <= !reset && next_dependency;
+        store_ready <= reset || next_store_ready;
+    end
 
     always_ff @(posedge clk) begin
         if (reset) begin
