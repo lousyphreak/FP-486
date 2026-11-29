@@ -4,7 +4,9 @@
 #define QMTECH_CONSOLE_BAUD 3000000
 #define QMTECH_VBE_FB_BASE 0x0f800000
 #define QMTECH_VBE_FB_SIZE 0x00800000
-#define QMTECH_VGA_RESERVE_BASE (QMTECH_VBE_FB_BASE - 0x40000)
+// The top 32 MiB of DDR3 holds the SC-55 ROM window and video memory. The
+// CPU's RAM decode ends here.
+#define QMTECH_DEVICE_MEMORY_BASE 0x0e000000
 
 void qmtech_memory_setup(void);
 void qmtech_uart_setup(void);

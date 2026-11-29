@@ -35,6 +35,8 @@ No synthesizer or MIDI connector is attached to that output yet. The board has n
 
 `make midi-test` builds a Verilator testbench that drives both devices through their I/O ports. It checks command replies, IRQ 9, busy status while the queue is full, write order across the two devices, and the bits on the 31,250-baud line.
 
+The CPU and ISA DMA use the lower 224 MiB of DDR3, below E000000, as RAM, and SeaBIOS reports that range. The top 32 MiB is device memory that the CPU cannot use as RAM. E000000–E3FFFFF is reserved for the SC-55 ROM window. VGA planar memory starts at F7C0000 and the VESA frame buffer at F800000, which the CPU reaches through the video device. SeaBIOS marks the whole range reserved.
+
 The BIOS and VGA BIOS images are stored in block RAM in the bitstream. Every full CPU reset, at power-on and from the keyboard controller, copies them into DDR3 at F0000 and C0000 and holds the CPU in reset until the copy is done. The copy takes about 1.5 ms of the 10 ms reset. The 486 and the RAM cache then treat both ranges as ordinary write-back memory, so SeaBIOS can update its variables there. ISA DMA reaches them like other memory. The reset vector region at FFFF0000 maps to F0000 but is not cached by the 486. A pulse on SRESET from the Pico does not copy.
 
 The [Pico–FPGA link design](docs/pico-link.md) records the planned wiring, packet framing, and peripheral interfaces. The FPGA's COM1 and keyboard controller are awaiting that link.

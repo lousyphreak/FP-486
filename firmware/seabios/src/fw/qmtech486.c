@@ -11,8 +11,8 @@ qmtech_memory_setup(void)
 {
     e820_add(0, 0xa0000, E820_RAM);
     // The legacy video and option ROM area is excluded from conventional RAM.
-    e820_add(0x100000, QMTECH_VGA_RESERVE_BASE - 0x100000, E820_RAM);
-    e820_add(QMTECH_VGA_RESERVE_BASE, 0x10000000 - QMTECH_VGA_RESERVE_BASE,
+    e820_add(0x100000, QMTECH_DEVICE_MEMORY_BASE - 0x100000, E820_RAM);
+    e820_add(QMTECH_DEVICE_MEMORY_BASE, 0x10000000 - QMTECH_DEVICE_MEMORY_BASE,
              E820_RESERVED);
     e820_add(0xffff0000, 0x10000, E820_RESERVED);
 }
