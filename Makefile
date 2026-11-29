@@ -30,7 +30,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico midi-test
+.PHONY: all bios bitstream pico midi-test cache-test
 
 all: bios
 
@@ -50,6 +50,19 @@ midi-test: build/midi-tb/Vmidi_tb
 build/midi-tb/Vmidi_tb: $(MIDI_TB_RTL) rtl/io/sim/midi_tb.cpp
 	mkdir -p $(@D)
 	+verilator --cc --exe --build -j 8 --top-module midi_tb --Mdir $(@D) $(MIDI_TB_RTL) $(abspath rtl/io/sim/midi_tb.cpp)
+
+# A 64-line cache forces evictions. 16,384 lines in two ways matches the board.
+CACHE_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/sim/xpm_memory_sdpram.sv rtl/memory/ddr_write_buffer.sv \
+	rtl/memory/ram_cache.sv rtl/memory/sim/ram_cache_tb.sv
+CACHE_TB_LINES := 64 16384
+
+cache-test: $(foreach lines,$(CACHE_TB_LINES),build/cache-tb-$(lines)/Vram_cache_tb)
+	set -e; $(foreach lines,$(CACHE_TB_LINES),echo "$(lines) lines:"; build/cache-tb-$(lines)/Vram_cache_tb;)
+
+build/cache-tb-%/Vram_cache_tb: $(CACHE_TB_RTL) rtl/memory/sim/ram_cache_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module ram_cache_tb -GLINES=$* -GWAYS=2 --Mdir $(@D) \
+	    $(CACHE_TB_RTL) $(abspath rtl/memory/sim/ram_cache_tb.cpp)
 
 $(SEABIOS_OUT)/.config: firmware/seabios.config $(SEABIOS)/src/Kconfig $(SEABIOS)/vgasrc/Kconfig
 	mkdir -p $(@D)

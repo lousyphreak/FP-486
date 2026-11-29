@@ -24,6 +24,7 @@ The build uses GNU Make with grouped target support, an x86-targeting GCC and GN
 
 - `make -j24 bios` produces `build/bios/boot.mem` and `build/bios/vga.mem`.
 - `make -j24 bitstream` builds both BIOS images and the FPGA bitstream for FP-486. Set `VIVADO` to the executable path if Vivado is outside `PATH`.
+- `make cache-test` runs the RAM cache and write-combining buffer in Verilator against a memory model, behind a controller model with random stalls and latency. It checks every read and the final memory contents, using a 64-line cache and the board's 16,384-line two-way cache. It also counts fabric clocks: a hit answers in its lookup clock, a miss reaches the controller in its lookup clock and answers with the controller's reply, and a store into the buffer answers in its lookup clock.
 
 ## Sound and MIDI
 

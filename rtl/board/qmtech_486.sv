@@ -96,10 +96,17 @@ module qmtech_486 #(
     wire [31:2] mem_addr;
     wire [3:0] mem_sel;
     wire [31:0] mem_wdata, mem_rdata;
-    wire io_cyc, io_stb, io_we, io_ack, io_stall;
-    wire [15:2] io_addr;
-    wire [3:0] io_sel;
-    wire [31:0] io_wdata, io_rdata;
+    wire bridge_io_stb, bridge_io_we;
+    wire [15:2] bridge_io_addr;
+    wire [3:0] bridge_io_sel;
+    wire [31:0] bridge_io_wdata;
+    logic io_stb = 1'b0, io_waiting = 1'b0, io_we;
+    logic [15:2] io_addr;
+    logic [3:0] io_sel;
+    logic [31:0] io_wdata;
+    wire io_cyc = io_stb || io_waiting;
+    wire io_ack, io_stall;
+    wire [31:0] io_rdata;
     wire cycle_start, beat_done, cycle_done;
     wire read_wait_slot, read_reply_held, post_wait_slot;
     wire inta_start, inta_first, inta_second, irq_pending;
@@ -133,11 +140,32 @@ module qmtech_486 #(
         .irq(irq_pending), .irq_vector, .cpu_intr, .inta_start, .inta_first, .inta_second,
         .mem_cyc, .mem_stb, .mem_lock, .mem_we, .mem_addr, .mem_sel, .mem_wdata, .mem_rdata,
         .mem_stall, .mem_ack,
-        .io_cyc, .io_stb, .io_we, .io_addr, .io_sel, .io_wdata, .io_rdata, .io_stall, .io_ack,
+        .io_cyc(), .io_stb(bridge_io_stb), .io_we(bridge_io_we), .io_addr(bridge_io_addr),
+        .io_sel(bridge_io_sel), .io_wdata(bridge_io_wdata), .io_rdata, .io_stall(io_stb || io_waiting), .io_ack,
         .trace_hold(1'b0),
         .cycle_start, .cycle_pending(), .beat_done, .cycle_done, .lock_released(),
         .beat_burst, .read_wait_slot, .read_reply_held, .post_wait_slot
     );
+
+    // I/O requests reach the devices one fabric clock after the bridge issues
+    // them, from registers, so the 486 pins stay off the device decode. The
+    // bridge waits for each I/O acknowledge, so one held request suffices.
+    always_ff @(posedge wb_clk) begin
+        if (cpu_reset) begin
+            io_stb <= 1'b0;
+            io_waiting <= 1'b0;
+        end else if (io_stb) begin
+            if (!io_stall) begin
+                io_stb <= 1'b0;
+                io_waiting <= !io_ack;
+            end
+        end else if (io_waiting) begin
+            if (io_ack) io_waiting <= 1'b0;
+        end else if (bridge_io_stb) begin
+            io_stb <= 1'b1;
+            {io_we, io_addr, io_sel, io_wdata} <= {bridge_io_we, bridge_io_addr, bridge_io_sel, bridge_io_wdata};
+        end
+    end
 
     // Memory slaves.
     wire bram_cyc, ram_cyc, bram_ack, ram_ack, ram_stall;
@@ -171,7 +199,9 @@ module qmtech_486 #(
         .rdata(bram_rdata), .ack(bram_ack)
     );
     if (DDR3_ENABLED) begin : video_firmware
-        boot_bram #(.INIT_FILE("vga.mem")) rom (
+        // The video BIOS is uncached. An extra fabric clock per read keeps
+        // the 486 address pins off its block RAM enables.
+        boot_bram #(.INIT_FILE("vga.mem"), .REGISTER_REQUEST(1'b1)) rom (
             .clk(wb_clk), .reset(cpu_reset), .cyc(vga_rom_cyc), .stb(mem_stb),
             .we(mem_we), .addr(mem_addr[15:2]), .sel(mem_sel), .wdata(mem_wdata),
             .rdata(vga_rom_rdata), .ack(vga_rom_ack)

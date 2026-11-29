@@ -16,17 +16,34 @@ module ram_counters #(
     input  wire         ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write,
     input  wire [1:0]   ddr_id, ddr_ack_id
 );
+    // Count events one clock after they occur, so the counters add no logic
+    // to the paths that produce them.
+    logic cpu_tick_q, cycle_start_q, beat_done_q, cycle_done_q, brdy_q;
+    logic ram_data_q, cpu_write_q, read_wait_slot_q, read_reply_held_q, post_wait_slot_q;
+    logic ram_stalled_q, ram_we_q, perf_hit_q, perf_fill_q, perf_read_drain_q, perf_write_drain_q;
+    logic ddr_stb_q, ddr_offer_q, ddr_we_q, ddr_stall_q, ddr_ack_q, ddr_full_write_q;
+    logic [1:0] ddr_id_q, ddr_ack_id_q;
+    always_ff @(posedge clk) begin
+        {cpu_tick_q, cycle_start_q, beat_done_q, cycle_done_q, brdy_q} <=
+            {cpu_tick, cycle_start, beat_done, cycle_done, brdy};
+        {ram_data_q, cpu_write_q, read_wait_slot_q, read_reply_held_q, post_wait_slot_q} <=
+            {ram_data, cpu_write, read_wait_slot, read_reply_held, post_wait_slot};
+        {ram_stalled_q, ram_we_q, perf_hit_q, perf_fill_q, perf_read_drain_q, perf_write_drain_q} <=
+            {ram_stalled, ram_we, perf_hit, perf_fill, perf_read_drain, perf_write_drain};
+        {ddr_stb_q, ddr_offer_q, ddr_we_q, ddr_stall_q, ddr_ack_q, ddr_full_write_q, ddr_id_q, ddr_ack_id_q} <=
+            {ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write, ddr_id, ddr_ack_id};
+    end
     typedef enum logic [1:0] {IDLE, OTHER, RAM_READ, RAM_WRITE} cpu_cycle_t;
     cpu_cycle_t cpu_cycle;
-    wire cpu_cycle_t start_cycle = !ram_data ? OTHER : cpu_write ? RAM_WRITE : RAM_READ;
-    wire cpu_cycle_t sampled_cycle = cycle_start ? start_cycle : cpu_cycle;
+    wire cpu_cycle_t start_cycle = !ram_data_q ? OTHER : cpu_write_q ? RAM_WRITE : RAM_READ;
+    wire cpu_cycle_t sampled_cycle = cycle_start_q ? start_cycle : cpu_cycle;
     logic first_beat, bursting;
     logic [31:0] beat_clocks;
 
     logic [3:0] ddr_pending;
     logic ddr_pending_full;
-    wire ddr_accept = ddr_stb && !ddr_stall;
-    wire ddr_reply_we = ddr_ack_id[1];
+    wire ddr_accept = ddr_stb_q && !ddr_stall_q;
+    wire ddr_reply_we = ddr_ack_id_q[1];
     wire [1:0] ddr_reads_pending = {1'b0, ddr_pending[0]} + {1'b0, ddr_pending[1]};
 
     wire access = cyc && stb && !reset;
@@ -53,27 +70,27 @@ module ram_counters #(
             ddr_pending <= '0;
             ddr_pending_full <= 1'b0;
         end else begin
-            if (cpu_tick && sampled_cycle != IDLE)
+            if (cpu_tick_q && sampled_cycle != IDLE)
                 beat_clocks <= beat_clocks + 1'b1;
-            if (cycle_start) begin
+            if (cycle_start_q) begin
                 cpu_cycle <= start_cycle;
                 first_beat <= 1'b1;
             end
-            if (beat_done) begin
+            if (beat_done_q) begin
                 beat_clocks <= '0;
                 if (first_beat)
-                    bursting <= brdy && !cycle_done;
+                    bursting <= brdy_q && !cycle_done_q;
                 first_beat <= 1'b0;
-                if (cycle_done)
+                if (cycle_done_q)
                     cpu_cycle <= IDLE;
             end
             if (ddr_accept) begin
-                ddr_pending[ddr_id] <= 1'b1;
-                if (ddr_we)
-                    ddr_pending_full <= ddr_full_write;
+                ddr_pending[ddr_id_q] <= 1'b1;
+                if (ddr_we_q)
+                    ddr_pending_full <= ddr_full_write_q;
             end
-            if (ddr_ack)
-                ddr_pending[ddr_ack_id] <= 1'b0;
+            if (ddr_ack_q)
+                ddr_pending[ddr_ack_id_q] <= 1'b0;
         end
 
         if (reset || (control && start)) begin
@@ -84,46 +101,46 @@ module ram_counters #(
             running <= 1'b0;
         end else if (running) begin
             counts[3] <= counts[3] + 1'b1;
-            if (cpu_tick)
+            if (cpu_tick_q)
                 case (sampled_cycle)
                     IDLE:      counts[4] <= counts[4] + 1'b1;
                     OTHER:     counts[5] <= counts[5] + 1'b1;
                     RAM_READ:  counts[8] <= counts[8] + 1'b1;
                     RAM_WRITE: counts[9] <= counts[9] + 1'b1;
                 endcase
-            if (beat_done && cpu_cycle == RAM_READ) begin
+            if (beat_done_q && cpu_cycle == RAM_READ) begin
                 counts[6] <= counts[6] + 1'b1;
-                if (first_beat && brdy && !cycle_done) begin
+                if (first_beat && brdy_q && !cycle_done_q) begin
                     counts[10] <= counts[10] + 1'b1;
                     counts[12] <= counts[12] + beat_clocks;
                 end else if (!first_beat && bursting && beat_clocks > 1) begin
                     counts[14] <= counts[14] + (beat_clocks - 1'b1);
                 end
             end
-            if (beat_done && cpu_cycle == RAM_WRITE) begin
+            if (beat_done_q && cpu_cycle == RAM_WRITE) begin
                 counts[7] <= counts[7] + 1'b1;
-                if (first_beat && brdy && !cycle_done) begin
+                if (first_beat && brdy_q && !cycle_done_q) begin
                     counts[11] <= counts[11] + 1'b1;
                     counts[13] <= counts[13] + beat_clocks;
                 end else if (!first_beat && bursting && beat_clocks > 1) begin
                     counts[15] <= counts[15] + (beat_clocks - 1'b1);
                 end
             end
-            if (cpu_cycle == RAM_READ && read_wait_slot)
-                if (read_reply_held) counts[17] <= counts[17] + 1'b1;
+            if (cpu_cycle == RAM_READ && read_wait_slot_q)
+                if (read_reply_held_q) counts[17] <= counts[17] + 1'b1;
                 else counts[16] <= counts[16] + 1'b1;
-            if (cpu_cycle == RAM_WRITE && post_wait_slot) counts[18] <= counts[18] + 1'b1;
-            if (ram_stalled && !ram_we) counts[19] <= counts[19] + 1'b1;
-            if (ram_stalled && ram_we)  counts[20] <= counts[20] + 1'b1;
-            if (perf_hit)         counts[21] <= counts[21] + 1'b1;
-            if (perf_fill)        counts[22] <= counts[22] + 1'b1;
-            if (perf_read_drain)  counts[23] <= counts[23] + 1'b1;
-            if (perf_write_drain) counts[24] <= counts[24] + 1'b1;
-            if (ddr_ack && !ddr_reply_we) counts[25] <= counts[25] + 1'b1;
-            if (ddr_ack && ddr_reply_we)  counts[26] <= counts[26] + 1'b1;
-            if (ddr_ack && ddr_reply_we && ddr_pending_full) counts[27] <= counts[27] + 1'b1;
-            if (ddr_offer && ddr_stall && !ddr_we) counts[28] <= counts[28] + 1'b1;
-            if (ddr_offer && ddr_stall && ddr_we)  counts[29] <= counts[29] + 1'b1;
+            if (cpu_cycle == RAM_WRITE && post_wait_slot_q) counts[18] <= counts[18] + 1'b1;
+            if (ram_stalled_q && !ram_we_q) counts[19] <= counts[19] + 1'b1;
+            if (ram_stalled_q && ram_we_q)  counts[20] <= counts[20] + 1'b1;
+            if (perf_hit_q)         counts[21] <= counts[21] + 1'b1;
+            if (perf_fill_q)        counts[22] <= counts[22] + 1'b1;
+            if (perf_read_drain_q)  counts[23] <= counts[23] + 1'b1;
+            if (perf_write_drain_q) counts[24] <= counts[24] + 1'b1;
+            if (ddr_ack_q && !ddr_reply_we) counts[25] <= counts[25] + 1'b1;
+            if (ddr_ack_q && ddr_reply_we)  counts[26] <= counts[26] + 1'b1;
+            if (ddr_ack_q && ddr_reply_we && ddr_pending_full) counts[27] <= counts[27] + 1'b1;
+            if (ddr_offer_q && ddr_stall_q && !ddr_we_q) counts[28] <= counts[28] + 1'b1;
+            if (ddr_offer_q && ddr_stall_q && ddr_we_q)  counts[29] <= counts[29] + 1'b1;
             if (|ddr_pending[1:0]) counts[30] <= counts[30] + {30'b0, ddr_reads_pending};
             if (|ddr_pending[3:2]) counts[31] <= counts[31] + 1'b1;
         end

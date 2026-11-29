@@ -1,11 +1,11 @@
 module ddr_write_buffer (
     input  wire         clk, reset,
     input  wire         store,
-    input  wire [27:4]  addr, prefetch_addr,
+    input  wire [27:4]  addr, prefetch_addr, next_addr,
     input  wire [15:0]  sel,
     input  wire [127:0] wdata,
     input  wire         force_drain, drain_start, drain_done,
-    output wire         ready, pending, submitted, dependency, prefetch_pending, drain_ready,
+    output wire         ready, pending, submitted, next_dependency, prefetch_pending, drain_ready,
     output wire [27:4]  drain_addr,
     output wire [15:0]  drain_sel,
     output wire [127:0] drain_data
@@ -19,6 +19,7 @@ module ddr_write_buffer (
     wire tail_valid = |masks[!head];
     wire head_match = head_valid && addresses[head] == addr;
     wire tail_match = tail_valid && addresses[!head] == addr;
+
     // Merge into the newest entry only. Once selected, the head is frozen until ACK.
     wire merge = tail_valid ? tail_match : head_match && !active;
     wire slot = head ^ (head_valid && (tail_valid || !merge));
@@ -26,7 +27,15 @@ module ddr_write_buffer (
     assign pending = head_valid;
     assign submitted = active;
     assign ready = merge || !tail_valid;
-    assign dependency = (head_match && !active) || tail_match;
+    // A read of next_addr on the next clock must wait for a buffered store to
+    // that line, unless the store's drain has been accepted by then. This uses
+    // the drain start and finish of this clock, so a register of it equals the
+    // dependency evaluated on the next clock. Stores occur only in a write's
+    // lookup, which is never followed directly by a read's lookup.
+    wire next_head_match = head_valid && addresses[head] == next_addr;
+    wire next_tail_match = tail_valid && addresses[!head] == next_addr;
+    assign next_dependency = drain_done ? next_tail_match :
+                             (next_head_match && !active && !drain_start) || next_tail_match;
     assign prefetch_pending = (head_valid && addresses[head] == prefetch_addr) ||
                               (tail_valid && addresses[!head] == prefetch_addr);
     assign {drain_addr, drain_sel, drain_data} = {addresses[head], masks[head], data[head]};

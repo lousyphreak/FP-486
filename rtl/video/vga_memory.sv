@@ -152,7 +152,7 @@ module vga_memory #(parameter bit COMBINE_WRITES = 1'b0) (
             .force_drain(flush_writes || (state == PREPARE && (!request_write || request_lock))),
             .drain_start(start_drain), .drain_done(draining && vram_ack),
             .ready(buffer_ready), .pending(writes_pending), .submitted(draining),
-            .dependency(), .prefetch_pending(), .drain_ready,
+            .next_addr(24'b0), .next_dependency(), .prefetch_pending(), .drain_ready,
             .drain_addr, .drain_sel, .drain_data
         );
     end else begin : unbuffered
