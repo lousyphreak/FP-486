@@ -60,24 +60,26 @@ The pinned Nuked manifest uses the same Mk I board path and Wave A/B/C images fo
 
 ## FPGA implementation
 
-The design closes timing at 100 MHz on the board's XC7K325T-1. Each GP phase spreads its arithmetic over several fabric clocks. Every multiplier product and every pair of saturating additions is registered, and a step reads only state that earlier steps of the same phase left unchanged. One frame costs 2 clocks of DAC output and 150 clocks of effects, 6 per effect phase. Each delay-memory read spans two clocks through a second register. Each voice slot then costs 15 clocks plus its five wave-ROM reads. The four wave-address steps run during those reads.
+The design closes timing at 100 MHz on the board's XC7K325T-1. Each GP phase spreads its arithmetic over several fabric clocks. Every multiplier product and every pair of saturating additions is registered, and a step reads only state that earlier steps of the same phase left unchanged. One frame costs 2 clocks of DAC output and 150 clocks of effects, 6 per effect phase. Each delay-memory read spans two clocks through a second register, and the effect multiplier operands are selected during the second clock. Each voice slot then costs 15 clocks plus its five wave-ROM reads. The four wave-address steps run during those reads.
 
-The H8 records a bus response on any clock and consumes it at the next φ edge, so its instruction logic starts from registers. A response that arrives on the φ clock itself waits one φ. The clock enables are registered accumulator carries. The interrupt requests and the highest-priority request are registered in turn. The SRAM and the H8 internal RAM each have their own read register and map to block RAM.
+The H8 records a bus response on any clock and consumes it at the next φ edge, so its instruction logic starts from registers. A response that arrives on the φ clock itself waits one φ. The clock enables are registered accumulator carries. The interrupt requests and the highest-priority request are registered in turn. The GP register port takes a registered copy of the H8 request, which clears on the clock the GP accepts it. The SRAM and the H8 internal RAM each have their own read register and map to block RAM.
 
-Source [sc55_timing.tcl](sc55_timing.tcl) after synthesis and call `sc55_cpu_multicycle` with the sc55 instance path. It gives paths between registers of each CPU core four fabric clocks. Each core changes those registers only on its enable, which is at least four clocks apart for the H8 and sixteen for the Mitsubishi core. The H8's per-clock response registers keep single-cycle timing.
+Source [sc55_timing.tcl](sc55_timing.tcl) after synthesis and call `sc55_timing` with the sc55 instance path. It gives paths between registers of each CPU core four fabric clocks. Each core changes those registers only on its enable, which is at least four clocks apart for the H8 and sixteen for the Mitsubishi core. The H8's per-clock response registers keep single-cycle timing. The GP voice registers get two clocks to apply or release reset. Reset lasts at least the 32,768-clock SRAM clear, and the GP writes none of those registers during its 16,384-clock delay-memory clear.
 
 An out-of-context run with Vivado 2026.2 placed and routed the SC-55 alone at a 10 ns clock with default directives and these constraints.
 
 | Measure | Before pipelining | Current |
 |---|---:|---:|
-| Worst setup slack | −14.872 ns | +0.848 ns |
-| Worst hold slack | — | +0.077 ns |
-| Slice LUTs | 32,538 | 24,003 (11.8%) |
-| Slice registers | 16,904 | 17,469 (4.3%) |
+| Worst setup slack | −14.872 ns | +1.213 ns |
+| Worst hold slack | — | +0.081 ns |
+| Slice LUTs | 32,538 | 23,756 (11.7%) |
+| Slice registers | 16,904 | 17,647 (4.3%) |
 | Block RAM tiles | 18.5 | 25.5 (5.7%) |
-| DSP48E1 | 58 | 44 (5.2%) |
+| DSP48E1 | 58 | 33 (3.9%) |
 
-The block RAM holds the 32 KiB SRAM, the 32 KiB H8 on-chip ROM and the 32 KiB GP delay memory in eight 36 Kib tiles each, plus the 4 KiB Mitsubishi ROM and the 1 KiB H8 internal RAM. The interpolation coefficients are kept in LUTs. The worst remaining path runs from the H8 bus state into the clock enables of the GP voice registers. The GP keeps only the voice words that its register decode reaches, six of the eight bank A words and twelve of the sixteen bank B words per slot. An earlier build of the same changes, without the multicycle constraints, closed at +0.064 ns.
+The block RAM holds the 32 KiB SRAM, the 32 KiB H8 on-chip ROM and the 32 KiB GP delay memory in eight 36 Kib tiles each, plus the 4 KiB Mitsubishi ROM and the 1 KiB H8 internal RAM. The interpolation coefficients are kept in LUTs. The GP keeps only the voice words that its register decode reaches, six of the eight bank A words and twelve of the sixteen bank B words per slot. The GP request data, write latch, reset, state and step registers are replicated because they drive most GP registers.
+
+The worst remaining path runs from the GP voice slot register into a voice multiplier input. The 20th-worst path has 1.421 ns of slack.
 
 The five reference GP replays below still match the fork exactly. The added GP clocks and the H8 response capture shift firmware register updates relative to synthesis frames, so playback captures differ from earlier builds.
 

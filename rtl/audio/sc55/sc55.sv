@@ -43,8 +43,8 @@ module sc55 #(
     // Each clock enable is the registered carry of a phase accumulator, so
     // the enabled logic starts its clock with a flip-flop output.
     logic [ACC_BITS-1:0] phi_phase, audio_phase, sub_phase;
-    logic phi, audio_enable, sub_osc_enable;
-    logic [9:0] gp4_divider, gp4_last_tick;
+    logic phi, audio_enable, sub_osc_enable, sample_tick;
+    logic [9:0] gp4_divider;
     logic [1:0] sub_divider;
     wire [4:0] last_voice_slot;
     wire [ACC_BITS:0] phi_sum = {1'b0, phi_phase} + (gp4 ? (ACC_BITS+1)'(12_000_000) : (ACC_BITS+1)'(H8_HZ));
@@ -53,7 +53,10 @@ module sc55 #(
     wire phi_carry = phi_sum >= (ACC_BITS+1)'(CLOCK_HZ);
     wire audio_carry = audio_sum >= (ACC_BITS+1)'(CLOCK_HZ);
     wire sub_carry = sub_sum >= (ACC_BITS+1)'(CLOCK_HZ);
-    wire sample_tick = audio_enable && (!gp4 || gp4_divider >= gp4_last_tick);
+    // A GP4 sample spans 25 GP clocks per programmed voice slot plus two.
+    // sample_tick is registered from the values its enable clock will hold.
+    wire [9:0] next_last_tick = 10'd25 * (10'(last_voice_slot) + 10'd2) - 10'd1;
+    wire [9:0] next_divider = gp4 && audio_enable ? (sample_tick ? 10'd0 : gp4_divider + 1'b1) : gp4_divider;
 
     logic [14:0] clear_address;
     logic memory_ready;
@@ -162,10 +165,24 @@ module sc55 #(
     wire gp_rom, gp_rom_ready, gp_reg_ready;
     wire [21:0] gp_rom_address;
     wire [7:0] gp_reg_data, selected_rom_byte;
+    // The GP register port sees a registered copy of the H8 request. The
+    // request clears on the clock the GP accepts it, before the H8 drops it.
+    // The request data and the GP reset reach every GP voice register, so
+    // they are registered here and replicated.
+    logic gp_request, gp_request_write;
+    logic [5:0] gp_request_address;
+    (* max_fanout = 64 *) logic [7:0] gp_request_data;
+    (* max_fanout = 256 *) logic gp_reset;
+    wire gp_accept = gp_request && gp_reg_ready;
+    always_ff @(posedge clk) begin
+        gp_reset <= device_reset;
+        gp_request <= !device_reset && gp_sel && !gp_accept;
+        {gp_request_write, gp_request_address, gp_request_data} <= {bus_write, local_addr[5:0], bus_wdata};
+    end
     sc55_gp gp (
-        .clk, .reset(device_reset), .sample_tick, .gp4, .last_voice_slot,
-        .reg_valid(gp_sel), .reg_write(bus_write), .reg_address(local_addr[5:0]),
-        .reg_wdata(bus_wdata), .reg_ready(gp_reg_ready), .reg_rdata(gp_reg_data),
+        .clk, .reset(gp_reset), .sample_tick, .gp4, .last_voice_slot,
+        .reg_valid(gp_request), .reg_write(gp_request_write), .reg_address(gp_request_address),
+        .reg_wdata(gp_request_data), .reg_ready(gp_reg_ready), .reg_rdata(gp_reg_data),
         .irq(gp_irq), .oversampling(), .wave_valid(gp_rom), .wave_address(gp_rom_address),
         .wave_ready(gp_rom_ready), .wave_data(selected_rom_byte),
         .pcm_valid, .pcm_ready, .pcm_left, .pcm_right, .dac_left, .dac_right
@@ -180,7 +197,7 @@ module sc55 #(
     assign gp_rom_ready = select_gp_rom && rom_ready;
     assign bus_ready = h8_rom ? !select_gp_rom && rom_ready :
                        local_read ? ram_read_ready :
-                       gp_sel ? gp_reg_ready : 1'b1;
+                       gp_sel ? gp_accept : 1'b1;
     always_comb begin
         if (h8_rom) bus_rdata = selected_rom_byte;
         else if (irom_read) bus_rdata = irom_read_data;
@@ -192,17 +209,17 @@ module sc55 #(
         else if (page_zero && !gp4 && local_addr == 16'hf106) bus_rdata = {7'b0, lcd_irq};
         else bus_rdata = 8'hff;
     end
-    assign gp_write = gp_sel && bus_write && gp_reg_ready;
-    assign gp_addr = local_addr[5:0];
-    assign gp_data = bus_wdata;
+    assign gp_write = gp_accept && gp_request_write;
+    assign gp_addr = gp_request_address;
+    assign gp_data = gp_request_data;
 
     always_ff @(posedge clk) begin
         if (reset) begin
             model <= model_select;
             {clear_address, memory_ready, ram_read_ready} <= '0;
             {rom_pending, rom_owner_gp, phi_phase, audio_phase} <= '0;
-            {sub_phase, sub_divider, gp4_divider, gp4_last_tick} <= '0;
-            {phi, audio_enable, sub_osc_enable} <= '0;
+            {sub_phase, sub_divider, gp4_divider} <= '0;
+            {phi, audio_enable, sub_osc_enable, sample_tick} <= '0;
             {lcd_timer, lcd_irq, sub_irq_enable, sub_irq_pending, sub_irq_previous, adc_mux} <= '0;
         end else begin
             if (!memory_ready) begin
@@ -213,12 +230,9 @@ module sc55 #(
             audio_phase <= ACC_BITS'(audio_carry ? audio_sum - (ACC_BITS+1)'(CLOCK_HZ) : audio_sum);
             sub_phase <= ACC_BITS'(sub_carry ? sub_sum - (ACC_BITS+1)'(CLOCK_HZ) : sub_sum);
             {phi, audio_enable, sub_osc_enable} <= {phi_carry, audio_carry, sub_carry};
-            // A GP4 sample spans 25 GP clocks per programmed voice slot plus two.
-            gp4_last_tick <= 10'd25 * (10'(last_voice_slot) + 10'd2) - 10'd1;
-            if (gp4) begin
-                if (sub_osc_enable) sub_divider <= sub_divider + 1'b1;
-                if (audio_enable) gp4_divider <= sample_tick ? 10'd0 : gp4_divider + 1'b1;
-            end
+            gp4_divider <= next_divider;
+            sample_tick <= audio_carry && (!gp4 || next_divider >= next_last_tick);
+            if (gp4 && sub_osc_enable) sub_divider <= sub_divider + 1'b1;
             ram_read_ready <= local_read && !ram_read_ready;
             if (!rom_pending && rom_valid && !rom_ready) begin
                 rom_pending <= 1'b1;
