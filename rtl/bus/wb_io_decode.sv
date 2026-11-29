@@ -4,12 +4,13 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     input  wire [3:0]   sel,
     output wire         com_cyc, com_baud_port, pic_cyc, pit_cyc, pit_system_port, rtc_cyc, kbd_cyc, fast_a20_port, sd_cyc, perf_cyc, vga_cyc,
     output wire         dma_cyc, dma_page_port, mixer_cyc, opl_cyc, dsp_cyc, vga_timing_port, vesa_port,
+    output wire         mpu_cyc,
     output wire [1:0]   led_cyc,
     input  wire         com_ack, pic_ack, pit_ack, rtc_ack, kbd_ack, sd_ack, perf_ack, vga_ack,
-    input  wire         dma_ack, dma_busy, mixer_ack, opl_ack, dsp_ack,
+    input  wire         dma_ack, dma_busy, mixer_ack, opl_ack, dsp_ack, mpu_ack,
     input  wire [1:0]   led_ack,
     input  wire [31:0]  com_rdata, pic_rdata, pit_rdata, rtc_rdata, kbd_rdata, sd_rdata, perf_rdata, vga_rdata,
-    input  wire [31:0]  dma_rdata, mixer_rdata, opl_rdata, dsp_rdata,
+    input  wire [31:0]  dma_rdata, mixer_rdata, opl_rdata, dsp_rdata, mpu_rdata,
     input  wire         vga_underrun, vga_frame_visible, vga_stall,
     input  wire [7:0]   led_brightness [0:1],
     output wire         ack, stall,
@@ -40,6 +41,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     wire [31:0] sound_rdata = (mixer_selected ? mixer_rdata : 32'hffffffff) &
                               (opl_selected ? opl_rdata : 32'hffffffff) &
                               (dsp_selected ? dsp_rdata : 32'hffffffff);
+    wire mpu_selected = port_addr == 16'h0330 && |sel[1:0];
     assign fast_a20_port = port_addr == 16'h0090 && sel[2];
     wire kbd_selected = ((port_addr == 16'h0060 || port_addr == 16'h0064) && sel[0]) || fast_a20_port;
     // A wide write to 0x60 can also reach the PIT at 0x61. Wait for the
@@ -57,6 +59,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     assign mixer_cyc = cyc && mixer_selected;
     assign opl_cyc = cyc && opl_selected;
     assign dsp_cyc = cyc && dsp_selected;
+    assign mpu_cyc = cyc && mpu_selected;
     assign com_cyc = cyc && com_selected;
     assign kbd_cyc = cyc && kbd_selected;
     assign sd_cyc = cyc && sd_selected;
@@ -66,11 +69,11 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     always_ff @(posedge clk)
         unmapped_ack <= !reset && cyc && stb && led_selected == 0 &&
                         !com_selected && !pic_selected && !pit_selected && !rtc_selected &&
-                        !dma_selected && !sound_selected &&
+                        !dma_selected && !sound_selected && !mpu_selected &&
                         !kbd_selected && !sd_selected && !perf_selected && !vga_selected;
 
     assign ack = |led_ack || com_ack || pic_ack || kbd_pit_ack || rtc_ack || dma_ack || sound_ack ||
-                 sd_ack || perf_ack || vga_ack || unmapped_ack;
+                 mpu_ack || sd_ack || perf_ack || vga_ack || unmapped_ack;
     assign stall = (dma_selected && dma_busy) || (vga_selected && vga_stall);
     assign rdata = vga_status ? {30'b0, vga_frame_visible, vga_underrun} :
                    vga_selected ? vga_rdata :
@@ -83,5 +86,6 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
                    rtc_selected ? rtc_rdata :
                    dma_selected ? dma_rdata :
                    sound_selected ? sound_rdata :
+                   mpu_selected ? mpu_rdata :
                    (pit_selected ? pit_rdata : 32'hffffffff) & (kbd_selected ? kbd_rdata : 32'hffffffff);
 endmodule

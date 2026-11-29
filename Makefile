@@ -18,7 +18,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech
 	memory/boot_bram.sv memory/ddr3_ram.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv \
 	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
-	io/sbpro_mixer.sv io/sbpro_fm.sv io/sbpro_dsp.sv \
+	io/sbpro_mixer.sv io/sbpro_fm.sv io/sbpro_dsp.sv io/mpu401.sv io/midi_port.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv \
 	debug/ram_counters.sv)
@@ -30,7 +30,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico
+.PHONY: all bios bitstream pico midi-test
 
 all: bios
 
@@ -41,6 +41,15 @@ bitstream: $(BITSTREAM)
 pico:
 	cmake -S firmware/pico -B build/pico
 	+cmake --build build/pico
+
+MIDI_TB_RTL := rtl/io/sbpro_dsp.sv rtl/io/mpu401.sv rtl/io/midi_port.sv rtl/io/sim/midi_tb.sv
+
+midi-test: build/midi-tb/Vmidi_tb
+	$<
+
+build/midi-tb/Vmidi_tb: $(MIDI_TB_RTL) rtl/io/sim/midi_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module midi_tb --Mdir $(@D) $(MIDI_TB_RTL) $(abspath rtl/io/sim/midi_tb.cpp)
 
 $(SEABIOS_OUT)/.config: firmware/seabios.config $(SEABIOS)/src/Kconfig $(SEABIOS)/vgasrc/Kconfig
 	mkdir -p $(@D)

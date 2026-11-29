@@ -11,7 +11,12 @@ module sbpro_dsp #(parameter int WB_HZ = 100_000_000) (
     input  wire        dack,
     input  wire [7:0]  dma_data, adc_sample,
     output wire [7:0]  dma_write_data,
-    output wire [15:0] pcm
+    output wire [15:0] pcm,
+    // MIDI output through command 38h or UART mode (34h-37h). The board has
+    // no MIDI input, so the MIDI read commands 30h and 31h are no-ops.
+    output logic       midi_valid,
+    output logic [7:0] midi_data,
+    input  wire        midi_ready
 );
     typedef enum logic [2:0] {
         IDLE, SINGLE, AUTO, SILENCE, FAST_SINGLE = 3'b100, FAST_AUTO
@@ -25,7 +30,7 @@ module sbpro_dsp #(parameter int WB_HZ = 100_000_000) (
     logic [7:0] command, low_arg, test_byte;
     logic [7:0] time_constant, sample_timer;
     logic [15:0] block_length, remaining, next_length;
-    logic paused, single_queued, speaker_on, right_next, capture, sample_request;
+    logic paused, single_queued, speaker_on, right_next, capture, sample_request, midi_uart;
     logic identify_pending;
     logic [7:0] identify_value, identify_key;
     logic [7:0] left_sample;
@@ -46,14 +51,17 @@ module sbpro_dsp #(parameter int WB_HZ = 100_000_000) (
     wire assert_reset = write_reset && wdata[16] && !reset_held;
     wire release_reset = write_reset && !wdata[16] && reset_held;
     wire full_reset = reset || (assert_reset && !mode[2]);
-    wire busy = reset_held || reset_delay != 0 || mode[2] || identify_pending;
+    // A full MIDI queue holds off every write, as the DSP's MIDI transmitter does.
+    wire busy = reset_held || reset_delay != 0 || mode[2] || identify_pending || !midi_ready;
 
     wire read_data = access && !we && addr == 2'd2 && sel[2];
     wire irq_ack = access && !we && addr == 2'd3 && sel[2];
     wire write_command = access && we && addr == 2'd3 && sel[0] && !busy;
     wire [7:0] byte_out = wdata[7:0];
-    wire new_command = write_command && args_left == 0;
-    wire last_arg = write_command && args_left == 1;
+    // In UART mode every write goes to MIDI until the next DSP reset.
+    wire command_byte = write_command && !midi_uart;
+    wire new_command = command_byte && args_left == 0;
+    wire last_arg = command_byte && args_left == 1;
     wire [15:0] length_arg = {byte_out, low_arg};
     function automatic logic [2:0] adpcm_bits(input logic [7:0] opcode);
         case (opcode)
@@ -137,6 +145,11 @@ module sbpro_dsp #(parameter int WB_HZ = 100_000_000) (
 
     always_ff @(posedge clk) begin
         ack <= access;
+        midi_valid <= 1'b0;
+        if (write_command && (midi_uart || (args_left == 1 && command == 8'h38))) begin
+            midi_valid <= 1'b1;
+            midi_data <= byte_out;
+        end
         if (access && !we) begin
             rdata <= '1;
             if (addr == 2'd3) begin
@@ -181,6 +194,7 @@ module sbpro_dsp #(parameter int WB_HZ = 100_000_000) (
             single_queued <= 1'b0;
             right_next <= 1'b0;
             dac <= '0;
+            midi_uart <= 1'b0;
         end else begin
             if (release_reset)
                 reset_delay <= 5'd21;
@@ -259,7 +273,7 @@ module sbpro_dsp #(parameter int WB_HZ = 100_000_000) (
                     mode <= IDLE;
             end
 
-            if (write_command && args_left != 0) begin
+            if (command_byte && args_left != 0) begin
                 args_left <= args_left - 1'b1;
                 if (args_left == 2)
                     low_arg <= byte_out;
@@ -287,7 +301,8 @@ module sbpro_dsp #(parameter int WB_HZ = 100_000_000) (
             end else if (new_command) begin
                 command <= byte_out;
                 case (byte_out)
-                    8'h10, 8'h40, 8'he0, 8'he2, 8'he4: args_left <= 1;
+                    8'h10, 8'h38, 8'h40, 8'he0, 8'he2, 8'he4: args_left <= 1;
+                    8'h34, 8'h35, 8'h36, 8'h37: midi_uart <= 1'b1;
                     8'h14, 8'h16, 8'h17, 8'h24, 8'h48,
                     8'h74, 8'h75, 8'h76, 8'h77, 8'h80: args_left <= 2;
                     8'h20: begin

@@ -25,6 +25,14 @@ The build uses GNU Make with grouped target support, an x86-targeting GCC and GN
 - `make -j24 bios` produces `build/bios/boot.mem` and `build/bios/vga.mem`.
 - `make -j24 bitstream` builds both BIOS images and the FPGA bitstream for FP-486. Set `VIVADO` to the executable path if Vivado is outside `PATH`.
 
+## Sound and MIDI
+
+The Sound Blaster Pro DSP at 220h sends MIDI bytes with command 38h and in the UART modes entered by commands 34h–37h. A DSP reset leaves UART mode. An MPU-401 at 330h supports UART mode and raises IRQ 9 while a command reply waits to be read. Both share one MIDI output that sends 8N1 at 31,250 baud. Its 16-byte queue sets the DSP busy bit and the MPU-401 output-busy status bit when it fills.
+
+No synthesizer or MIDI connector is attached to that output yet. The board has no MIDI input, so DSP commands 30h and 31h have no effect. Intelligent-mode MPU-401 commands are acknowledged but not executed.
+
+`make midi-test` builds a Verilator testbench that drives both devices through their I/O ports. It checks command replies, IRQ 9, busy status while the queue is full, write order across the two devices, and the bits on the 31,250-baud line.
+
 The [Pico–FPGA link design](docs/pico-link.md) records the planned wiring, packet framing, and peripheral interfaces. The FPGA's COM1 and keyboard controller are awaiting that link.
 
 ## Pico USB bring-up

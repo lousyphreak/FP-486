@@ -223,6 +223,10 @@ module qmtech_486 #(
     wire [31:0] dsp_rdata;
     wire [7:0] dma_data;
     wire [5:0] master_volume, fm_volume, pcm_volume;
+    wire mpu_cyc, mpu_ack, mpu_irq;
+    wire [31:0] mpu_rdata;
+    wire dsp_midi_valid, mpu_midi_valid, midi_ready;
+    wire [7:0] dsp_midi_data, mpu_midi_data;
     wire kbd_cyc, kbd_ack, kbd_irq, fast_a20_port;
     wire sd_cyc, sd_ack;
     wire perf_cyc, perf_ack;
@@ -244,6 +248,7 @@ module qmtech_486 #(
         .mixer_cyc, .mixer_ack, .mixer_rdata,
         .opl_cyc, .opl_ack, .opl_rdata,
         .dsp_cyc, .dsp_ack, .dsp_rdata,
+        .mpu_cyc, .mpu_ack, .mpu_rdata,
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );
 
@@ -251,6 +256,19 @@ module qmtech_486 #(
         .clk(wb_clk), .reset(cpu_reset), .cyc(mixer_cyc), .stb(io_stb), .we(io_we),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(mixer_ack), .rdata(mixer_rdata),
         .master_volume, .fm_volume, .pcm_volume, .pcm_stereo, .pcm_filter_bypass
+    );
+
+    // General MIDI output. The DSP's MIDI commands and the MPU-401 share one
+    // 31,250-baud port. The line and byte strobe await a synthesizer.
+    mpu401 mpu (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(mpu_cyc), .stb(io_stb), .we(io_we),
+        .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(mpu_ack), .rdata(mpu_rdata), .irq(mpu_irq),
+        .midi_valid(mpu_midi_valid), .midi_data(mpu_midi_data), .midi_ready
+    );
+    midi_port #(.WB_HZ(WB_HZ)) midi (
+        .clk(wb_clk), .reset(cpu_reset), .dsp_valid(dsp_midi_valid), .mpu_valid(mpu_midi_valid),
+        .dsp_data(dsp_midi_data), .mpu_data(mpu_midi_data), .ready(midi_ready),
+        .tx(), .byte_valid(), .byte_data()
     );
 
     if (DDR3_ENABLED) begin : video
@@ -262,7 +280,8 @@ module qmtech_486 #(
             .addr(io_addr[3:2]), .sel(io_sel), .wdata(io_wdata), .ack(dsp_ack), .rdata(dsp_rdata),
             // The board has no analog ADC. An idle unsigned input is midscale.
             .stereo(pcm_stereo), .irq(dsp_irq), .dreq(dma_dreq), .dack(dma_dack), .dma_data,
-            .adc_sample(8'h80), .dma_write_data, .pcm(dsp_pcm)
+            .adc_sample(8'h80), .dma_write_data, .pcm(dsp_pcm),
+            .midi_valid(dsp_midi_valid), .midi_data(dsp_midi_data), .midi_ready
         );
         wire opl_legacy_alias = {io_addr, 2'b00} == 16'h0228;
         sbpro_fm #(.WB_HZ(WB_HZ)) fm (
@@ -289,7 +308,7 @@ module qmtech_486 #(
             .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
         );
     end else begin : no_video
-        assign {dsp_ack, dsp_rdata, dsp_irq, dma_dreq, dma_write_data} = '0;
+        assign {dsp_ack, dsp_rdata, dsp_irq, dma_dreq, dma_write_data, dsp_midi_valid, dsp_midi_data} = '0;
         assign {opl_ack, opl_rdata, vga_io_ack, vga_io_stall, vga_io_rdata, vga_mem_ack, vga_mem_stall, vga_mem_rdata, vga_underrun, vga_frame_visible,
                 video_cyc, video_stb, video_we, video_addr, video_sel, video_wdata} = '0;
         for (genvar lane = 0; lane < 3; lane++) begin : tmds_idle
@@ -322,7 +341,7 @@ module qmtech_486 #(
     dual_pic interrupt_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),
-        .irq_inputs({7'b0, rtc_irq, 2'b0, dsp_irq, com_irq, 2'b0, kbd_irq, pit_irq}),
+        .irq_inputs({6'b0, mpu_irq, rtc_irq, 2'b0, dsp_irq, com_irq, 2'b0, kbd_irq, pit_irq}),
         .inta_start, .inta_second, .irq(irq_pending), .irq_vector
     );
 
