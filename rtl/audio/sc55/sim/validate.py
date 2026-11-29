@@ -12,17 +12,18 @@ from roms import pack
 # Events use output frame numbers on the native PCM stream, with MIDI wire
 # spacing within a message. The MCU itself still receives bytes via its UART.
 MIDI_SPACING = 21
+GP4_RESET_SETTLE = 6 * 66207
 GS_RESET = (0xf0, 0x41, 0x10, 0x42, 0x12, 0x40, 0, 0x7f, 0, 0x41, 0xf7)
 GM_RESET = (0xf0, 0x7e, 0x7f, 0x09, 0x01, 0xf7)
 
 
-def fixture(path, frames, warmup, messages):
-    last = 0
+def fixture(path, frames, warmup, messages, spacing):
+    last = -warmup
     with path.open("w") as out:
         print(frames, warmup, file=out)
         for frame, message in messages:
             for byte in message:
-                tick = max(last + MIDI_SPACING, frame)
+                tick = max(last + spacing, frame)
                 print(f"{tick} {byte:02x}", file=out)
                 last = tick
 
@@ -41,7 +42,7 @@ def compare(expected, actual, label):
     raise RuntimeError(f"{label}: expected {len(ref) // 4} words, got {len(dut) // 4}")
 
 
-def playback(name, pcm_file, gp_file, frames, note_on):
+def playback(name, pcm_file, gp_file, frames, note_on, model):
     pcm = list(struct.iter_unpack("<hh", pcm_file.read_bytes()))
     writes = [word for word, in struct.iter_unpack("<I", gp_file.read_bytes())]
     if len(pcm) != frames:
@@ -49,7 +50,8 @@ def playback(name, pcm_file, gp_file, frames, note_on):
     idle = pcm[note_on - 1] if note_on else pcm[-1]
     signal = [max(abs(left - idle[0]), abs(right - idle[1])) for left, right in pcm]
     if not note_on:
-        if idle != (512, 512) or any(signal[1:]):
+        expected_idle = (0, 0) if model == 1 else (512, 512)
+        if idle != expected_idle or any(signal[1:]):
             raise RuntimeError(f"{name}: expected steady idle PCM after the first frame")
         return f"{len(writes)} GP writes, first PCM {pcm[0]}, steady PCM {idle}"
 
@@ -69,7 +71,9 @@ def playback(name, pcm_file, gp_file, frames, note_on):
                     initializing = False
                 elif not initializing:
                     voices = max(voices, (voice_mask & 0xfffffff).bit_count())
-    minimum = {"gm-note": 1, "gs-banks-effects": 6, "polyphony": 24}[name]
+    # Bank 63 / program 16 falls back to a melodic tone on Mk I only.
+    minimum = {"gm-note": 1, "gs-banks-effects": 3 if model else 6,
+               "polyphony": 28 if model else 24}[name]
     if active is None or active < note_on or voices < minimum:
         raise RuntimeError(f"{name}: first active frame {active}, peak GP voice mask {voices}")
     result += f", onset frame {active}, peak GP voice enables {voices}"
@@ -85,7 +89,7 @@ def playback(name, pcm_file, gp_file, frames, note_on):
             return sum(a * b for a, b in zip(centered[lag:], centered)) / (len(centered) - lag)
 
         lag = max(range(200, 290), key=correlation)
-        pitch = 64000 / lag
+        pitch = (64000 if model == 0 else 66207) / lag
         if correlation(0) < 64 or not 251 < pitch < 273 or correlation(lag) < 0.5 * correlation(0):
             raise RuntimeError(f"gm-note: expected middle C before note-off, measured {pitch:.1f} Hz")
         if max(signal[-512:]) >= max(signal[8800:10600]):
@@ -97,7 +101,7 @@ def playback(name, pcm_file, gp_file, frames, note_on):
 def validate(rom_dir, build, selected, reference):
     build = build.resolve()
     rom = build / "sc55.rom.pack"
-    pack(rom_dir, rom)
+    model_id = pack(rom_dir, rom)
     scenarios = {
         "boot": (1024, 0, [], 3),
         "gm-note": (17000, 7500, [
@@ -127,16 +131,22 @@ def validate(rom_dir, build, selected, reference):
         ref_gp = prefix.with_suffix(".zero.gp")
         dut_pcm = prefix.with_suffix(".rtl.pcm")
         dut_gp = prefix.with_suffix(".rtl.gp")
-        fixture(events, frames, 16384 if messages else 0, messages)
+        warmup = 16384 if messages else 0
+        if model_id and messages:
+            reset_frame, reset = messages[0]
+            # Give the original firmware time to complete the MIDI reset.
+            warmup += GP4_RESET_SETTLE
+            messages = [(reset_frame - GP4_RESET_SETTLE, reset), *messages[1:]]
+        fixture(events, frames, warmup, messages, MIDI_SPACING + (model_id != 0))
         model = build / "sim/Vsc55"
         with ThreadPoolExecutor(max_workers=2) as workers:
-            baseline = workers.submit(subprocess.check_output, [model, rom, events, ref_pcm, ref_gp, "0"],
+            baseline = workers.submit(subprocess.check_output, [model, rom, events, ref_pcm, ref_gp, "0", str(model_id)],
                                       cwd=build, text=True)
-            stalled = workers.submit(subprocess.check_output, [model, rom, events, dut_pcm, dut_gp, str(waits)],
+            stalled = workers.submit(subprocess.check_output, [model, rom, events, dut_pcm, dut_gp, str(waits), str(model_id)],
                                      cwd=build, text=True)
             zero_details, wait_details = baseline.result().strip(), stalled.result().strip()
-        zero_audio = playback(name, ref_pcm, ref_gp, frames, note_on)
-        wait_audio = playback(name, dut_pcm, dut_gp, frames, note_on)
+        zero_audio = playback(name, ref_pcm, ref_gp, frames, note_on, model_id)
+        wait_audio = playback(name, dut_pcm, dut_gp, frames, note_on, model_id)
         details = (f"  no wait: {zero_details}\n    {zero_audio}\n"
                    f"  {waits} ROM wait clocks: {wait_details}\n    {wait_audio}")
         if not messages:

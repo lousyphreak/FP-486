@@ -18,7 +18,7 @@ struct Replay {
     {
         std::ifstream rom_file(rom_path, std::ios::binary);
         rom.assign(std::istreambuf_iterator<char>{rom_file}, {});
-        if (rom.size() != 0x380000) throw std::runtime_error("wrong ROM size");
+        if (rom.size() != 0x400000) throw std::runtime_error("wrong ROM size");
     }
 
     Vsc55_gp dut;
@@ -85,14 +85,15 @@ static uint16_t sample(uint32_t value)
 
 int main(int argc, char **argv)
 {
-    if (argc != 5)
-        throw std::runtime_error("usage: replay-gp ROM.pack GP.trace PCM.bin PREROLL_MCU_CYCLES");
+    if (argc != 6)
+        throw std::runtime_error("usage: replay-gp ROM.pack GP.trace PCM.bin PREROLL_MCU_CYCLES MODEL");
     const uint64_t preroll = std::stoull(argv[4]);
     std::ofstream pcm(argv[3], std::ios::binary);
     pcm.exceptions(std::ios::badbit | std::ios::failbit);
     std::ifstream trace(argv[2], std::ios::binary);
     trace.exceptions(std::ios::badbit);
     Replay gp(argv[1]);
+    gp.dut.gp4 = std::stoul(argv[5]) != 0;
     gp.dut.reg_valid = 0;
     gp.dut.sample_tick = 0;
     gp.dut.pcm_ready = 1;

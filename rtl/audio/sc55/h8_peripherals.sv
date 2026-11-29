@@ -1,7 +1,9 @@
 // The H8/532 timers, interrupt controller, SCI and ADC. Register offsets are
 // relative to FF80. The board supplies the external GP and gate-array IRQs.
+// Mk I clocks the external timer inputs at phi/4. Mk II and ST clock TMCI
+// from a 74HC74 dividing phi by two (IC23A in the Mk II service notes).
 module sc55_h8_peripherals (
-    input  wire        clk, reset, phi,
+    input  wire        clk, reset, phi, gp4,
     input  wire        select, write,
     input  wire [6:0]  address,
     input  wire [7:0]  wdata,
@@ -10,6 +12,8 @@ module sc55_h8_peripherals (
     output logic [5:0] irq_vector,
     output logic [2:0] irq_level,
     output wire        ram_enable,
+    input  wire [7:0]  p9_input,
+    input  wire [9:0]  analog_7,
     input  wire        sci_rx_valid,
     input  wire [7:0]  sci_rx_data
 );
@@ -90,7 +94,7 @@ module sc55_h8_peripherals (
             7'h54: rdata = t_count;
             SCI_SSR: rdata = sci_status | 8'h07;
             SCI_RDR: rdata = rdr;
-            7'h7f: rdata = registers[7'h7f] & registers[7'h7e];
+            7'h7f: rdata = (registers[7'h7f] & registers[7'h7e]) | (p9_input & ~registers[7'h7e]);
             default: begin end
         endcase
     end
@@ -123,9 +127,10 @@ module sc55_h8_peripherals (
                 prescale <= prescale + 1'b1;
                 for (int index = 0; index < 3; ++index) begin
                     case (frt_control[index][1:0])
-                        0, 3: advance = prescale[1:0] == 0;
+                        0: advance = prescale[1:0] == 0;
                         1: advance = prescale[2:0] == 0;
                         2: advance = prescale[4:0] == 0;
+                        3: advance = gp4 ? prescale[0] == 0 : prescale[1:0] == 0;
                     endcase
                     if (advance) begin
                         match_a = frt_count[index] == frt_a[index];
@@ -140,7 +145,7 @@ module sc55_h8_peripherals (
                     1: advance = prescale[2:0] == 0;
                     2: advance = prescale[5:0] == 0;
                     3: advance = prescale == 0;
-                    5, 6, 7: advance = prescale[1:0] == 0;
+                    5, 6, 7: advance = gp4 ? prescale[0] == 0 : prescale[1:0] == 0;
                     default: advance = 1'b0;
                 endcase
                 if (advance) begin
@@ -161,7 +166,7 @@ module sc55_h8_peripherals (
                         for (int index = 0; index < 4; ++index) begin
                             if (index == int'(registers[ADCSR][1:0]) ||
                                 (registers[ADCSR][4] && index <= int'(registers[ADCSR][1:0]))) begin
-                                adc_sample = index == 3 && registers[ADCSR][2] ? 10'h2a0 : 0;
+                                adc_sample = index == 3 && registers[ADCSR][2] ? analog_7 : 0;
                                 registers[7'h60 + 7'(index * 2)] <= adc_sample[9:2];
                                 registers[7'h61 + 7'(index * 2)] <= {adc_sample[1:0], 6'b0};
                             end

@@ -1,7 +1,7 @@
 // Roland TC24SC201AF (GP). A frame consists of the DAC, effects and voice
 // phases. The voice engine fetches the packed wave data over one ROM port.
 module sc55_gp (
-    input  wire        clk, reset, sample_tick,
+    input  wire        clk, reset, sample_tick, gp4,
     input  wire        reg_valid, reg_write,
     input  wire [5:0]  reg_address,
     input  wire [7:0]  reg_wdata,
@@ -9,13 +9,15 @@ module sc55_gp (
     output logic [7:0] reg_rdata,
     output logic       irq,
     output wire        oversampling,
+    output wire [4:0]  last_voice_slot,
     output wire        wave_valid,
     output wire [21:0] wave_address,
     input  wire        wave_ready,
     input  wire [7:0]  wave_data,
     output logic       pcm_valid,
     input  wire        pcm_ready,
-    output logic signed [15:0] pcm_left, pcm_right
+    output wire signed [15:0] pcm_left, pcm_right,
+    output logic signed [17:0] dac_left, dac_right
 );
     import sc55_gp_math::*;
 
@@ -25,6 +27,9 @@ module sc55_gp (
     state_t state;
     logic [19:0] voice_a [0:31][0:7];
     logic [15:0] voice_b [0:31][0:15];
+    // GP4 keeps the filter band and low-pass state beyond 20 bits. These are
+    // bits 31:20 of voice_a words 1 and 3.
+    logic [11:0] filter_high [0:31][0:1];
     logic [15:0] delay_ram [0:16383];
     logic [13:0] clear_address, envelope_count;
     logic [27:0] enable_mask, pending_mask;
@@ -35,7 +40,7 @@ module sc55_gp (
     logic [23:0] diag_address;
     logic [7:0] diag_byte;
     logic running, half_frame, second_pending;
-    logic [15:0] second_left, second_right;
+    logic signed [17:0] second_left, second_right;
     logic [19:0] accum_left, accum_right, send_reverb, send_chorus;
     int effect_left [0:5], effect_right [0:5];
 
@@ -56,7 +61,7 @@ module sc55_gp (
 
     wire frame_due = sample_tick && !half_frame && (!pcm_valid || pcm_ready);
     wire diagnostic_write = reg_valid && reg_write && reg_address == 6'h23;
-    wire [21:0] diag_location = wave_location(diag_address, config_voice[5]);
+    wire [21:0] diag_location = wave_location(diag_address, config_voice[5], gp4);
     wire [21:0] current_location = state == DIAGNOSTIC ? diag_location : fetch_addresses[fetch_index];
     wire wave_selected = current_location != 22'h3fffff;
     assign wave_valid = (state == VOICE_FETCH || state == DIAGNOSTIC) && wave_selected;
@@ -66,6 +71,9 @@ module sc55_gp (
     assign reg_ready = (state == IDLE && !frame_due && !diagnostic_write) ||
                        (state == DIAGNOSTIC && wave_done);
     assign oversampling = config_dac[6];
+    assign last_voice_slot = config_voice[4:0];
+    assign pcm_left = dac_word(dac_left);
+    assign pcm_right = dac_word(dac_right);
 
     function automatic logic bank_a(input logic [5:0] address);
         return (address >= 6'h04 && address < 6'h10) || (address >= 6'h24 && address < 6'h30);
@@ -360,7 +368,7 @@ module sc55_gp (
         subtract_exponent = alternate && !(backwards ^ !end_group) && active && !(bit_four ^ reverse);
         if (add_exponent != subtract_exponent)
             packed_address = (add_exponent ^ reverse) ? packed_address + 1'b1 : packed_address - 1'b1;
-        fetch_addresses[0] <= wave_location({bank, packed_address}, config_voice[5]);
+        fetch_addresses[0] <= wave_location({bank, packed_address}, config_voice[5], gp4);
         exponent_high <= bit_four ^ ((alternate || !end_group) && previous_key);
         old_shift <= voice_b[slot][7][15:12];
 
@@ -372,7 +380,7 @@ module sc55_gp (
         next_group = 1'b0;
         next_direction = backwards;
         for (int tap = 0; tap < 4; ++tap) begin
-            fetch_addresses[tap + 1] <= wave_location({bank, step[19:0]}, config_voice[5]);
+            fetch_addresses[tap + 1] <= wave_location({bank, step[19:0]}, config_voice[5], gp4);
             old_exponent_tap[tap] <= start_address[19:4] == step[19:4];
             step = wave_step(step[19:0], stop_address, loop_address, alternate, reverse, step[20]);
             if (int'(phase_sum[16:14]) > tap) begin
@@ -410,6 +418,17 @@ module sc55_gp (
         end
         voice_a[slot][5] <= history;
         interpolation <= sum;
+    endtask
+
+    task automatic filter_voice_gp4;
+        gp4_filter_t result;
+        result = gp4_filter({filter_high[slot][0], voice_a[slot][1]},
+                            {filter_high[slot][1], voice_a[slot][3]}, interpolation,
+                            voice_b[slot][11][15:8], voice_b[slot][11][7:1],
+                            voice_b[slot][6][14:8], voice_b[slot][6][1]);
+        {filter_high[slot][0], voice_a[slot][1]} <= result.band;
+        {filter_high[slot][1], voice_a[slot][3]} <= result.low;
+        filtered <= result.out;
     endtask
 
     task automatic filter_voice;
@@ -493,6 +512,8 @@ module sc55_gp (
                 voice_a[slot][1] <= 0;
                 voice_a[slot][3] <= 0;
                 voice_a[slot][5] <= 0;
+                filter_high[slot][0] <= 0;
+                filter_high[slot][1] <= 0;
             end
         end
     endtask
@@ -530,8 +551,8 @@ module sc55_gp (
         voice_a[30][1] <= right & mask;
         voice_a[30][2] <= shaped_left;
         voice_a[30][4] <= shaped_right;
-        pcm_left <= dac_word(shaped_left, mask);
-        pcm_right <= dac_word(shaped_right, mask);
+        dac_left <= 18'((shaped_left & ~mask) >> 2);
+        dac_right <= 18'((shaped_right & ~mask) >> 2);
         pcm_valid <= 1'b1;
         lfsr = lfsr_step(lfsr);
         left = add_clip(int'(left), (int'(left) & int'(mask)));
@@ -545,8 +566,8 @@ module sc55_gp (
             voice_a[30][0] <= left & mask;
             voice_a[30][1] <= right & mask;
         end
-        second_left <= dac_word(shaped_left, mask);
-        second_right <= dac_word(shaped_right, mask);
+        second_left <= 18'((shaped_left & ~mask) >> 2);
+        second_right <= 18'((shaped_right & ~mask) >> 2);
         second_pending <= oversampling;
     endtask
 
@@ -560,13 +581,15 @@ module sc55_gp (
             half_frame <= 1'b0;
             second_pending <= 1'b0;
             pcm_valid <= 1'b0;
-            {pcm_left, pcm_right, second_left, second_right} <= '0;
+            {dac_left, dac_right, second_left, second_right} <= '0;
             {enable_mask, pending_mask, enable_changed, channel, config_dac, config_voice} <= '0;
             {write_latch, read_latch, diag_address, diag_byte, irq, irq_channel} <= '0;
             {accum_left, accum_right, send_reverb, send_chorus, envelope_count} <= '0;
             for (int i = 0; i < 32; ++i) begin
                 for (int j = 0; j < 8; ++j) voice_a[i][j] <= 0;
                 for (int j = 0; j < 16; ++j) voice_b[i][j] <= 0;
+                filter_high[i][0] <= 0;
+                filter_high[i][1] <= 0;
             end
         end else begin
             if (pcm_valid && pcm_ready) pcm_valid <= 1'b0;
@@ -575,8 +598,8 @@ module sc55_gp (
                 if (half_frame) begin
                     second_pending <= 1'b0;
                     if (second_pending && (!pcm_valid || pcm_ready)) begin
-                        pcm_left <= second_left;
-                        pcm_right <= second_right;
+                        dac_left <= second_left;
+                        dac_right <= second_right;
                         pcm_valid <= 1'b1;
                     end
                 end
@@ -610,6 +633,8 @@ module sc55_gp (
                                     3: begin
                                         write_latch[7:0] <= reg_wdata;
                                         voice_a[channel][bank_a_index] <= {write_latch[19:8], reg_wdata};
+                                        if (bank_a_index == 1 || bank_a_index == 3)
+                                            filter_high[channel][bank_a_index[1]] <= 0;
                                     end
                                     default: begin end
                                 endcase
@@ -661,7 +686,11 @@ module sc55_gp (
                     if (fetch_index == 4) state <= VOICE_DECODE;
                 end
                 VOICE_DECODE: begin decode_voice(); state <= VOICE_FILTER; end
-                VOICE_FILTER: begin filter_voice(); state <= VOICE_MIX; end
+                VOICE_FILTER: begin
+                    if (gp4) filter_voice_gp4();
+                    else filter_voice();
+                    state <= VOICE_MIX;
+                end
                 VOICE_MIX: begin
                     mix_voice();
                     if (last_slot) begin

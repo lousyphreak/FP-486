@@ -6,12 +6,11 @@
 #include <iterator>
 #include <string>
 
-int main(int argc, char **argv)
+static int render(Vsc55 &dut, char **argv)
 {
-    if (argc != 6)
-        throw std::runtime_error("usage: rtl ROM.pack events.txt PCM.bin GP.bin ROM_WAIT");
     const auto input = read_inputs(argv[2]);
     const unsigned rom_wait = std::stoul(argv[5]);
+    const unsigned model = std::stoul(argv[6]);
     const char *trace_env = std::getenv("SC55_ROM_TRACE");
     const unsigned trace_reads = trace_env ? std::stoul(trace_env) : 0;
     std::ifstream rom_file(argv[1], std::ios::binary);
@@ -20,12 +19,13 @@ int main(int argc, char **argv)
     audio.exceptions(std::ios::failbit | std::ios::badbit);
     writes.exceptions(std::ios::failbit | std::ios::badbit);
 
-    Vsc55 dut;
     dut.clk = 0;
     dut.reset = 1;
+    dut.model_select = model;
     dut.midi_valid = 0;
     dut.midi_data = 0;
     dut.irom_load_valid = 1;
+    dut.irom_load_sub = 0;
     dut.rom_ready = 0;
     dut.rom_data = 0;
     dut.pcm_ready = 1;
@@ -36,6 +36,17 @@ int main(int argc, char **argv)
         dut.eval();
         dut.clk = 1;
         dut.eval();
+    }
+    if (model != 0) {
+        dut.irom_load_sub = 1;
+        for (unsigned addr = 0; addr < 0x1000; ++addr) {
+            dut.clk = 0;
+            dut.irom_load_addr = addr;
+            dut.irom_load_data = rom.at(0x308000 + addr);
+            dut.eval();
+            dut.clk = 1;
+            dut.eval();
+        }
     }
     dut.irom_load_valid = 0;
     dut.reset = 0;
@@ -90,8 +101,14 @@ int main(int argc, char **argv)
             return 1;
         }
 
-        dut.midi_valid = configured && !warmup_remaining &&
-                         next != input.events.end() && next->frame <= frames;
+        if (dut.sub_fault) {
+            std::fprintf(stderr, "Illegal Mitsubishi 740 instruction at %04x after %llu clocks\n",
+                         dut.sub_fault_pc, static_cast<unsigned long long>(cycles));
+            return 1;
+        }
+
+        const int64_t event_frame = int64_t(frames) - warmup_remaining;
+        dut.midi_valid = configured && next != input.events.end() && next->frame <= event_frame;
         if (dut.midi_valid) {
             dut.midi_data = next->data;
             if (dut.midi_ready)
@@ -100,15 +117,26 @@ int main(int argc, char **argv)
         dut.clk = 1;
         dut.eval();
     }
-    dut.final();
     if (frames != input.frames)
         throw std::runtime_error("SC-55 simulation exceeded its cycle limit");
     if (next != input.events.end())
         throw std::runtime_error("SC-55 did not receive every scheduled MIDI byte");
-    if (max_interval > 1564)
-        throw std::runtime_error("SC-55 missed a 64 kHz PCM output slot");
+    if (max_interval > (model == 0 ? 1564 : 1512))
+        throw std::runtime_error("SC-55 missed a PCM output slot");
     std::printf("%u PCM frames, %llu clocks (%llu after first frame), max gap %llu clocks, %llu ROM reads, %u startup frames\n",
                 frames, static_cast<unsigned long long>(cycles),
                 static_cast<unsigned long long>(cycles - first_frame),
                 static_cast<unsigned long long>(max_interval), static_cast<unsigned long long>(reads), startup_frames);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 7 || (argc - 1) % 6 != 0)
+        throw std::runtime_error("usage: rtl ROM.pack events.txt PCM.bin GP.bin ROM_WAIT MODEL [...]");
+    Vsc55 dut;
+    for (int i = 0; i < argc - 1; i += 6) {
+        if (const int result = render(dut, argv + i)) return result;
+    }
+    dut.final();
 }

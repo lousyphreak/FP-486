@@ -6,7 +6,7 @@
 #include <vector>
 
 struct MidiEvent {
-    uint32_t frame;
+    int32_t frame;
     uint8_t data;
 };
 
@@ -22,7 +22,7 @@ inline Inputs read_inputs(const char *path)
     Inputs result{};
     if (!(file >> result.frames >> result.warmup))
         throw std::runtime_error("missing frame and warmup counts in MIDI input");
-    uint32_t frame;
+    int32_t frame;
     unsigned byte;
     while (file >> std::dec >> frame >> std::hex >> byte)
         result.events.push_back({frame, static_cast<uint8_t>(byte)});

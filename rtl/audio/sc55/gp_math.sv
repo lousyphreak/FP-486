@@ -37,9 +37,16 @@ package sc55_gp_math;
     endfunction
 
     function automatic logic [21:0] wave_location(input logic [23:0] address,
-                                                  input logic map_high);
+                                                  input logic map_high, gp4);
         logic [2:0] bank;
         bank = map_high ? address[23:21] : address[21:19];
+        if (gp4) begin
+            case (bank)
+                0: return {1'b0, address[20:0]};
+                1: return {2'b10, address[19:0]};
+                default: return 22'h3fffff;
+            endcase
+        end
         return bank < 3 ? {bank[1:0], address[19:0]} : 22'h3fffff;
     endfunction
 
@@ -56,6 +63,42 @@ package sc55_gp_math;
         if (advance != retreat)
             next_address = (advance ^ reverse) ? next_address + 1'b1 : next_address - 1'b1;
         return {alternate && (backwards ^ match_end), next_address};
+    endfunction
+
+    typedef struct packed {
+        logic [31:0] band, low;
+        logic [19:0] out;
+    } gp4_filter_t;
+
+    // Non-Mk I voice filter. Products and sums use 32-bit wrapping arithmetic
+    // without 20-bit saturation, following the reference's separate GP4 path.
+    function automatic gp4_filter_t gp4_filter(input logic [31:0] band_in, low_in,
+                                               input logic [19:0] sample,
+                                               input logic [7:0] coarse_in,
+                                               input logic [6:0] fine_in, resonance_in,
+                                               input logic select_highpass);
+        gp4_filter_t result;
+        int band, coarse, fine, resonance, product_coarse, product_fine, product_resonance;
+        int lowpass, feedback, highpass;
+        band = int'(band_in);
+        coarse = int'($signed(coarse_in));
+        fine = int'(fine_in);
+        resonance = int'(resonance_in);
+        product_coarse = band * coarse;
+        product_fine = band * fine;
+        product_resonance = band * resonance;
+        lowpass = int'(low_in) + (product_coarse >>> 6) + ((product_coarse >>> 5) & 1);
+        lowpass = lowpass + (product_fine >>> 13) + ((product_fine >>> 12) & 1);
+        feedback = lowpass + (product_resonance >>> 6) + ((product_resonance >>> 5) & 1);
+        highpass = int'($signed(sample)) - feedback;
+        product_coarse = highpass * coarse;
+        product_fine = highpass * fine;
+        band = band + (product_coarse >>> 6) + ((product_coarse >>> 5) & 1);
+        band = band + (product_fine >>> 13) + ((product_fine >>> 12) & 1);
+        result.band = band;
+        result.low = lowpass;
+        result.out = 20'(select_highpass ? highpass : lowpass);
+        return result;
     endfunction
 
     typedef struct packed {
@@ -81,7 +124,7 @@ package sc55_gp_math;
         jitter = {28'b0, counter[phase_shift], counter[phase_shift + 1],
                             counter[phase_shift + 2], counter[phase_shift + 3]};
         if (!slope && kind == 3)
-            jitter = {28'b0, counter[7], counter[8], counter[9], counter[11]};
+            jitter = {28'b0, counter[8], counter[9], counter[10], counter[11]};
         error = (target << 11) - ((lane != 2 || active) ? prior << 4 : 0);
         result.level = 16'(prior);
         if (!w3) begin
@@ -102,9 +145,9 @@ package sc55_gp_math;
         return result;
     endfunction
 
-    function automatic logic [15:0] dac_word(input logic [19:0] value, input logic [19:0] mask);
+    function automatic logic [15:0] dac_word(input logic signed [17:0] value);
         int sample;
-        sample = 32'($signed(value & ~mask)) >>> 3;
+        sample = 32'(value) >>> 1;
         return sample > 32767 ? 16'h7fff : sample < -32768 ? 16'h8000 : 16'(sample);
     endfunction
 

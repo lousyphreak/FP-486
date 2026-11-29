@@ -1,6 +1,7 @@
 // Host queue followed by a 31,250-baud, 8N1 MIDI sender.
+// phi is a TICK_HZ clock enable.
 module sc55_midi_wire #(
-    parameter int H8_HZ = 10_000_000,
+    parameter int TICK_HZ = 10_000_000,
     parameter int FIFO_DEPTH = 16
 ) (
     input  wire       clk, reset, phi,
@@ -12,7 +13,7 @@ module sc55_midi_wire #(
 );
     localparam int PTR_BITS = FIFO_DEPTH > 1 ? $clog2(FIFO_DEPTH) : 1;
     localparam int COUNT_BITS = $clog2(FIFO_DEPTH + 1);
-    localparam int PHASE_BITS = $clog2(H8_HZ);
+    localparam int PHASE_BITS = $clog2(TICK_HZ);
     localparam int FRAME_RATE = 31_250 / 10;
 
     logic [7:0] fifo [0:FIFO_DEPTH-1];
@@ -21,7 +22,7 @@ module sc55_midi_wire #(
     logic [PHASE_BITS-1:0] phase;
     wire [PHASE_BITS:0] next_phase = {1'b0, phase} + (PHASE_BITS+1)'(FRAME_RATE);
     assign midi_ready = !reset && count != COUNT_BITS'(FIFO_DEPTH);
-    assign frame_valid = !reset && phi && count != 0 && next_phase >= (PHASE_BITS+1)'(H8_HZ);
+    assign frame_valid = !reset && phi && count != 0 && next_phase >= (PHASE_BITS+1)'(TICK_HZ);
     assign frame_data = fifo[head];
     wire enqueue = midi_valid && midi_ready;
     wire dequeue = frame_valid;
@@ -45,7 +46,7 @@ module sc55_midi_wire #(
             if (dequeue && count == 1 && !enqueue)
                 phase <= '0;
             else if (phi && count != 0)
-                phase <= PHASE_BITS'(dequeue ? next_phase - (PHASE_BITS+1)'(H8_HZ) : next_phase);
+                phase <= PHASE_BITS'(dequeue ? next_phase - (PHASE_BITS+1)'(TICK_HZ) : next_phase);
         end
     end
 endmodule
