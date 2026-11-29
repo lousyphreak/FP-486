@@ -13,6 +13,9 @@ module sc55_gp (
     output logic       irq,
     output wire        oversampling,
     output wire [4:0]  last_voice_slot,
+    // A sample tick that should start a frame found the GP busy or its
+    // output still pending, so the frame is skipped.
+    output wire        frame_missed,
     output wire        wave_valid,
     output wire [21:0] wave_address,
     input  wire        wave_ready,
@@ -109,6 +112,8 @@ module sc55_gp (
     logic [19:0] filtered;
 
     wire frame_due = sample_tick && !half_frame && (!pcm_valid || pcm_ready);
+    assign frame_missed = !reset && sample_tick && !half_frame && state != CLEAR_DELAY &&
+                          !(state == IDLE && frame_due);
     wire diagnostic_write = reg_valid && reg_write && reg_address == 6'h23;
     wire [21:0] diag_location = wave_location(diag_address, config_voice[5], gp4);
     // Tap k of the voice reads the wave at the address k steps from its start.

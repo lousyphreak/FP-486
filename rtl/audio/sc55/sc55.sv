@@ -26,6 +26,8 @@ module sc55 #(
     output wire               gp_write,
     output wire [5:0]         gp_addr,
     output wire [7:0]         gp_data,
+    output wire [4:0]         voice_slots,
+    output wire               frame_missed,
     output wire               fault,
     output wire               sub_fault,
     output wire [12:0]        sub_fault_pc,
@@ -180,7 +182,7 @@ module sc55 #(
         {gp_request_write, gp_request_address, gp_request_data} <= {bus_write, local_addr[5:0], bus_wdata};
     end
     sc55_gp gp (
-        .clk, .reset(gp_reset), .sample_tick, .gp4, .last_voice_slot,
+        .clk, .reset(gp_reset), .sample_tick, .gp4, .last_voice_slot, .frame_missed,
         .reg_valid(gp_request), .reg_write(gp_request_write), .reg_address(gp_request_address),
         .reg_wdata(gp_request_data), .reg_ready(gp_reg_ready), .reg_rdata(gp_reg_data),
         .irq(gp_irq), .oversampling(), .wave_valid(gp_rom), .wave_address(gp_rom_address),
@@ -209,6 +211,7 @@ module sc55 #(
         else if (page_zero && !gp4 && local_addr == 16'hf106) bus_rdata = {7'b0, lcd_irq};
         else bus_rdata = 8'hff;
     end
+    assign voice_slots = last_voice_slot;
     assign gp_write = gp_accept && gp_request_write;
     assign gp_addr = gp_request_address;
     assign gp_data = gp_request_data;

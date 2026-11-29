@@ -20,6 +20,8 @@ GP4 = (
 # Address and data line wiring as documented by Nuked-SC55 mcu.cpp.
 ADDRESS_BITS = (2, 0, 3, 4, 1, 9, 13, 10, 18, 17, 6, 15, 11, 16, 8, 5, 12, 7, 14, 19)
 DATA_BITS = (2, 0, 4, 5, 7, 6, 3, 1)
+HEADER_OFFSET = 0x3ffff0
+HEADER_MAGIC = b"SC55PACK"
 
 
 def permute(value, bits):
@@ -48,6 +50,9 @@ def pack(directory, output):
                         for base in range(0, size, 0x100000)
                         for high in pins_high for low in pins_low)
         image[offset:offset + size] = raw
+    # The last 16 bytes of the window, which no model reads, name the model
+    # for the board's loader.
+    image[HEADER_OFFSET:HEADER_OFFSET + 16] = HEADER_MAGIC + bytes([model]) + bytes(7)
     output.write_bytes(image)
     return model
 

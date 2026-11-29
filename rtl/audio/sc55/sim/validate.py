@@ -17,6 +17,30 @@ GS_RESET = (0xf0, 0x41, 0x10, 0x42, 0x12, 0x40, 0, 0x7f, 0, 0x41, 0xf7)
 GM_RESET = (0xf0, 0x7e, 0x7f, 0x09, 0x01, 0xf7)
 
 
+# name: (frames, note-on frame, messages, ROM wait clocks)
+SCENARIOS = {
+    "boot": (1024, 0, [], 3),
+    "gm-note": (17000, 7500, [
+        (2000, GM_RESET), (7000, (0xc0, 0)), (7500, (0x90, 60, 100)),
+        (11300, (0x80, 60, 64)),
+    ], 5),
+    "gs-banks-effects": (20000, 8300, [
+        (2000, GS_RESET), (7100, (0xb0, 0, 63)), (7600, (0xc0, 16)),
+        (7900, (0xb0, 91, 127, 93, 127, 10, 35)),
+        (8300, (0x90, 60, 100, 64, 90, 67, 110)),
+        (9000, (0xc9, 8)), (9400, (0x99, 36, 110, 38, 90, 42, 85)),
+        (11400, (0x89, 36, 64, 38, 64, 42, 64)),
+        (12000, (0x80, 60, 64, 64, 64, 67, 64)),
+    ], 3),
+    "polyphony": (20000, 8000, [
+        (2000, GS_RESET), (7000, (0xc0, 48)), (7600, (0xb0, 64, 127)),
+        (8000, (0x90, *[byte for note in range(42, 72) for byte in (note, 90)])),
+        (12000, (0x80, *[byte for note in range(42, 72) for byte in (note, 64)])),
+        (14900, (0xb0, 64, 0)),
+    ], 7),
+}
+
+
 def fixture(path, frames, warmup, messages, spacing):
     last = -warmup
     with path.open("w") as out:
@@ -26,6 +50,18 @@ def fixture(path, frames, warmup, messages, spacing):
                 tick = max(last + spacing, frame)
                 print(f"{tick} {byte:02x}", file=out)
                 last = tick
+
+
+def scenario_fixture(name, model_id, path):
+    """Write the MIDI input for a scenario on the given hardware model."""
+    frames, _, messages, _ = SCENARIOS[name]
+    warmup = 16384 if messages else 0
+    if model_id and messages:
+        reset_frame, reset = messages[0]
+        # Give the original firmware time to complete the MIDI reset.
+        warmup += GP4_RESET_SETTLE
+        messages = [(reset_frame - GP4_RESET_SETTLE, reset), *messages[1:]]
+    fixture(path, frames, warmup, messages, MIDI_SPACING + (model_id != 0))
 
 
 def compare(expected, actual, label):
@@ -102,42 +138,15 @@ def validate(rom_dir, build, selected, reference):
     build = build.resolve()
     rom = build / "sc55.rom.pack"
     model_id = pack(rom_dir, rom)
-    scenarios = {
-        "boot": (1024, 0, [], 3),
-        "gm-note": (17000, 7500, [
-            (2000, GM_RESET), (7000, (0xc0, 0)), (7500, (0x90, 60, 100)),
-            (11300, (0x80, 60, 64)),
-        ], 5),
-        "gs-banks-effects": (20000, 8300, [
-            (2000, GS_RESET), (7100, (0xb0, 0, 63)), (7600, (0xc0, 16)),
-            (7900, (0xb0, 91, 127, 93, 127, 10, 35)),
-            (8300, (0x90, 60, 100, 64, 90, 67, 110)),
-            (9000, (0xc9, 8)), (9400, (0x99, 36, 110, 38, 90, 42, 85)),
-            (11400, (0x89, 36, 64, 38, 64, 42, 64)),
-            (12000, (0x80, 60, 64, 64, 64, 67, 64)),
-        ], 3),
-        "polyphony": (20000, 8000, [
-            (2000, GS_RESET), (7000, (0xc0, 48)), (7600, (0xb0, 64, 127)),
-            (8000, (0x90, *[byte for note in range(42, 72) for byte in (note, 90)])),
-            (12000, (0x80, *[byte for note in range(42, 72) for byte in (note, 64)])),
-            (14900, (0xb0, 64, 0)),
-        ], 7),
-    }
     def run(name):
-        frames, note_on, messages, waits = scenarios[name]
+        frames, note_on, messages, waits = SCENARIOS[name]
         prefix = build / name
         events = prefix.with_suffix(".midi")
         ref_pcm = prefix.with_suffix(".zero.pcm")
         ref_gp = prefix.with_suffix(".zero.gp")
         dut_pcm = prefix.with_suffix(".rtl.pcm")
         dut_gp = prefix.with_suffix(".rtl.gp")
-        warmup = 16384 if messages else 0
-        if model_id and messages:
-            reset_frame, reset = messages[0]
-            # Give the original firmware time to complete the MIDI reset.
-            warmup += GP4_RESET_SETTLE
-            messages = [(reset_frame - GP4_RESET_SETTLE, reset), *messages[1:]]
-        fixture(events, frames, warmup, messages, MIDI_SPACING + (model_id != 0))
+        scenario_fixture(name, model_id, events)
         model = build / "sim/Vsc55"
         with ThreadPoolExecutor(max_workers=2) as workers:
             baseline = workers.submit(subprocess.check_output, [model, rom, events, ref_pcm, ref_gp, "0", str(model_id)],
@@ -166,7 +175,7 @@ def validate(rom_dir, build, selected, reference):
         return f"{name}\n{details}"
 
     with ThreadPoolExecutor(max_workers=4) as workers:
-        for result in workers.map(run, selected or scenarios):
+        for result in workers.map(run, selected or SCENARIOS):
             print(result, flush=True)
 
 

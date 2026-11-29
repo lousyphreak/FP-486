@@ -30,6 +30,7 @@ Supply user-owned ROM dumps through `ROM_DIR`, for example `firmware/roland/sc55
 | `0x300000` | `sc55_rom1.bin`, 32 KiB | `rom1.bin`, 32 KiB | Same as Mk II |
 | `0x308000` | Unused | `rom_sm.bin`, 4 KiB | Same as Mk II |
 | `0x340000` | `sc55_rom2.bin`, 256 KiB | `rom2.bin`, 512 KiB | `rom2_st.bin`, 256 KiB |
+| `0x3ffff0` | `SC55PACK` and the model number, written by `sim/roms.py` for the board loader | Same | Same |
 
 To change profiles, stop MIDI input, mute the synth output and drain any accepted ROM request in the host adapter. Assert `reset`, set `model_select` and replace the ROM window. The SC-55 latches the model on each clock edge in reset. While `reset` and `irom_load_valid` are asserted, each rising edge writes one byte at `irom_load_addr`. Set `irom_load_sub = 0` to load 32 KiB at addresses `0x0000–0x7fff` or `irom_load_sub = 1` to load 4 KiB at `0x0000–0x0fff`. Deassert load-valid before releasing reset. The H8 and Mitsubishi core read these images from local synchronous RAM. Resume MIDI after the firmware initializes its receiver.
 
