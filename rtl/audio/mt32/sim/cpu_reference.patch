@@ -1,0 +1,178 @@
+diff --git a/la32.cpp b/la32.cpp
+index 4706252..a159a54 100644
+--- a/la32.cpp
++++ b/la32.cpp
+@@ -165,6 +165,8 @@ static uint32_t logsin[512] = {
+ #endif
+ };
+ 
++const void *la32_ram2_init = nullptr;
++
+ la32_t::la32_t(mt32_t *_mt32) : mt32(_mt32)
+ {
+     la32_cycles = 0;
+@@ -174,6 +176,12 @@ la32_t::la32_t(mt32_t *_mt32) : mt32(_mt32)
+     reg_1c3 = 0;
+     reg_data_l = 0;
+     memset(reg_file, 0, sizeof(reg_file));
++    // ram2 is read before it is first written. The reference leaves it to
++    // the heap; the co-simulation starts from what an unmodified run had.
++    if (la32_ram2_init)
++        memcpy(ram2, la32_ram2_init, sizeof(ram2));
++    else
++        memset(ram2, 0, sizeof(ram2));
+     int_status = 0;
+     w46 = 0;
+     int_state = false;
+diff --git a/la32.h b/la32.h
+index 6273222..a9fae31 100644
+--- a/la32.h
++++ b/la32.h
+@@ -23,6 +23,9 @@
+ 
+ class mt32_t;
+ 
++// Initial contents of la32_t::ram2 for the co-simulation, or zero if null.
++extern const void *la32_ram2_init;
++
+ class la32_t
+ {
+ private:
+diff --git a/mame/i8x9x.cpp b/mame/i8x9x.cpp
+index d1624ce..6d3a78d 100644
+--- a/mame/i8x9x.cpp
++++ b/mame/i8x9x.cpp
+@@ -420,6 +420,8 @@ void i8x9x_device::do_exec_partial()
+ 
+ void i8x9x_device::serial_w(u8 val)
+ {
++	if (cpu_hooks)
++		cpu_hooks->event(total_cycles(), cpu_hooks_t::SERIAL, val);
+ 	sbuf = val;
+ 	sp_stat |= 0x40;
+ 	pending_irq |= IRQ_SERIAL;
+@@ -616,6 +618,8 @@ void i8x9x_device::execute_set_input(int linenum, int state)
+ {
+ 	switch(linenum) {
+ 	case EXTINT_LINE:
++		if (cpu_hooks)
++			cpu_hooks->event(total_cycles(), cpu_hooks_t::EXTINT, state);
+ 		if(!extint && state && !BIT(ioc1, 1)) {
+ 			pending_irq |= IRQ_EXTINT;
+ 			check_irq();
+diff --git a/mame/mcs96.h b/mame/mcs96.h
+index af90e76..ec6b19d 100644
+--- a/mame/mcs96.h
++++ b/mame/mcs96.h
+@@ -30,6 +30,8 @@ public:
+ public:
+ 	void clock(uint64_t cycles)
+ 	{
++		if (cpu_hooks)
++			cpu_hooks->event(total_cycles(), cpu_hooks_t::STEP, uint32_t(cycles));
+ 		while (totalcycles < cycles)
+ 		{
+ 			step = cycles - totalcycles;
+diff --git a/mame/mcs96.hxx b/mame/mcs96.hxx
+index 14ecd8c..487b533 100644
+--- a/mame/mcs96.hxx
++++ b/mame/mcs96.hxx
+@@ -3179,6 +3179,8 @@ void mcs96_device::fetch_full()
+ 		int level;
+ 		for(level = 7; level >= 0 && !(PSW & pending_irq & (1<<level)); level--);
+ 		//if(level != 7)
++		if (cpu_hooks)
++			cpu_hooks->irq(total_cycles(), level);
+ 		if (level >= 0)
+ 			pending_irq &= ~(1<<level);
+ 		OP1 = level;
+@@ -3190,6 +3192,8 @@ void mcs96_device::fetch_full()
+ 		PC = any_r16(0x2000+2*OP1);
+ 		check_irq();
+ 	}
++	if (cpu_hooks)
++		cpu_hooks->insn(total_cycles(), PC, PSW);
+ 	PPC = PC;
+ 	//if(machine().debug_flags & DEBUG_FLAG_ENABLED)
+ 	//	debugger_instruction_hook(PC);
+@@ -3203,6 +3207,8 @@ void mcs96_device::fetch_full()
+ 
+ void mcs96_device::fetch_noirq_full()
+ {
++	if (cpu_hooks)
++		cpu_hooks->insn(total_cycles(), PC, PSW);
+ 	PPC = PC;
+ 	//if(machine().debug_flags & DEBUG_FLAG_ENABLED)
+ 	//	debugger_instruction_hook(PC);
+diff --git a/mt32.cpp b/mt32.cpp
+index e9f20c6..54dd31b 100644
+--- a/mt32.cpp
++++ b/mt32.cpp
+@@ -54,7 +54,24 @@ mt32_t::~mt32_t()
+     delete mcu;
+ }
+ 
++cpu_hooks_t *cpu_hooks = nullptr;
++
+ uint8_t mt32_t::cpu_read(uint16_t address)
++{
++    uint8_t data = board_read(address);
++    if (cpu_hooks)
++        cpu_hooks->bus(mcu->total_cycles(), address, data, false);
++    return data;
++}
++
++void mt32_t::cpu_write(uint16_t address, uint8_t data)
++{
++    if (cpu_hooks)
++        cpu_hooks->bus(mcu->total_cycles(), address, data, true);
++    board_write(address, data);
++}
++
++uint8_t mt32_t::board_read(uint16_t address)
+ {
+     uint32_t addr_hi = (address >> 7) & 0x7fff;
+ 
+@@ -120,7 +137,7 @@ uint8_t mt32_t::cpu_read(uint16_t address)
+     return 0xff;
+ }
+ 
+-void mt32_t::cpu_write(uint16_t address, uint8_t data)
++void mt32_t::board_write(uint16_t address, uint8_t data)
+ {
+     uint32_t addr_hi = (address >> 7) & 0x1ff;
+     if (addr_hi >= 0x100 && addr_hi < 0x180)
+diff --git a/mt32.h b/mt32.h
+index 0c9c863..b0fea03 100644
+--- a/mt32.h
++++ b/mt32.h
+@@ -19,6 +19,20 @@
+ #include <mutex>
+ 
+ class mcs96_device;
++
++// Co-simulation hooks: every CPU access outside the internal registers, every
++// instruction fetch and every interrupt entry, with the CPU time.
++struct cpu_hooks_t
++{
++    virtual ~cpu_hooks_t() {}
++    virtual void bus(uint64_t cycle, uint16_t address, uint8_t data, bool write) = 0;
++    virtual void insn(uint64_t cycle, uint16_t pc, uint16_t psw) = 0;
++    virtual void irq(uint64_t cycle, int level) = 0;
++    // A clock() call with its target, an EXTINT change, a received byte.
++    enum { STEP = 4, EXTINT, SERIAL };
++    virtual void event(uint64_t cycle, int kind, uint32_t value) = 0;
++};
++extern cpu_hooks_t *cpu_hooks;
+ class i8x9x_device;
+ class p8098_device;
+ class la32_t;
+@@ -55,6 +69,8 @@ class mt32_t
+ private:
+     uint8_t cpu_read(uint16_t address);
+     void cpu_write(uint16_t address, uint8_t data);
++    uint8_t board_read(uint16_t address);
++    void board_write(uint16_t address, uint8_t data);
+ 
+     i8x9x_device* mcu;
+     la32_t* la32;
