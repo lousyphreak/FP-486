@@ -1,0 +1,54 @@
+diff --git a/la32.cpp b/la32.cpp
+index cfd2f1c..4706252 100644
+--- a/la32.cpp
++++ b/la32.cpp
+@@ -652,8 +652,8 @@ void la32_t::clock(uint32_t samples)
+                             wa2 |= 0x80000;
+                     }
+ 
+-                    uint16_t s1l = wa1 < 0x80000 ? pcm[wa1] : 0;
+-                    uint16_t s1h = wa1 < 0x80000 ? pcm[wa1|1] : 0;
++                    uint16_t s1l = wa1 < mt32->pcm_size ? pcm[wa1] : 0;
++                    uint16_t s1h = wa1 < mt32->pcm_size ? pcm[wa1|1] : 0;
+ 
+                     uint32_t s1d = 0;
+ 
+@@ -679,8 +679,8 @@ void la32_t::clock(uint32_t samples)
+                     if (!zero1 && (sign_flip ^ sign1))
+                         w1 = ~w1;
+ 
+-                    uint16_t s2l = wa2 < 0x80000 ? pcm[wa2] : 0;
+-                    uint16_t s2h = wa2 < 0x80000 ? pcm[wa2|1] : 0;
++                    uint16_t s2l = wa2 < mt32->pcm_size ? pcm[wa2] : 0;
++                    uint16_t s2h = wa2 < mt32->pcm_size ? pcm[wa2|1] : 0;
+ 
+                     uint32_t s2d = 0;
+ 
+diff --git a/mame/emu.h b/mame/emu.h
+index a9d8fdc..df89237 100644
+--- a/mame/emu.h
++++ b/mame/emu.h
+@@ -1,7 +1,7 @@
+ #pragma once
+ #include <stdarg.h>
+ #include <stdio.h>
+-#include "..\mt32.h"
++#include "../mt32.h"
+ 
+ typedef uint8_t u8;
+ typedef uint16_t u16;
+diff --git a/mt32.h b/mt32.h
+index e4b927c..0c9c863 100644
+--- a/mt32.h
++++ b/mt32.h
+@@ -106,7 +106,9 @@ public:
+     int32_t knob;
+ 
+     uint8_t rom[0x20000];
+-    uint8_t pcm[0x80000];
++    // 512 KiB on the MT-32, 1 MiB on the CM-32L and LAPC-I.
++    uint8_t pcm[0x100000];
++    uint32_t pcm_size = 0x80000;
+     uint8_t rvrom[0x8000];
+ 
+     uint32_t lcd_buffer[lcd_h][lcd_w];
