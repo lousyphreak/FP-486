@@ -18,6 +18,13 @@ module ddr3_ram #(
     input  wire [127:0] video_wdata,
     output wire         video_stall, video_ack,
     output wire [127:0] video_rdata,
+    // SC-55 ROM window: cache refills and uploads, one 16-byte line each.
+    input  wire         sc55_cyc, sc55_stb, sc55_we,
+    input  wire [27:4]  sc55_addr,
+    input  wire [15:0]  sc55_sel,
+    input  wire [127:0] sc55_wdata,
+    output wire         sc55_stall, sc55_ack,
+    output wire [127:0] sc55_rdata,
     output wire         ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write,
     output wire [1:0]   ddr_id, ddr_ack_id,
     output wire         perf_hit, perf_fill, perf_read_drain, perf_write_drain,
@@ -37,6 +44,7 @@ module ddr3_ram #(
     wire [3:0] ddr_ack_aux;
     assign ddr_ack_id = ddr_ack_aux[1:0];
     assign video_rdata = ddr_rdata;
+    assign sc55_rdata = ddr_rdata;
     assign ddr_full_write = &ddr_sel;
 
     if (DDR3_PERIOD_PS != 0) begin : generate_ram
@@ -80,41 +88,25 @@ module ddr3_ram #(
                 .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain
             );
         end
-        logic video_owner = 1'b0;
-        logic [3:0] turn_beats;
-        wire controller_stall, controller_ack;
-        wire ram_locked = cyc && lock;
-        // A turn can issue up to 16 beats while both masters have work.
-        // Switch only between accepted requests. AUX routes in-flight replies
-        // independently, and CYC remains asserted until both masters are done.
-        always_ff @(posedge wb_clk) begin
-            if (!clock_ready) begin
-                video_owner <= 1'b0;
-                turn_beats <= '0;
-            end else if (video_owner) begin
-                if (!video_stb) begin
-                    video_owner <= 1'b0;
-                    turn_beats <= '0;
-                end else if (!controller_stall) begin
-                    turn_beats <= turn_beats + 1'b1;
-                    if (ram_locked || (&turn_beats && ddr_offer)) begin
-                        video_owner <= 1'b0;
-                        turn_beats <= '0;
-                    end
-                end
-            end else if (!video_stb || ram_locked) begin
-                turn_beats <= '0;
-            end else if (!ddr_offer || (ddr_stb && !controller_stall && &turn_beats)) begin
-                video_owner <= 1'b1;
-                turn_beats <= '0;
-            end else if (ddr_stb && !controller_stall) begin
-                turn_beats <= turn_beats + 1'b1;
-            end
-        end
-        assign ddr_stall = controller_stall || video_owner;
-        assign video_stall = controller_stall || !video_owner;
-        assign ddr_ack = controller_ack && !ddr_ack_aux[2];
-        assign video_ack = controller_ack && ddr_ack_aux[2];
+        wire controller_cyc, controller_stb, controller_we, controller_stall, controller_ack;
+        wire [27:4] controller_addr;
+        wire [15:0] controller_sel;
+        wire [127:0] controller_wdata;
+        wire [3:0] controller_aux;
+        ddr_arbiter port (
+            .clk(wb_clk), .reset(!clock_ready),
+            .ram_cyc(ddr_cyc), .ram_stb(ddr_stb), .ram_offer(ddr_offer), .ram_lock(cyc && lock),
+            .ram_we(ddr_we), .ram_id(ddr_id), .ram_addr(ddr_addr), .ram_sel(ddr_sel), .ram_wdata(ddr_wdata),
+            .ram_stall(ddr_stall), .ram_ack(ddr_ack), .ram_ack_id(),
+            .video_cyc, .video_stb, .video_we, .video_addr, .video_sel, .video_wdata,
+            .video_stall, .video_ack,
+            .sc55_cyc, .sc55_stb, .sc55_we, .sc55_addr, .sc55_sel, .sc55_wdata,
+            .sc55_stall, .sc55_ack,
+            .ctl_cyc(controller_cyc), .ctl_stb(controller_stb), .ctl_we(controller_we),
+            .ctl_addr(controller_addr), .ctl_sel(controller_sel), .ctl_wdata(controller_wdata),
+            .ctl_aux(controller_aux), .ctl_stall(controller_stall), .ctl_ack(controller_ack),
+            .ctl_ack_aux(ddr_ack_aux)
+        );
 
         ddr3_top #(
             .CONTROLLER_CLK_PERIOD(4 * DDR3_PERIOD_PS), .DDR3_CLK_PERIOD(DDR3_PERIOD_PS),
@@ -123,12 +115,9 @@ module ddr3_ram #(
         ) memory (
             .i_controller_clk(wb_clk), .i_ddr3_clk(ddr_clk), .i_ref_clk(ref_clk),
             .i_ddr3_clk_90(1'b0), .i_rst_n(clock_ready),
-            .i_wb_cyc(ddr_cyc || video_cyc),
-            .i_wb_stb(video_owner ? video_stb : ddr_stb),
-            .i_wb_we(video_owner ? video_we : ddr_we),
-            .i_wb_addr(video_owner ? video_addr : ddr_addr),
-            .i_wb_data(video_owner ? video_wdata : ddr_wdata),
-            .i_wb_sel(video_owner ? video_sel : ddr_sel), .i_aux({1'b0, video_owner, ddr_id}),
+            .i_wb_cyc(controller_cyc), .i_wb_stb(controller_stb), .i_wb_we(controller_we),
+            .i_wb_addr(controller_addr), .i_wb_data(controller_wdata),
+            .i_wb_sel(controller_sel), .i_aux(controller_aux),
             .o_wb_stall(controller_stall), .o_wb_ack(controller_ack),
             .o_wb_data(ddr_rdata), .o_wb_err(), .o_aux(ddr_ack_aux),
             .i_wb2_cyc(1'b0), .i_wb2_stb(1'b0), .i_wb2_we(1'b0),
@@ -143,7 +132,7 @@ module ddr3_ram #(
             .i_user_self_refresh(1'b0), .uart_tx()
         );
     end else begin : no_ram
-        assign {ack, stall, rdata, video_stall, video_ack, ddr_rdata} = '0;
+        assign {ack, stall, rdata, video_stall, video_ack, sc55_stall, sc55_ack, ddr_rdata} = '0;
         assign {ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_sel, ddr_id, ddr_ack_aux} = '0;
         assign {perf_hit, perf_fill, perf_read_drain, perf_write_drain} = '0;
         assign {ddr3_reset_n, ddr3_cke, ddr3_odt, ddr3_addr, ddr3_ba, ddr3_dm} = '0;

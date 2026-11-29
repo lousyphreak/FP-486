@@ -231,6 +231,9 @@ module qmtech_486 #(
         .stall(ram_slave_stall), .ack(ram_slave_ack), .rdata(ram_rdata),
         .video_cyc, .video_stb, .video_we, .video_addr, .video_sel, .video_wdata,
         .video_stall, .video_ack, .video_rdata,
+        // The SC-55 ROM port is not connected yet.
+        .sc55_cyc(1'b0), .sc55_stb(1'b0), .sc55_we(1'b0), .sc55_addr(24'b0), .sc55_sel(16'b0),
+        .sc55_wdata(128'b0), .sc55_stall(), .sc55_ack(), .sc55_rdata(),
         .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_id, .ddr_ack_id,
         .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,
         .ddr3_ck_p, .ddr3_ck_n, .ddr3_reset_n, .ddr3_cke, .ddr3_odt,
