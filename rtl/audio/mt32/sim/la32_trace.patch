@@ -1,0 +1,116 @@
+--- a/la32.cpp
++++ b/la32.cpp
+@@ -24,6 +24,7 @@
+ #include "rv2.h"
+ #include "mame/emu.h"
+ #include "mame/i8x9x.h"
++#include "la32_trace.h"
+ 
+ static uint32_t powrom[512] = {
+     0, 6, 11, 17, 22, 28, 33, 39, 45, 50, 56, 61, 67, 73, 78, 84,
+@@ -182,6 +183,8 @@
+     w188 = 0;
+ 
+     memset(accum, 0, sizeof(accum));
++    // The reference leaves ram2 uninitialized; record what it starts from.
++    la32_trace::initial(&ram2[0][0]);
+     oddeven = 0;
+ 
+     mem[0] = mem[1] = 0;
+@@ -317,6 +320,7 @@
+         for (uint32_t i = 0; i < 32; i++)
+         {
+             bool sync_cpu = false;
++            int32_t dbg_oo = 0;
+ 
+             // FIXME:
+             bool w49 = false;
+@@ -1097,6 +1101,7 @@
+                         prev = oo;
+                 }
+ 
++                dbg_oo = oo;
+                 if (!(ring && (i & 1) == 0))
+                 {
+                     int32_t ot1 = mul(oo, pan1);
+@@ -1177,12 +1182,31 @@
+             la32_cycles += 8;
+ 
+             if (i == 4) {
+-                mt32->rv2->set_input(output_expand(accum[oddeven ^ 1][6]));
++                int16_t rv_in = la32_trace::reverb_input(output_expand(accum[oddeven ^ 1][6]));
++                mt32->rv2->set_input(rv_in);
++                la32_trace::rv_input[0] = int16_t(rv_in >> 1);
+             } else if (i == 20) {
+-                mt32->rv2->set_input(output_expand(accum[oddeven ^ 1][2]));
++                int16_t rv_in = la32_trace::reverb_input(output_expand(accum[oddeven ^ 1][2]));
++                mt32->rv2->set_input(rv_in);
++                la32_trace::rv_input[1] = int16_t(rv_in >> 1);
+             }
+             mt32->rv2->clock(8);
+ 
++            la32_trace::partial = uint8_t(i);
++            if (int_state) la32_trace::irq_line |= 1u << i;
++            else la32_trace::irq_line &= ~(1u << i);
++            la32_trace::irq_status[i] = int_status;
++            {
++                uint32_t r[3] = {ram2[0][i], ram2[1][i], ram2[2][i]};
++                la32_trace::partial_debug(r, dbg_oo, uint8_t(w46), prev, w186, w187, w188);
++            }
++            // Random register writes (LA32_FUZZ) before the CPU runs.
++            {
++                uint16_t fuzz_address;
++                uint8_t fuzz_data;
++                while (la32_trace::fuzz(fuzz_address, fuzz_data))
++                    mt32->cpu_write(fuzz_address, fuzz_data);
++            }
+             //if (i == 15 || i == 31 || sync_cpu)
+             {
+                 mt32->mcu->clock((la32_cycles * 375) >> 8);
+@@ -1221,6 +1245,7 @@
+         else if (s_r > 32767)
+             s_r = 32767;
+ 
++        la32_trace::end_sample(accum[oddeven], reverb, mt32->mcu->pwm_value(), s_l, s_r);
+         mt32->samples[sample_dst][0] = s_l;
+         mt32->samples[sample_dst][1] = s_r;
+ 
+--- a/mt32.cpp
++++ b/mt32.cpp
+@@ -20,6 +20,7 @@
+ #include "rv2.h"
+ #include "mame/emu.h"
+ #include "mame/i8x9x.h"
++#include "la32_trace.h"
+ 
+ mt32_t::mt32_t()
+ {
+@@ -74,7 +75,9 @@
+     }
+     else if (addr_hi >= 0x18 && addr_hi < 0x20)
+     {
+-        return la32->read(address & 0x1ff);
++        uint8_t v = la32->read(address & 0x1ff);
++        la32_trace::access('R', address, v);
++        return v;
+     }
+     else if (addr_hi == 7)
+     {
+@@ -123,6 +126,8 @@
+ void mt32_t::cpu_write(uint16_t address, uint8_t data)
+ {
+     uint32_t addr_hi = (address >> 7) & 0x1ff;
++    if (la32_trace::sound_write(address))
++        la32_trace::access('W', address, data);
+     if (addr_hi >= 0x100 && addr_hi < 0x180)
+     {
+         if (reg_bank & 0x10)
+@@ -158,7 +163,7 @@
+                 if (ga_lcd_queue_cnt < 20)
+                 {
+                     ga_lcd_queue[ga_lcd_queue_cnt++] = data;
+-                }
++                }
+                 break;
+             case 7:
+                 //printf("LCD ctrl %x %c\n", data, data);
