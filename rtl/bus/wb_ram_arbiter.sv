@@ -41,7 +41,10 @@ module wb_ram_arbiter #(
     assign ram_sel = copy_active ? 4'hf : dma_busy ? (dma_we ? 4'b0001 << dma_addr[1:0] : 4'hf) : cpu_sel;
     assign ram_wdata = copy_active ? copy_wdata : dma_busy ? {4{dma_wdata}} : cpu_wdata;
     assign cpu_stall = copy_active || dma_busy || ram_stall;
-    assign cpu_ack = !copy_active && !dma_busy && ram_ack;
+    // The CPU port stalls while the copy or DMA owns the RAM, and the bridge
+    // only takes an ACK for a request it has in flight, so the CPU ACK
+    // needs no gate on the cache's hit path.
+    assign cpu_ack = ram_ack;
     assign copy_stall = ram_stall;
     assign copy_ack = copy_active && ram_ack;
     assign dma_ack = dma_busy && (!dma_in_ram || ram_ack);

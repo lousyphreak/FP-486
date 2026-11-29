@@ -21,7 +21,9 @@ module wb_mem_decode #(
         unmapped_ack <= !reset && cyc && stb && !ram_selected && !vga_selected;
 
     wire mapped = ram_selected || vga_selected;
-    assign ack = (ram_selected && ram_ack) || (vga_selected && vga_ack) || (!mapped && unmapped_ack);
+    // Each slave only acknowledges its own request, so the ACKs need no
+    // address qualification on the cache's hit path.
+    assign ack = ram_ack || vga_ack || unmapped_ack;
     assign stall = (ram_selected && ram_stall) || (vga_selected && vga_stall);
     assign rdata = (ram_rdata & {32{ram_selected}}) | (vga_rdata & {32{vga_selected}}) | {32{!mapped}};
 endmodule

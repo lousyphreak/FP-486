@@ -106,9 +106,13 @@ module ram_cache #(
 
     assign stall = state != IDLE || clearing;
     assign ack = read_hit || pf_hit || pf_late || post_write || completed;
-    assign rdata = read_hit ? cache_word :
-                   pf_hit   ? pf_data[32 * request_addr[3:2] +: 32] :
-                              ddr_rdata[32 * request_addr[3:2] +: 32];
+    // Select the source without the tag compare. Only the way choice inside
+    // cache_word waits for it. A read that ends in lookup without lookahead
+    // data is a hit; any other ACK carries controller data.
+    wire select_cache = lookup && !(pf_match && pf_done);
+    assign rdata = pf_hit       ? pf_data[32 * request_addr[3:2] +: 32] :
+                   select_cache ? cache_word :
+                                  ddr_rdata[32 * request_addr[3:2] +: 32];
 
     // Keep an asserted demand stable through STALL. Background traffic waits
     // for an acceptance slot before asserting STB so it cannot hold up a new demand.

@@ -94,7 +94,7 @@ build/led_gamma.mem: Makefile
 	mkdir -p build
 	python3 -c 'for level in range(256): print(f"{round(4096 * (level / 255) ** 2.2):04x}")' > $@
 
-$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem
+$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem
 	mkdir -p "$(@D)"
 	cp $(BOOT_MEM) build/led_gamma.mem "$(@D)/"
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

@@ -201,15 +201,37 @@ module cpu486_wishbone #(
     wire next_write = beat_done && !last_beat && wb_we;
     wire post_reply_now = reply_slot && (state == POST_WRITE || (next_write && post_write_cycle)) &&
                           (!posted_valid || posted_accept);
-    wire reply_now = reply_slot && !posted_busy && !wait_for_ken && !first_read && !next_read &&
-                     (reply_pending || (ack && (!completing || beat_done)));
+    // A cache hit's ACK arrives late in the clock. Everything else in the
+    // launch decision comes from registers, so keep those terms as separate
+    // nets and let the slave ACK enter the last LUT.
+    wire reply_gate = reply_slot && !posted_busy && !wait_for_ken && !first_read && !next_read;
+    wire ack_expected = (waiting_ack || request_accepted) && (!completing || beat_done);
+    (* keep = "true" *) wire reply_held = reply_gate && reply_pending;
+    (* keep = "true" *) wire reply_on_mem_ack = reply_gate && !wb_io && ack_expected;
+    (* keep = "true" *) wire reply_on_io_ack = reply_gate && wb_io && ack_expected;
+    wire reply_now = reply_held || (reply_on_mem_ack && mem_ack) || (reply_on_io_ack && io_ack);
     wire state_t read_progress = ack ? REPLY : request_accepted ? WAIT_ACK : ISSUE;
 
-    // Use the same launch decision as BRDY# so an ACK on the deadline counts as ready.
-    assign read_wait_slot = launch_reply && !wb_we && !reply_now &&
-                            (state == ISSUE || state == WAIT_ACK || state == REPLY ||
-                             (beat_done && !last_beat));
-    assign read_reply_held = reply_pending || ack;
+    // Read data registers load in every slot while a read waits, so their
+    // enables do not depend on the ACK. The CPU ignores the data bus until
+    // ready, and a launched reply holds them through WAIT_CPU_EDGE.
+    wire read_waiting = state == ISSUE || state == WAIT_ACK || state == REPLY ||
+                        state == CPU_COMPLETE || state == CPU_COMPLETE_WAIT_ACK ||
+                        state == CPU_COMPLETE_REPLY;
+    wire load_cpu_data = reply_slot && !wb_we && read_waiting;
+    // reply_data takes the slave data until a reply is held in it.
+    wire load_reply_data = state == IDLE || (!wb_we && state != REPLY && state != CPU_COMPLETE_REPLY);
+
+    // Report a launch slot one clock late, as missed unless the reply went
+    // out, to keep the counters off the ACK path.
+    logic read_slot_q = 1'b0, reply_held_q = 1'b0;
+    always_ff @(posedge clk) begin
+        read_slot_q <= launch_reply && !wb_we &&
+                       (state == ISSUE || state == WAIT_ACK || state == REPLY || (beat_done && !last_beat));
+        reply_held_q <= reply_pending || ack;
+    end
+    assign read_wait_slot = read_slot_q && state != WAIT_CPU_EDGE;
+    assign read_reply_held = reply_held_q;
     assign post_wait_slot = launch_reply && !post_reply_now &&
                             (state == POST_WRITE || (next_write && post_write_cycle));
 
@@ -264,8 +286,11 @@ module cpu486_wishbone #(
             else if (lock_released)
                 lock_held <= 1'b0;
 
-            if (ack && (first_read || !wb_we))
+            if (load_reply_data)
                 reply_data <= read_response;
+            // In these states first_read is low, so wb_io selects the slave.
+            if (load_cpu_data)
+                cpu_data_out <= reply_pending ? reply_data : wb_io ? io_rdata : mem_rdata;
 
             case (state)
                 IDLE: if (cycle_start) begin
@@ -341,8 +366,6 @@ module cpu486_wishbone #(
             endcase
 
             if (reply_now || post_reply_now) begin
-                if (!wb_we)
-                    cpu_data_out <= ack ? read_response : reply_data;
                 cpu_data_oe <= !wb_we && !(inta_cycle && wb_addr[2]);
                 cpu_rdy_n <= burst;
                 cpu_brdy_n <= !burst;

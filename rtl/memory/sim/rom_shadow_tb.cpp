@@ -76,8 +76,7 @@ static uint64_t wait_copy()
     const uint64_t begin = now;
     for (int n = 0; t->busy; ++n) {
         if (n > 2000000) { CHECK(false, "copy did not finish"); std::exit(1); }
-        CHECK(!t->cpu_ack, "CPU reply during the copy");
-        clock_edge();
+        CHECK(clock_edge().stall, "CPU port open during the copy");
     }
     return now - begin;
 }
