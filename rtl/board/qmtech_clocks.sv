@@ -10,7 +10,7 @@ module qmtech_clocks #(
     parameter int WRITE_PHASE = 0,
     parameter int REPLY_PHASE = 1
 ) (
-    input  wire clk50, restart_cpu,
+    input  wire clk50, restart_cpu, hold_reset,
     output wire wb_clk, ddr_clk, ref_clk, clock_ready,
     output wire cpu_clk, cpu_reset,
     output wire latch_cpu_inputs, sample_address, sample_write, launch_reply, complete_reply
@@ -78,14 +78,15 @@ module qmtech_clocks #(
         .R(1'b0), .S(1'b0), .Q(cpu_clk)
     );
 
-    // Keep the CPU clock running for 10 ms before releasing reset.
+    // Keep the CPU clock running for 10 ms before releasing reset, and longer
+    // while hold_reset is high.
     localparam int RESET_TICKS = WB_HZ / 100;
     logic [$clog2(RESET_TICKS+1)-1:0] reset_ticks = RESET_TICKS;
     assign cpu_reset = !clock_ready || reset_ticks != 0;
     always_ff @(posedge wb_clk) begin
         if (!clock_ready || restart_cpu)
             reset_ticks <= RESET_TICKS;
-        else if (reset_ticks > 1 || (reset_ticks == 1 && launch_reply))
+        else if (reset_ticks > 1 || (reset_ticks == 1 && launch_reply && !hold_reset))
             reset_ticks <= reset_ticks - 1'b1;
     end
 endmodule

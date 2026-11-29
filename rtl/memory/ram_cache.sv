@@ -57,7 +57,7 @@ module ram_cache #(
     wire pf_pending = pf_state == PF_WAIT;
     wire pf_done = ddr_ack && ddr_ack_id == PREFETCH_READ;
     wire [27:4] next_line = line_addr + 1'b1;
-    wire next_line_is_ram = line_addr != '1 && ram_address({4'b0, next_line, 2'b00}, 1'b1);
+    wire next_line_is_ram = line_addr != '1 && memory_address({4'b0, next_line, 2'b00}, 1'b1);
     wire [INDEX_WIDTH-1:0] pf_index = SETS == 1 ? '0 : INDEX_WIDTH'(pf_addr);
     wire pf_probe = pf_state == PF_PROBE && state == IDLE;
     wire pf_cached = |pf_way_hit;

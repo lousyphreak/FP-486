@@ -15,6 +15,11 @@ module wb_ram_arbiter #(
     output logic       dma_busy = 1'b0,
     output wire        dma_ack,
     output wire [31:0] dma_rdata,
+    // Word writes that own the RAM path while copy_active is high.
+    input  wire        copy_active, copy_stb,
+    input  wire [27:2] copy_addr,
+    input  wire [31:0] copy_wdata,
+    output wire        copy_stall, copy_ack,
     output wire        ram_cyc, ram_stb, ram_we, ram_lock,
     output wire [27:2] ram_addr,
     output wire [3:0]  ram_sel,
@@ -22,21 +27,23 @@ module wb_ram_arbiter #(
     input  wire        ram_stall, ram_ack,
     input  wire [31:0] ram_rdata
 );
-    import memory_map_pkg::ram_address;
+    import memory_map_pkg::memory_address;
     logic dma_issued = 1'b0;
     logic dma_done = 1'b0;
-    wire dma_in_ram = ram_address({8'b0, dma_addr[23:2]}, DDR3_ENABLED);
+    wire dma_in_ram = memory_address({8'b0, dma_addr[23:2]}, DDR3_ENABLED);
 
     assign dma_snoop_req = dma_req && !dma_done;
-    assign ram_cyc = dma_busy ? dma_in_ram : cpu_cyc;
-    assign ram_stb = dma_busy ? !dma_issued : cpu_stb;
-    assign ram_we = dma_busy ? dma_we : cpu_we;
-    assign ram_lock = !dma_busy && cpu_lock;
-    assign ram_addr = dma_busy ? {4'b0, dma_addr[23:2]} : cpu_addr;
-    assign ram_sel = dma_busy ? (dma_we ? 4'b0001 << dma_addr[1:0] : 4'hf) : cpu_sel;
-    assign ram_wdata = dma_busy ? {4{dma_wdata}} : cpu_wdata;
-    assign cpu_stall = dma_busy || ram_stall;
-    assign cpu_ack = !dma_busy && ram_ack;
+    assign ram_cyc = copy_active || (dma_busy ? dma_in_ram : cpu_cyc);
+    assign ram_stb = copy_active ? copy_stb : dma_busy ? !dma_issued : cpu_stb;
+    assign ram_we = copy_active || (dma_busy ? dma_we : cpu_we);
+    assign ram_lock = !copy_active && !dma_busy && cpu_lock;
+    assign ram_addr = copy_active ? copy_addr : dma_busy ? {4'b0, dma_addr[23:2]} : cpu_addr;
+    assign ram_sel = copy_active ? 4'hf : dma_busy ? (dma_we ? 4'b0001 << dma_addr[1:0] : 4'hf) : cpu_sel;
+    assign ram_wdata = copy_active ? copy_wdata : dma_busy ? {4{dma_wdata}} : cpu_wdata;
+    assign cpu_stall = copy_active || dma_busy || ram_stall;
+    assign cpu_ack = !copy_active && !dma_busy && ram_ack;
+    assign copy_stall = ram_stall;
+    assign copy_ack = copy_active && ram_ack;
     assign dma_ack = dma_busy && (!dma_in_ram || ram_ack);
     assign dma_rdata = dma_in_ram ? ram_rdata : 32'hffffffff;
 

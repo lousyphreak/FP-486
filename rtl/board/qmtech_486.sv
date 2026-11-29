@@ -44,11 +44,14 @@ module qmtech_486 #(
 );
     import memory_map_pkg::*;
     localparam bit DDR3_ENABLED = DDR3_PERIOD_PS != 0;
+    if (!DDR3_ENABLED) begin : ddr3_check
+        $error("qmtech_486: the BIOS and VGA BIOS run from DDR3");
+    end
     // Posting is useful when the normal Wishbone reply misses the two-clock slot.
     localparam bit POST_MEMORY_WRITES = RAM_COMBINE_WRITES && !CPU_HALF_SHIFT && !REGISTER_CPU_INPUTS &&
                                         (WRITE_PHASE == 0 || WRITE_PHASE >= REPLY_PHASE);
 
-    wire wb_clk, ddr_clk, ref_clk, clock_ready, kbd_restart;
+    wire wb_clk, ddr_clk, ref_clk, clock_ready, kbd_restart, shadow_busy;
     wire latch_cpu_inputs, sample_address, sample_write, launch_reply, complete_reply;
     qmtech_clocks #(
         .WB_HZ(WB_HZ), .CPU_DIV(CPU_DIV), .MMCM_INPUT_DIV(MMCM_INPUT_DIV),
@@ -57,7 +60,7 @@ module qmtech_486 #(
         .CPU_HALF_SHIFT(CPU_HALF_SHIFT),
         .WRITE_PHASE(WRITE_PHASE), .REPLY_PHASE(REPLY_PHASE)
     ) clocks (
-        .clk50, .restart_cpu(kbd_restart), .wb_clk, .ddr_clk, .ref_clk, .clock_ready, .cpu_clk, .cpu_reset,
+        .clk50, .restart_cpu(kbd_restart), .hold_reset(shadow_busy), .wb_clk, .ddr_clk, .ref_clk, .clock_ready, .cpu_clk, .cpu_reset,
         .latch_cpu_inputs, .sample_address, .sample_write, .launch_reply, .complete_reply
     );
 
@@ -117,7 +120,7 @@ module qmtech_486 #(
         if (pin_update)
             cpu_a20m_n <= a20_enabled;
 
-    wire cpu_addr_in_ram = ram_address(pin_addr, DDR3_ENABLED);
+    wire cpu_addr_in_memory = memory_address(pin_addr, DDR3_ENABLED);
     wire cpu_addr_in_video = DDR3_ENABLED && (vga_address(pin_addr) || vesa_linear_address(pin_addr));
 
     wire dma_snoop_req, dma_snoop_grant;
@@ -130,9 +133,10 @@ module qmtech_486 #(
         .cpu_write(pin_write), .cpu_blast_n(pin_blast_n), .cpu_lock_n(pin_lock_n),
         .cpu_cache_n(pin_cache_n), .cpu_addr(pin_addr), .cpu_be_n(pin_be_n), .cpu_data_in(pin_data),
         .force_read_burst(boot_address(pin_addr)),
-        .memory_cacheable(cpu_addr_in_ram || pin_addr[31:4] == BOOT_CACHE_LINE),
-        .memory_writeback(!DDR3_ENABLED || cpu_addr_in_ram),
-        .post_memory_write(POST_MEMORY_WRITES && pin_mem && (cpu_addr_in_ram || cpu_addr_in_video)),
+        // The 486 caches the BIOS at F0000 only, not through its reset alias.
+        .memory_cacheable(cpu_addr_in_memory && !boot_alias(pin_addr)),
+        .memory_writeback(cpu_addr_in_memory),
+        .post_memory_write(POST_MEMORY_WRITES && pin_mem && (cpu_addr_in_memory || cpu_addr_in_video)),
         .cpu_rdy_n, .cpu_brdy_n, .cpu_ken_n, .cpu_wb_wt, .cpu_data_oe, .cpu_data_out,
         .cpu_hlda(pin_hlda), .cpu_hold, .cpu_eads_n, .cpu_inv, .cpu_addr_oe, .cpu_snoop_addr,
         .cpu_hitm_n(pin_hitm_n), .dma_snoop_req, .dma_snoop_write(dma_we),
@@ -168,8 +172,8 @@ module qmtech_486 #(
     end
 
     // Memory slaves.
-    wire bram_cyc, ram_cyc, bram_ack, ram_ack, ram_stall;
-    wire [31:0] bram_rdata, ram_rdata;
+    wire ram_cyc, ram_ack, ram_stall;
+    wire [31:0] ram_rdata;
     wire ram_slave_cyc, ram_slave_stb, ram_slave_we, ram_slave_lock, ram_slave_stall, ram_slave_ack;
     wire [27:2] ram_slave_addr;
     wire [3:0] ram_slave_sel;
@@ -177,8 +181,8 @@ module qmtech_486 #(
     wire [7:0] dma_write_data;
     wire [31:0] ram_slave_wdata;
     wire [31:0] dma_mem_rdata;
-    wire vga_mem_cyc, vga_mem_ack, vga_mem_stall, vga_rom_cyc, vga_rom_ack;
-    wire [31:0] vga_mem_rdata, vga_rom_rdata;
+    wire vga_mem_cyc, vga_mem_ack, vga_mem_stall;
+    wire [31:0] vga_mem_rdata;
     wire video_cyc, video_stb, video_we, video_stall, video_ack;
     wire [27:4] video_addr;
     wire [15:0] video_sel;
@@ -188,34 +192,29 @@ module qmtech_486 #(
     wire perf_hit, perf_fill, perf_read_drain, perf_write_drain;
     wb_mem_decode #(.DDR3_ENABLED(DDR3_ENABLED)) memory_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(mem_cyc), .stb(mem_stb), .addr(mem_addr),
-        .bram_cyc, .ram_cyc, .bram_ack, .ram_ack, .ram_stall, .bram_rdata, .ram_rdata,
+        .ram_cyc, .ram_ack, .ram_stall, .ram_rdata,
         .vga_cyc(vga_mem_cyc), .vga_ack(vga_mem_ack), .vga_stall(vga_mem_stall), .vga_rdata(vga_mem_rdata),
-        .vga_rom_cyc, .vga_rom_ack, .vga_rom_rdata,
         .ack(mem_ack), .stall(mem_stall), .rdata(mem_rdata)
     );
-    boot_bram firmware (
-        .clk(wb_clk), .reset(cpu_reset), .cyc(bram_cyc), .stb(mem_stb),
-        .we(mem_we), .addr(mem_addr[15:2]), .sel(mem_sel), .wdata(mem_wdata),
-        .rdata(bram_rdata), .ack(bram_ack)
+
+    // Every full CPU reset copies the BIOS and VGA BIOS into DDR3 and holds
+    // the CPU in reset until the copy completes. SRESET leaves memory alone.
+    wire shadow_stb, shadow_stall, shadow_ack;
+    wire [27:2] shadow_addr;
+    wire [31:0] shadow_wdata;
+    rom_shadow #(.BIOS_FILE("boot.mem"), .VGA_FILE("vga.mem")) firmware (
+        .clk(wb_clk), .reset(!clock_ready), .start(kbd_restart), .busy(shadow_busy),
+        .stb(shadow_stb), .addr(shadow_addr), .wdata(shadow_wdata), .stall(shadow_stall), .ack(shadow_ack)
     );
-    if (DDR3_ENABLED) begin : video_firmware
-        // The video BIOS is uncached. An extra fabric clock per read keeps
-        // the 486 address pins off its block RAM enables.
-        boot_bram #(.INIT_FILE("vga.mem"), .REGISTER_REQUEST(1'b1)) rom (
-            .clk(wb_clk), .reset(cpu_reset), .cyc(vga_rom_cyc), .stb(mem_stb),
-            .we(mem_we), .addr(mem_addr[15:2]), .sel(mem_sel), .wdata(mem_wdata),
-            .rdata(vga_rom_rdata), .ack(vga_rom_ack)
-        );
-    end else begin : no_video_firmware
-        assign {vga_rom_ack, vga_rom_rdata} = '0;
-    end
 
     wb_ram_arbiter #(.DDR3_ENABLED(DDR3_ENABLED)) ram_access (
         .clk(wb_clk), .reset(cpu_reset),
         .cpu_cyc(ram_cyc), .cpu_stb(mem_stb), .cpu_we(mem_we), .cpu_lock(mem_lock),
-        .cpu_addr(mem_addr[27:2]), .cpu_sel(mem_sel), .cpu_wdata(mem_wdata), .cpu_stall(ram_stall), .cpu_ack(ram_ack),
+        .cpu_addr(memory_location(mem_addr)), .cpu_sel(mem_sel), .cpu_wdata(mem_wdata), .cpu_stall(ram_stall), .cpu_ack(ram_ack),
         .dma_req, .dma_we, .dma_addr(dma_mem_addr), .dma_wdata(dma_write_data),
         .dma_snoop_req, .dma_snoop_grant, .dma_busy, .dma_ack(dma_mem_ack), .dma_rdata(dma_mem_rdata),
+        .copy_active(shadow_busy), .copy_stb(shadow_stb), .copy_addr(shadow_addr), .copy_wdata(shadow_wdata),
+        .copy_stall(shadow_stall), .copy_ack(shadow_ack),
         .ram_cyc(ram_slave_cyc), .ram_stb(ram_slave_stb), .ram_we(ram_slave_we), .ram_lock(ram_slave_lock),
         .ram_addr(ram_slave_addr), .ram_sel(ram_slave_sel), .ram_wdata(ram_slave_wdata), .ram_stall(ram_slave_stall),
         .ram_ack(ram_slave_ack), .ram_rdata
@@ -351,7 +350,7 @@ module qmtech_486 #(
         .clk(wb_clk), .reset(cpu_reset), .cyc(perf_cyc), .stb(io_stb), .we(io_we),
         .addr(io_addr[6:2]), .start(io_wdata[0]), .ack(perf_ack), .rdata(perf_rdata),
         .cpu_tick(sample_address), .cycle_start, .beat_done, .cycle_done, .brdy(REGISTER_CPU_INPUTS ? beat_burst : !cpu_brdy_n),
-        .ram_data(pin_mem && pin_dc && cpu_addr_in_ram), .cpu_write(pin_write),
+        .ram_data(pin_mem && pin_dc && cpu_addr_in_memory), .cpu_write(pin_write),
         .read_wait_slot, .read_reply_held, .post_wait_slot,
         .ram_stalled(ram_cyc && mem_stb && ram_stall), .ram_we(mem_we),
         .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,

@@ -15,7 +15,7 @@ OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
 RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
 	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv cpu/cpu486_wishbone.sv \
-	memory/boot_bram.sv memory/ddr3_ram.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
+	memory/rom_shadow.sv memory/ddr3_ram.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv \
 	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
 	io/sbpro_mixer.sv io/sbpro_fm.sv io/sbpro_dsp.sv io/mpu401.sv io/midi_port.sv \
@@ -30,7 +30,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico midi-test cache-test
+.PHONY: all bios bitstream pico midi-test cache-test shadow-test
 
 all: bios
 
@@ -58,6 +58,18 @@ CACHE_TB_LINES := 64 16384
 
 cache-test: $(foreach lines,$(CACHE_TB_LINES),build/cache-tb-$(lines)/Vram_cache_tb)
 	set -e; $(foreach lines,$(CACHE_TB_LINES),echo "$(lines) lines:"; build/cache-tb-$(lines)/Vram_cache_tb;)
+
+SHADOW_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/ddr_write_buffer.sv rtl/memory/ram_cache.sv \
+	rtl/bus/wb_ram_arbiter.sv rtl/memory/rom_shadow.sv rtl/memory/sim/rom_shadow_tb.sv
+
+# The testbench writes random BIOS and VGA BIOS images into its directory.
+shadow-test: build/shadow-tb/Vrom_shadow_tb
+	cd $(<D) && ./Vrom_shadow_tb
+
+build/shadow-tb/Vrom_shadow_tb: $(SHADOW_TB_RTL) rtl/memory/sim/rom_shadow_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module rom_shadow_tb --Mdir $(@D) \
+	    $(SHADOW_TB_RTL) $(abspath rtl/memory/sim/rom_shadow_tb.cpp)
 
 build/cache-tb-%/Vram_cache_tb: $(CACHE_TB_RTL) rtl/memory/sim/ram_cache_tb.cpp
 	mkdir -p $(@D)

@@ -1,0 +1,54 @@
+// ROM shadow copy through the RAM arbiter and cache, for rom_shadow_tb.cpp.
+module rom_shadow_tb (
+    input  wire         clk, reset, start,
+    output wire         busy,
+    input  wire         cpu_cyc, cpu_stb, cpu_we,
+    input  wire [31:2]  cpu_addr,
+    input  wire [3:0]   cpu_sel,
+    input  wire [31:0]  cpu_wdata,
+    output wire         cpu_stall, cpu_ack,
+    output wire [31:0]  cpu_rdata,
+    input  wire         dma_req, dma_we, dma_snoop_grant,
+    input  wire [23:0]  dma_addr,
+    input  wire [7:0]   dma_wdata,
+    output wire         dma_snoop_req, dma_ack,
+    output wire [31:0]  dma_rdata,
+    output wire         ddr_stb, ddr_we,
+    output wire [1:0]   ddr_id,
+    output wire [27:4]  ddr_addr,
+    output wire [15:0]  ddr_sel,
+    output wire [127:0] ddr_wdata,
+    input  wire         ddr_stall, ddr_ack,
+    input  wire [1:0]   ddr_ack_id,
+    input  wire [127:0] ddr_rdata
+);
+    import memory_map_pkg::memory_location;
+    wire copy_stb, copy_stall, copy_ack;
+    wire [27:2] copy_addr;
+    wire [31:0] copy_wdata;
+    rom_shadow #(.BIOS_FILE("bios.mem"), .VGA_FILE("vga.mem")) shadow (
+        .clk, .reset, .start, .busy, .stb(copy_stb), .addr(copy_addr), .wdata(copy_wdata),
+        .stall(copy_stall), .ack(copy_ack)
+    );
+    wire ram_cyc, ram_stb, ram_we, ram_lock, ram_stall, ram_ack;
+    wire [27:2] ram_addr;
+    wire [3:0] ram_sel;
+    wire [31:0] ram_wdata;
+    wb_ram_arbiter arbiter (
+        .clk, .reset(reset || busy),
+        .cpu_cyc, .cpu_stb, .cpu_we, .cpu_lock(1'b0), .cpu_addr(memory_location(cpu_addr)),
+        .cpu_sel, .cpu_wdata, .cpu_stall, .cpu_ack,
+        .dma_req, .dma_we, .dma_addr, .dma_wdata, .dma_snoop_req,
+        .dma_snoop_grant, .dma_busy(), .dma_ack, .dma_rdata,
+        .copy_active(busy), .copy_stb, .copy_addr, .copy_wdata, .copy_stall, .copy_ack,
+        .ram_cyc, .ram_stb, .ram_we, .ram_lock, .ram_addr, .ram_sel, .ram_wdata,
+        .ram_stall, .ram_ack, .ram_rdata(cpu_rdata)
+    );
+    ram_cache #(.LINES(64), .WAYS(2), .COMBINE_WRITES(1'b1)) cache (
+        .clk, .reset, .cyc(ram_cyc), .stb(ram_stb), .we(ram_we), .lock(ram_lock),
+        .addr(ram_addr), .sel(ram_sel), .wdata(ram_wdata), .stall(ram_stall), .ack(ram_ack), .rdata(cpu_rdata),
+        .ddr_cyc(), .ddr_stb, .ddr_offer(), .ddr_we, .ddr_id, .ddr_addr, .ddr_sel, .ddr_wdata,
+        .ddr_stall, .ddr_ack, .ddr_ack_id, .ddr_rdata,
+        .perf_hit(), .perf_fill(), .perf_read_drain(), .perf_write_drain()
+    );
+endmodule
