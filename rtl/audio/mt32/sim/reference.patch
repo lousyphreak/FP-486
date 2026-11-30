@@ -1,8 +1,17 @@
 diff --git a/la32.cpp b/la32.cpp
-index cfd2f1c..4706252 100644
+index cfd2f1c..9dc3d82 100644
 --- a/la32.cpp
 +++ b/la32.cpp
-@@ -652,8 +652,8 @@ void la32_t::clock(uint32_t samples)
+@@ -174,6 +174,8 @@ la32_t::la32_t(mt32_t *_mt32) : mt32(_mt32)
+     reg_1c3 = 0;
+     reg_data_l = 0;
+     memset(reg_file, 0, sizeof(reg_file));
++    // The chip's state memory starts at zero, not from heap contents.
++    memset(ram2, 0, sizeof(ram2));
+     int_status = 0;
+     w46 = 0;
+     int_state = false;
+@@ -652,8 +654,8 @@ void la32_t::clock(uint32_t samples)
                              wa2 |= 0x80000;
                      }
  
@@ -13,7 +22,7 @@ index cfd2f1c..4706252 100644
  
                      uint32_t s1d = 0;
  
-@@ -679,8 +679,8 @@ void la32_t::clock(uint32_t samples)
+@@ -679,8 +681,8 @@ void la32_t::clock(uint32_t samples)
                      if (!zero1 && (sign_flip ^ sign1))
                          w1 = ~w1;
  

@@ -1,5 +1,5 @@
 diff --git a/la32.cpp b/la32.cpp
-index 4706252..a159a54 100644
+index 9dc3d82..b56aec2 100644
 --- a/la32.cpp
 +++ b/la32.cpp
 @@ -165,6 +165,8 @@ static uint32_t logsin[512] = {
@@ -11,16 +11,13 @@ index 4706252..a159a54 100644
  la32_t::la32_t(mt32_t *_mt32) : mt32(_mt32)
  {
      la32_cycles = 0;
-@@ -174,6 +176,12 @@ la32_t::la32_t(mt32_t *_mt32) : mt32(_mt32)
-     reg_1c3 = 0;
-     reg_data_l = 0;
+@@ -176,6 +178,9 @@ la32_t::la32_t(mt32_t *_mt32) : mt32(_mt32)
      memset(reg_file, 0, sizeof(reg_file));
-+    // ram2 is read before it is first written. The reference leaves it to
-+    // the heap; the co-simulation starts from what an unmodified run had.
+     // The chip's state memory starts at zero, not from heap contents.
+     memset(ram2, 0, sizeof(ram2));
++    // The co-simulation may start from a captured ram2 instead.
 +    if (la32_ram2_init)
 +        memcpy(ram2, la32_ram2_init, sizeof(ram2));
-+    else
-+        memset(ram2, 0, sizeof(ram2));
      int_status = 0;
      w46 = 0;
      int_state = false;

@@ -25,11 +25,6 @@ $(CPU_SRC)/.patched: $(REFERENCE_SRC)/.patched sim/reference.patch sim/cpu_refer
 	git -C "$(CPU_SRC)" apply "$(abspath sim/cpu_reference.patch)"
 	touch $@
 
-# Captures the uninitialized LA32 ram2 of an unmodified reference run.
-$(CPU_BUILD)/cpu_ram2_probe.so: $(REFERENCE_SRC)/.patched sim/cpu_ram2_probe.cpp
-	mkdir -p "$(CPU_BUILD)"
-	g++ -std=c++17 -O2 -shared -fPIC -Wno-invalid-offsetof -I"$(REFERENCE_SRC)" sim/cpu_ram2_probe.cpp -o $@
-
 cpu-ref: $(CPU_BUILD)/cpu_ref
 $(CPU_BUILD)/cpu_ref: $(CPU_SRC)/.patched sim/cpu_run.cpp
 	g++ -std=c++17 -O2 -I"$(CPU_SRC)" sim/cpu_run.cpp \
@@ -62,8 +57,8 @@ cpu-cosim: $(CPU_BUILD)/cosim/Vmt32_mcs96
 CPU_ROM_ARGS = --rom mt32 "$(MT32_CONTROL)" "$(MT32_PCM)" "$(MT32_REVERB)" \
                --rom cm32l "$(CM32L_CONTROL)" "$(CM32L_PCM)" "$(CM32L_REVERB)"
 
-CPU_TEST_DEPS = $(CPU_BUILD)/cpu_ref $(CPU_BUILD)/cpu_ram2_probe.so $(BUILD)/reference/reference
-CPU_TEST_ARGS = --jobs $(CPU_JOBS) --tracer $(CPU_BUILD)/cpu_ref --probe $(CPU_BUILD)/cpu_ram2_probe.so \
+CPU_TEST_DEPS = $(CPU_BUILD)/cpu_ref $(BUILD)/reference/reference
+CPU_TEST_ARGS = --jobs $(CPU_JOBS) --tracer $(CPU_BUILD)/cpu_ref \
                 --reference $(BUILD)/reference/reference $(CPU_ROM_ARGS)
 
 cpu-test: $(CPU_BUILD)/cosim/Vmt32_mcs96 $(CPU_TEST_DEPS)

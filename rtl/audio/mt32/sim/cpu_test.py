@@ -8,15 +8,10 @@ instruction (time, address, PSW), every interrupt entry, every clock() call
 with the CPU time the board sees between calls, every EXTINT change and every
 MIDI byte delivered. The PCM it renders must equal an unmodified reference
 render. Selected runs repeat with pseudo-random bus wait states.
-
-Nuked-MT32 reads the LA32's ram2 before initializing it. The unmodified render
-runs with a malloc probe that records what the heap held there, and both the
-tracer and the co-simulation start their LA32 from that record.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,29 +23,15 @@ WAIT_CASES = {"boot", "note"}
 WAIT_SEED = 12345
 
 
-def golden(args, model, roms, name, events):
-    """Unmodified reference render, and the same render with the ram2 probe."""
-    plain = args.build / f"{model}-{name}.golden.pcm"
-    probed = args.build / f"{model}-{name}.probed.pcm"
-    ram2 = args.build / f"{model}-{name}.ram2"
-    subprocess.run([args.reference, model, *roms, events, plain], check=True)
-    env = dict(os.environ, LD_PRELOAD=str(args.probe.resolve()), CPU_RAM2_DUMP=str(ram2))
-    subprocess.run([args.reference, model, *roms, events, probed], check=True, env=env)
-    if plain.read_bytes() != probed.read_bytes():
-        raise RuntimeError(f"{model} {name}: the ram2 probe changed the reference render")
-    return ram2
-
-
 def run_case(args, model, roms, name, wait):
     frames, models, messages = scenarios.SCENARIOS[name]
     tag = f"{model}-{name}" + ("-wait" if wait else "")
     events = args.build / f"{tag}.midi"
     scenarios.write_events(events, frames, messages)
-    ram2 = args.build / f"{model}-{name}.ram2"
     if not wait:
-        ram2 = golden(args, model, roms, name, events)
+        subprocess.run([args.reference, model, *roms, events, args.build / f"{model}-{name}.golden.pcm"], check=True)
     output = args.build / f"{tag}.pcm"
-    command = [args.cosim, model, *roms, events, output, "--compare", args.tracer, "--la32-ram2", ram2]
+    command = [args.cosim, model, *roms, events, output, "--compare", args.tracer]
     if wait:
         command += ["--wait", str(WAIT_SEED)]
     result = subprocess.run(command, capture_output=True, text=True)
@@ -66,7 +47,6 @@ def main():
     parser.add_argument("--cosim", type=Path, required=True)
     parser.add_argument("--tracer", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--rom", nargs=4, action="append", metavar=("MODEL", "CONTROL", "PCM", "REVERB"),
                         required=True)

@@ -68,7 +68,6 @@ def main():
     parser.add_argument("--cosim-src", type=Path, required=True)
     parser.add_argument("--tracer", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--rom", nargs=4, action="append", metavar=("MODEL", "CONTROL", "PCM", "REVERB"),
                         required=True)
