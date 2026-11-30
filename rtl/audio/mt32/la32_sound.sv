@@ -1,15 +1,21 @@
 // MT-32 sound section: the LA32, the reverb chip and the output mix, with
 // the CPU-side decode of their registers.
 //
-// Time advances in partials. Each accepted step runs the next LA32 partial
-// and the reverb chip's two steps for that partial; step_ready returns when
-// both are done. CPU accesses are accepted only while idle, so an access
-// takes effect after the partial that completed last and before the next
-// one, whatever the PCM latency. Reproducing the reference timing requires
-// the CPU to run its share of each partial (11.72 CPU clocks of 12 MHz)
-// after that partial completes and before the next step: the reference runs
-// the CPU after every partial. A bus request takes priority over a step
-// presented on the same clock.
+// Time advances in partials. Each accepted step commits the next LA32
+// partial and the reverb chip's two steps for that partial; step_ready
+// returns when both are committed. Between steps both chips compute the
+// next partial ahead without changing any state, so a step that comes 18 or
+// more clocks after the previous one completes in its own clock for a
+// synthesized partial and about six clocks plus the PCM reads for a PCM
+// partial (the reads start in the step clock; pcm_valid may rise in it).
+// CPU accesses are accepted only while idle, so an access takes effect after
+// the partial that completed last and before the next one, whatever the PCM
+// latency; a write that could change the next partial restarts its
+// look-ahead. Reproducing the reference timing requires the CPU to run its
+// share of each partial (11.72 CPU clocks of 12 MHz) after that partial
+// completes and before the next step: the reference runs the CPU after every
+// partial. A bus request takes priority over a step presented on the same
+// clock.
 //
 // The mix of sample n uses the PWM volume after the CPU's share of partial
 // 31, so it starts when the step of partial 0 of sample n + 1 is accepted.
@@ -81,8 +87,7 @@ module la32_sound #(
 
     mt32_reverb #(.ROM_INIT(REVERB_ROM_INIT)) reverb (
         .clk, .reset, .rom_load, .rom_load_address, .rom_load_data,
-        .start(step), .input_load(partial == 5'd4 || partial == 5'd20),
-        .input_value(expand(partial == 5'd4 ? dry[2] : dry[0])), .busy(rv_busy),
+        .start(step), .input4(expand(dry[2])), .input20(expand(dry[0])), .busy(rv_busy),
         .ctrl_write(access && bus_write && rv_select), .ctrl_select(rv_reg), .ctrl_data(bus_wdata),
         .out0(rv_out0), .out1(rv_out1)
     );

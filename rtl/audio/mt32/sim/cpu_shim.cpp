@@ -11,6 +11,7 @@
 #include <cstdlib>
 
 unsigned cpu_shim_wait_seed = 0;
+unsigned cpu_shim_gap = 16;
 
 static uint32_t wait_state = 1;
 
@@ -19,9 +20,10 @@ mcs96_device::mcs96_device(mt32_t *_mt32) : mt32(_mt32) {}
 mcs96_device::~mcs96_device()
 {
     if (steps) {
-        std::fprintf(stderr, "steps %llu, fabric clocks per step: mean %.1f, max %llu; histogram",
+        std::fprintf(stderr, "steps %llu, fabric clocks per step: mean %.1f, max %llu (instruction at %04x); "
+                     "gap %u; histogram by 8",
                      (unsigned long long)steps, double(busy_clocks) / double(steps),
-                     (unsigned long long)max_step_clocks);
+                     (unsigned long long)max_step_clocks, max_step_pc, cpu_shim_gap);
         for (uint64_t h : step_histogram) std::fprintf(stderr, " %llu", (unsigned long long)h);
         std::fprintf(stderr, "\n");
     }
@@ -106,6 +108,7 @@ void mcs96_device::clock(uint64_t cycles)
     i8x9x_device *self = static_cast<i8x9x_device *>(this);
     top->la32_sh3 = self->la32_sh3 ? 1 : 0;
     top->knob = mt32->get_knob();
+    for (unsigned i = 0; i < cpu_shim_gap; ++i) tick();
     top->step = 1;
     tick();
     top->step = 0;
@@ -114,10 +117,11 @@ void mcs96_device::clock(uint64_t cycles)
     uint64_t used = fabric_clocks - start + 1;
     ++steps;
     busy_clocks += used;
-    if (used > max_step_clocks) max_step_clocks = used;
-    int bucket = used < 16 ? 0 : used < 32 ? 1 : used < 48 ? 2 : used < 64 ? 3 :
-                 used < 80 ? 4 : used < 96 ? 5 : used < 128 ? 6 : 7;
-    ++step_histogram[bucket];
+    if (used > max_step_clocks) {
+        max_step_clocks = used;
+        max_step_pc = top->trace_pc;
+    }
+    ++step_histogram[used / 8 < 9 ? used / 8 : 9];
 }
 
 uint64_t mcs96_device::total_cycles()

@@ -7,10 +7,13 @@ record: runs every scenario of sim/scenarios.py on each ROM set through the
 The fuzz cases replay a scenario with random register writes added
 (LA32_FUZZ in sim/la32_trace.h), reaching LA32 modes and PCM addresses that
 the firmware never uses, or with a full-scale reverb input
-(LA32_FUZZ_REVERB, reverb replay only), reaching the reverb saturation.
+(LA32_FUZZ_REVERB, reverb replay only), reaching the reverb saturation. The
+random-reverb case runs the reverb scenario with a random reverb program ROM.
 Their output is not compared with the plain reference.
-replay: replays each trace on la32_sound (PCM latency randomized; the
-    polyphony scenario also at fixed latencies of 0 and 200 clocks) and on
+replay: replays each trace on la32_sound (PCM latency and the time between
+    steps randomized; the polyphony scenarios also at fixed PCM latencies of
+    0 and 200 clocks and with 30 idle clocks between steps, as on the
+    board, where the chips compute each partial ahead) and on
     the reverb chip alone, with the ROM from the load port and from
     $readmemh.
 """
@@ -18,6 +21,7 @@ replay: replays each trace on la32_sound (PCM latency randomized; the
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
+import random
 from pathlib import Path
 import subprocess
 import sys
@@ -28,7 +32,24 @@ from scenarios import SCENARIOS, write_events  # noqa: E402
 
 # name: (scenario, fuzz variable, seed)
 FUZZ = {"fuzz-polyphony": ("polyphony", "LA32_FUZZ", 1), "fuzz-drums": ("drums", "LA32_FUZZ", 2),
-        "fuzz-reverb": ("reverb", "LA32_FUZZ_REVERB", 3)}
+        "fuzz-reverb": ("reverb", "LA32_FUZZ_REVERB", 3), "random-reverb": ("reverb", None, None)}
+
+
+def random_reverb_rom(build):
+    """Random program words; in half of the step pairs of a partial the second
+    step uses the first one's delay-memory address."""
+    path = build / "traces" / "random-reverb.rom"
+    if not path.exists():
+        rng = random.Random(4)
+        data = bytearray(rng.randbytes(0x8000))
+        for word in range(0, 0x2000, 2):
+            if rng.random() < 0.5:
+                a, b = 4 * word, 4 * word + 4
+                data[b] = data[a]
+                data[b + 2] = (data[b + 2] & 0xc0) | (data[a + 2] & 0x3f)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes(data))
+    return str(path)
 
 
 def cases(args):
@@ -38,7 +59,8 @@ def cases(args):
             scenario, variable, seed = FUZZ.get(name, (name, None, None))
             frames, models, messages = SCENARIOS[scenario]
             if model in models:
-                yield model, control, pcm, reverb, name, scenario, (variable, seed)
+                rom = random_reverb_rom(args.build) if name == "random-reverb" else reverb
+                yield model, control, pcm, rom, name, scenario, (variable, seed)
 
 
 def record(args):
@@ -78,17 +100,19 @@ def replay(args):
     jobs = []
     for model, control, pcm, reverb, name, _, (variable, _) in cases(args):
         trace = traces / f"{model}-{name}.trace"
-        hexdir = args.build / "reverb-hex" / model
+        hexdir = args.build / "reverb-hex" / f"{model}-{name}"
         hexdir.mkdir(parents=True, exist_ok=True)
         data = Path(reverb).read_bytes()
         (hexdir / "reverb.hex").write_text("".join(
             f"{int.from_bytes(data[k:k + 4], 'little'):08x}\n" for k in range(0, len(data), 4)))
-        latencies = [] if variable == "LA32_FUZZ_REVERB" else ["random"]
+        runs = [] if variable == "LA32_FUZZ_REVERB" else [("random", None)]
         if name in ("polyphony", "fuzz-polyphony"):
-            latencies += ["0", "200"]
-        for latency in latencies:
-            jobs.append((f"{model} {name} la32_sound, PCM latency {latency}",
-                         [sound, trace, pcm, reverb, "--seed", str(args.seed), "--latency", latency], None))
+            runs += [("0", None), ("200", None), ("0", "30"), ("random", "30")]
+        for latency, idle in runs:
+            label = f"PCM latency {latency}" + (f", {idle} idle clocks" if idle else "")
+            jobs.append((f"{model} {name} la32_sound, {label}",
+                         [sound, trace, pcm, reverb, "--seed", str(args.seed), "--latency", latency,
+                          *(["--idle", idle] if idle else [])], None))
         jobs.append((f"{model} {name} reverb, ROM load port", [reverb_port, trace, reverb], None))
         jobs.append((f"{model} {name} reverb, ROM_INIT", [reverb_hex, trace.resolve()], hexdir))
 

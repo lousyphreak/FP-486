@@ -53,9 +53,12 @@ order: the LA32 partial and two reverb program steps, then the CPU's share of
 12 MHz periods, then a waiting MIDI byte if the CPU's serial pacing allows.
 CPU accesses to the sound chips take effect between partials, so the output
 does not depend on ROM read latency. A credit counter adds one partial per
-1/1.024 MHz of real time. At 100 MHz with two-clock cache hits the heaviest
-scenario takes about 78 of the 97.7 clocks a partial lasts, so the board needs
-a fabric clock of about 85 MHz or more to keep up. The control ROM and PCM are
+1/1.024 MHz of real time. Between steps the LA32 and the reverb compute the
+next partial ahead and the 8098 prepares its next time chunk, so a step mostly
+commits results: about 1 fabric clock for a synthesized partial, about 7 plus
+the PCM wait for a PCM partial, and about 10 for the CPU's share. Through the
+synth host's caches the board keeps real time at an 80 MHz fabric clock, with
+32 voices of polyphony and 200-clock DDR3 reads. The control ROM and PCM are
 read through the synth host's ROM caches from the DDR3 window (PCM at 0,
 control ROM at 300000h); the host copies the reverb ROM (320000h) into the
 reverb chip before it releases reset.

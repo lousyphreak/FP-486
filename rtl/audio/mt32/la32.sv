@@ -1,18 +1,25 @@
 // Roland LA32 synthesis chip, after Nuked-MT32's model of John McMaster's
-// die decap. The chip computes 32 partials per 32 kHz sample. Each start
-// pulse computes the next partial, from its register file entry, its
-// envelope and phase state and, for PCM partials, two 16-bit words of the
-// PCM ROM. A start is accepted only while the core is idle, and register
-// writes are applied only while it is idle, so writes made between two
-// partials act exactly between them however long the PCM reads take.
+// die decap. The chip computes 32 partials per 32 kHz sample.
 //
-// The partial steps through a fixed schedule of fabric clocks. A shared
-// exponent unit (three clocks), log-sine table (two clocks) and 14 x 8
-// multiplier (three clocks) deliver their results into named registers, and
-// every step reads only results that earlier steps requested at least that
-// many clocks before. The two PCM reads wait for the ROM port. From start to
-// idle a synthesized partial takes 37 to 45 clocks and a PCM partial 20 to 30
-// clocks plus the PCM wait; 97.7 clocks per partial keep real time at 100 MHz.
+// The core computes the next partial ahead, while it waits for the start
+// pulse, from the register file, its envelope and phase state and the chip
+// registers, without changing any of them. A register write that could
+// change the result (an odd register-file address or a control register)
+// restarts that computation. The start pulse commits the partial: the
+// envelope, phase and ring state, the reset shift register, the interrupt,
+// the slope registers and the output accumulators change on the start
+// clock, or once the computation reaches the end, so writes made between
+// two starts act exactly between those partials. PCM partials read their
+// two PCM words only after the start; pcm_valid may rise in the start clock
+// itself. busy covers the clocks from an accepted start to the commit.
+//
+// The computation steps through a fixed schedule of fabric clocks: 17 clocks
+// (18 with ring modulation) for a synthesized partial and 5 for a PCM
+// partial up to its PCM reads. From the start clock a PCM partial then takes
+// 6 clocks (7 when interpolated or ring modulated) when each PCM word comes
+// in the clock it is requested. Each clock performs at most a table read
+// with an add, a multiplier product or two adds; the two exponent units and
+// the two log-sine ports deliver a read two clocks after the request.
 module la32 (
     input  wire        clk, reset,
     // 1 MiB PCM ROM (CM-32L, LAPC-I). Otherwise the ROM has 512 KiB and the
@@ -30,8 +37,8 @@ module la32 (
     // PCM words: pcm_data[7:0] is the byte at pcm_address (always even),
     // pcm_data[15:8] the next one. pcm_valid holds with a steady address
     // until pcm_ready, which may come on the same clock.
-    output logic        pcm_valid,
-    output logic [19:0] pcm_address,
+    output wire         pcm_valid,
+    output wire  [19:0] pcm_address,
     input  wire         pcm_ready,
     input  wire  [15:0] pcm_data,
     // Clamped accumulators of the last complete sample: channels 2, 3, 6, 7.
@@ -39,20 +46,16 @@ module la32 (
 );
     import la32_tables::*;
 
-    typedef enum logic [6:0] {
-        CLEAR, IDLE, READ, SHIFT, ISSUE_TVF, ISSUE_PITCH, TVA_SUM, TVA_DONE, PHASE, WAVE,
-        P1, P2, P3, P4, P5, P6, P7, P8, P9, P10,
-        Y1, Y2, Y3, Y4, Y5, Y6, Y7, Y8, Y9, Y10, Y11, Y12, Y13, Y14, Y15, Y16, Y17, Y18,
-        Y19, Y20, Y21,
-        MIX, RING1, RING2, RING3, RING4, RING5, PAN, PAN1, PAN2, ACC, ACC2,
-        SLOPE0, SLOPE1, SLOPE2, LOAD0, LOAD1, LOAD2, DONE
+    typedef enum logic [4:0] {
+        CLEAR, S0, S1, S2, S3, S4, PW, P1, P2, P3, P4, PMODE,
+        Y5, Y6, Y7, Y8, Y9, Y10, Y11, Y12, Y13, Y14, MIX, RING, FINAL
     } state_t;
-    typedef enum logic [2:0] {PD_TVA, PD_TVF, PD_PITCH, PD_W1, PD_W2, PD_P1, PD_P2} pow_dest_t;
-    typedef enum logic [1:0] {LD_1, LD_2, LD_3, LD_4} ls_dest_t;
-    typedef enum logic [3:0] {MD_O1, MD_O2, MD_R5, MD_R6, MD_M2, MD_M3, MD_M4, MD_M5, MD_T42, MD_PAN} mul_dest_t;
+    typedef enum logic [1:0] {F_NONE, F_W1, F_W2, F_DONE} fetch_t;
 
     (* max_fanout = 64 *) state_t state;
-    assign busy = state != IDLE;
+    logic accepted;
+    assign busy = accepted || state == CLEAR;
+    wire go = accepted || start;
 
     // Many datapath values keep the reference's width, and a step reads only
     // some of their bits.
@@ -62,56 +65,55 @@ module la32 (
     // The register file, one LUT RAM per row, and the envelope and phase
     // state (ram2 in the reference).
     logic [15:0] rf0 [32], rf1 [32], rf2 [32], rf3 [32], rf4 [32], rf5 [32];
-    // The replay loads the reference's (uninitialized) starting state here.
+    // The replay can load a starting state here.
     logic [25:0] env0 [32] /* verilator public_flat_rw */;
     logic [25:0] env1 [32] /* verilator public_flat_rw */;
     logic [25:0] phase_ram [32] /* verilator public_flat_rw */;
     logic [4:0] clear_index;
 
+    // Committed state.
     logic [7:0] w46;
     logic [14:0] w186, w187, w188;
     logic int_state;
     logic signed [23:0] acc [4];
+    logic signed [17:0] prev;
 
-    // Partial operands.
+    // Operands of the partial.
     logic [15:0] r0, r1, r2, r3, ctrl;
     logic [25:0] a0, a1, ph_old;
+    logic [15:0] slope_entry, load1, load2, load3;
+    logic [7:0] w46n;
+    logic [25:0] p0, p1;
     logic [26:0] sum0, sum1;
     logic [25:0] tvv0, tvv1, phase;
     logic status0, status1, sign_flip;
+    logic [14:0] slope_sum;
+    logic [15:0] slope_t5;
     wire wave = ctrl[7], mode = ctrl[6], ring = ctrl[5];
 
-    // Exponent unit results (calc_pow, optionally inverted).
-    logic [19:0] pw_tva, pw_tvf, pw_pitch, pw_w1, pw_w2, pw_p1, pw_p2;
-    // Log-sine results.
-    logic [12:0] ls1, ls2, ls3, ls4;
-    // Multiplier results.
-    logic signed [21:0] mo1, mo2, mr5, mr6, m2, m3, m4, m5, t42, ot1;
-
     // PCM path.
-    logic [19:0] wa2;
-    logic fetch_second, fetching, s1_have, s2_have;
+    logic [19:0] wa1, wa2;
+    fetch_t fetch;
+    logic s1_have, s2_have;
     logic [15:0] s1, s2;
     logic end1, end2;
-    logic [13:0] t27, t22, t24, t26;
-    logic zero1, zero2, sign1, sign2;
+    logic [13:0] t27, t22;
 
     // Synthesis path, named after the reference.
     logic [14:0] t3, t8, t11;
-    logic [13:0] t5, t12, t30, t32, t34, t50, t52, t53, t56, t46, t49, t48, m1;
+    logic [13:0] t5, t9, t12, t30, t32, t34, t50, t52, t53, t56, t46, t48, m1;
     logic [12:0] t31;
-    logic t14c, t47_zero, w467;
+    logic t14c, w467;
     logic [15:0] l1;
     logic [16:0] l2;
     logic [16:0] l3, l4;
     logic [18:0] l3w, l4w;
     logic w403, w408, w404, w409;
+    logic signed [21:0] m2, m3, m4, m5, t42, mo1, mo2, mr5, mr6, ot1;
 
     // Output.
-    logic signed [17:0] oo, prev, oo_mix;
-    logic signed [17:0] ot2;
-    logic [15:0] slope_entry;
-    logic [14:0] slope_sum;
+    logic signed [17:0] oo, prev_n, oo_mix;
+    logic signed [23:0] accb_oo;
 
     // ---------------------------------------------------------------------
     // Combinational helpers.
@@ -177,8 +179,20 @@ module la32 (
         return {status, value};
     endfunction
 
-    function automatic logic [25:0] envelope_step(input logic [19:0] pw, input logic [15:0] r);
-        return r[6:0] == 0 ? 26'd0 : {{6{pw[19]}}, pw};
+    // The envelope rate: calc_pow(r << 9), negated for a falling envelope.
+    // Only eight exponent table entries (POW[64 * k]) are reachable.
+    function automatic logic [11:0] envelope_pow(input logic [2:0] k);
+        case (k)
+            3'd0: return 12'h000; 3'd1: return 12'h173; 3'd2: return 12'h307; 3'd3: return 12'h4c0;
+            3'd4: return 12'h6a1; 3'd5: return 12'h8ad; 3'd6: return 12'hae9; default: return 12'hd58;
+        endcase
+    endfunction
+
+    function automatic logic [25:0] envelope_step(input logic [15:0] r);
+        logic [27:0] shifted;
+        shifted = 28'({1'b1, envelope_pow(r[2:0])}) << r[6:3];
+        if (r[6:0] == 0) return 26'd0;
+        return r[7] ? {7'h7f, ~shifted[27:9]} : {7'd0, shifted[27:9]};
     endfunction
 
     // 8-entry ring modulation (t44) table.
@@ -195,9 +209,53 @@ module la32 (
         return v[15:0];
     endfunction
 
+    // Sign-extended 14 x 8 product (mul in the reference).
+    function automatic logic signed [21:0] mul(input logic [13:0] a, input logic [7:0] b);
+        return $signed(a) * $signed(b);
+    endfunction
+
+    // ---------------------------------------------------------------------
+    // Exponent units (calc_pow, optionally inverted): a dual-port table read,
+    // then the slope and the shift. A request in clock c is ready in c + 2,
+    // and the result holds until the unit's next request.
+    logic pow_go [2];
+    logic [15:0] pow_arg [2];
+    logic pow_inv [2];
+    logic [15:0] pow_q [2];
+    logic [3:0] pow_hi [2];
+    logic [2:0] pow_lo [2];
+    logic pow_v [2], pow_inv1 [2];
+    logic [19:0] pw [2];
+    always_ff @(posedge clk) if (pow_go[0]) pow_q[0] <= POW[pow_arg[0][11:3]];
+    always_ff @(posedge clk) if (pow_go[1]) pow_q[1] <= POW[pow_arg[1][11:3]];
+    for (genvar u = 0; u < 2; u++) begin : g_pow
+        wire [12:0] p = {1'b1, pow_q[u][11:0] + 12'((7'(pow_q[u][15:12]) * 7'(pow_lo[u])) >> 3)};
+        wire [27:0] shifted = 28'(p) << pow_hi[u];
+        always_ff @(posedge clk) begin
+            pow_v[u] <= pow_go[u];
+            if (pow_go[u]) begin
+                pow_hi[u] <= pow_arg[u][15:12];
+                pow_lo[u] <= pow_arg[u][2:0];
+                pow_inv1[u] <= pow_inv[u];
+            end
+            if (pow_v[u]) pw[u] <= {1'b0, shifted[27:9]} ^ {20{pow_inv1[u]}};
+        end
+    end
+    wire [19:0] pw_a = pw[0], pw_b = pw[1];
+
+    // Log-sine table, two read ports. A read in clock c is valid from c + 1
+    // until the port's next read.
+    logic ls_go [2];
+    logic [8:0] ls_addr [2];
+    logic [12:0] ls_q [2];
+    always_ff @(posedge clk) if (ls_go[0]) ls_q[0] <= LOGSIN[ls_addr[0]];
+    always_ff @(posedge clk) if (ls_go[1]) ls_q[1] <= LOGSIN[ls_addr[1]];
+
     // ---------------------------------------------------------------------
     // Values the steps read.
     wire [4:0] i = partial;
+    wire [26:0] env_a = envelope(sum0, r0, w46n[0], 1'b0, reg_1c3[7:4]);
+    wire [26:0] env_b = envelope(sum1, r2, w46n[0], 1'b1, reg_1c3[7:4]);
     wire [13:0] t10 = tvv0[25:12], t17 = tvv1[25:12];
     wire [17:0] ph = phase[25:8];
     wire [6:0] mask_a = bank_mask(ctrl[14:12]);
@@ -212,11 +270,32 @@ module la32 (
     wire [19:0] wa2_next = {base2[7], (mask_b & base2[6:0]) | (~mask_b & ph2[17:11]), ph2[10:0], 1'b0};
     wire [6:0] interp = phase[7:1];
 
+    // Sign flip of the partial (from slot i + 2).
+    wire [4:0] slot = i + 5'd2;
+    wire w60 = slot[4:1] != 0;
+    wire w61 = !slot[4] || slot[3:1] == 0;
+    wire w59 = !((w60 && w61) || !reg_1c1[5] || !reg_1c1[4]);
+    wire w62 = slot[2] ^ slot[1];
+    wire sign_flip_next = !((w59 || w62) && (!w59 || slot[1]));
+
+    // PCM words to exponents.
+    wire [13:0] s1d = end1 ? 14'd0 : reg_1c1[6] ? {s1[14], s1[6:0], s1[13:8]} :
+                      (s1[5:0] != 0 ? 14'h2000 : 14'd0);
+    wire [13:0] s2d = end2 ? 14'd0 : reg_1c1[6] ? {s2[14], s2[6:0], s2[13:8]} :
+                      (s2[5:0] != 0 ? 14'h2000 : 14'd0);
+    wire [14:0] t23 = {1'b0, s1d} + {1'b0, t27} + 15'd1;
+    wire [14:0] t25 = {1'b0, s2d} + {1'b0, mode ? t27 : t22} + 15'd1;
+    wire [13:0] t24 = t23[14] ? t23[13:0] : 14'd0;
+    wire [13:0] t26 = t25[14] ? t25[13:0] : 14'd0;
+    wire zero1 = (t23[13:11] == 0 || !t23[14]) && mode;
+    wire zero2 = t25[13:11] == 0 || !t25[14];
+
     // Synthesis path combinational terms.
     wire [15:0] l1_next = ~phase[18:3];
     wire [13:0] t18 = (ring && i[0]) ? 14'h3ffe : {w188[14:2], 1'b0};
     wire [13:0] t4 = t3[14] ? (t3[13] ? 14'h3fff : {1'b1, t3[12:0]}) : (t3[13] ? {1'b0, t3[12:0]} : 14'd0);
-    wire [13:0] t9 = t8[14] ? (t8[13] ? 14'h3fff : {1'b1, t8[12:0]}) : (t8[13] ? {1'b0, t8[12:0]} : 14'd0);
+    wire [13:0] t9_next = t8[14] ? (t8[13] ? 14'h3fff : {1'b1, t8[12:0]}) : (t8[13] ? {1'b0, t8[12:0]} : 14'd0);
+    wire [12:0] ls1 = ls_q[0], ls2 = ls_q[1], ls3 = ls_q[0], ls4 = ls_q[1];
     wire w326 = l2[16];
     wire w417 = !w326 && !w403, w402 = w326 || !w403;
     wire w419 = w326 && !w408, w407 = !(w326 && w408);
@@ -238,15 +317,25 @@ module la32 (
     wire [13:0] t43 = {(t42u[31:15] == 0) ? t42n[14:11] : 4'd0, t42n[10:1]};
     wire w464 = w326 ? (w467 ^ !l4[11]) : (w467 ^ !l3[11]);
     wire [14:0] t47 = {1'b0, t46} + {1'b0, t48} + 15'd1;
+    wire [13:0] t49 = t47[14] ? t47[13:0] : 14'd0;
+    wire t47_zero = t47[13:11] == 0 || !t47[14];
 
-    // The output stage: two exponent results to a sample.
-    wire signed [14:0] ot4 = pw_w1[19:5], ot3 = pw_w2[19:5];
+    // The output stage: two exponent results to a sample, ring modulation,
+    // pan and the accumulators.
+    wire signed [14:0] ot4 = pw_a[19:5], ot3 = pw_b[19:5];
     wire signed [17:0] oo_sum = 18'(ot3) + 18'(ot4 >>> 1) + 18'(ot4[0]);
-    wire [7:0] ot8 = {oo_mix[13], oo_mix[13:7]};
+    wire [7:0] ot8 = {oo_sum[13], oo_sum[13:7]};
+    wire signed [17:0] oo_ring = 18'(mr5 >>> 6) + 18'(mr6 >>> 13);
+    wire signed [17:0] oo_mode = 18'(mo1 >>> 7) + 18'(mo2 >>> 7);
+    wire signed [17:0] oo_now = state == RING ? oo_ring : state == PMODE ? oo_mode : oo_sum;
     // 0x49, 0x24 and 0x12 for control bits 2, 1 and 0.
     wire [7:0] pan = {1'b0, ctrl[2], ctrl[1], ctrl[0], ctrl[2], ctrl[1], ctrl[0], ctrl[2]};
-    wire accumulate = !(ring && !i[0]);
-    wire signed [21:0] ot1_inv = ~ot1;
+    wire accumulate = !(ring && !i[0]) && ctrl[4];
+    wire [1:0] acc_a = ctrl[3] ? 2'd1 : 2'd0, acc_b = ctrl[3] ? 2'd3 : 2'd2;
+    wire signed [23:0] ot1_7 = 24'(ot1 >>> 7);
+    // ot2 = oo + (~ot1 >> 7) + ((~ot1 >> 6) & 1) = oo - (ot1 >> 7) - ot1[6]
+    wire signed [23:0] acc_a_next = acc[acc_a] + ot1_7;
+    wire signed [23:0] acc_b_next = accb_oo - ot1_7 - 24'(ot1[6]);
 
     // Slope registers (row 5) for partials 1-3 of each group of eight, and the
     // slope reload at partial 7.
@@ -256,209 +345,92 @@ module la32 (
     wire [4:0] load_base = {i[4] ^ i[3], !i[3], 3'b100};
     wire [14:0] slope_c1 = i[2:0] == 3'd1 ? w186 : i[2:0] == 3'd2 ? w187 : w188;
     wire [15:0] slope_t4 = {slope_sum[14] ? 8'h00 : 8'hff, slope_sum[13:6]};
-    wire [15:0] slope_t5 = {1'b0, slope_c1} + slope_t4 + 16'(slope_sum[14]);
-    logic [4:0] rf5_raddr;
-    always_comb begin
-        case (state)
-            LOAD0: rf5_raddr = load_base | 5'd1;
-            LOAD1: rf5_raddr = load_base | 5'd2;
-            LOAD2: rf5_raddr = load_base | 5'd3;
-            default: rf5_raddr = slope_read;
-        endcase
-    end
-    wire [15:0] rf5_q = rf5[rf5_raddr];
+    wire slope_partial = i[2:0] >= 3'd1 && i[2:0] <= 3'd3;
+    wire load_partial = i[2:0] == 3'd7;
 
     // ---------------------------------------------------------------------
-    // Shared units. Requests are decoded from the state.
-    logic pow_go;
-    logic [15:0] pow_arg;
-    logic pow_inv;
-    pow_dest_t pow_dst;
-    logic ls_go;
-    logic [8:0] ls_addr;
-    ls_dest_t ls_dst;
-    logic mul_go;
-    logic [13:0] mul_a_in;
-    logic [7:0] mul_b_in;
-    mul_dest_t mul_dst;
-
+    // Table and exponent requests, decoded from the state.
     always_comb begin
-        pow_go = 1'b1;
-        pow_arg = 16'd0;
-        pow_inv = 1'b0;
-        pow_dst = PD_TVA;
+        pow_go = '{default: 1'b0};
+        pow_arg = '{default: 16'd0};
+        pow_inv = '{default: 1'b0};
+        ls_go = '{default: 1'b0};
+        ls_addr = '{default: 9'd0};
         case (state)
-            SHIFT: begin pow_arg = {r0[6:0], 9'd0}; pow_inv = r0[7] && r0[6:0] != 0; pow_dst = PD_TVA; end
-            ISSUE_TVF: begin pow_arg = {r2[6:0], 9'd0}; pow_inv = r2[7] && r2[6:0] != 0; pow_dst = PD_TVF; end
-            ISSUE_PITCH: begin pow_arg = r3; pow_dst = PD_PITCH; end
-            P2: begin pow_arg = {t24, 2'b00}; pow_inv = !zero1 && (sign_flip ^ sign1); pow_dst = PD_W1; end
-            P4: begin pow_arg = {t26, 2'b00}; pow_inv = !zero2 && (sign_flip ^ sign2); pow_dst = PD_W2; end
-            Y3: begin pow_arg = {1'b1, t12[12:0], 2'b00}; pow_dst = PD_P1; end
-            Y4: begin pow_arg = {2'b11, t14c ? ~t5[11:0] : ~t12[11:0], 2'b11}; pow_dst = PD_P2; end
-            Y16: begin pow_arg = {t56, 2'b00}; pow_inv = sign_flip ^ (w467 ^ w326); pow_dst = PD_W1; end
-            Y19: begin pow_arg = {t49, 2'b00}; pow_inv = !t47_zero && (sign_flip ^ !w464); pow_dst = PD_W2; end
-            default: pow_go = 1'b0;
+            S1: begin pow_go[0] = 1'b1; pow_arg[0] = r3; end
+            S4: begin
+                ls_go[0] = !wave;
+                ls_addr[0] = l1_next[14] ? l1_next[13:5] : ~l1_next[13:5];
+            end
+            P1: begin
+                pow_go[0] = s1_have;
+                pow_arg[0] = {t24, 2'b00};
+                pow_inv[0] = !zero1 && (sign_flip ^ s1[7]);
+            end
+            P2: begin
+                pow_go[1] = s2_have;
+                pow_arg[1] = {t26, 2'b00};
+                pow_inv[1] = !zero2 && (sign_flip ^ s2[7]);
+            end
+            Y6: begin
+                pow_go = '{default: 1'b1};
+                pow_arg[0] = {1'b1, t12[12:0], 2'b00};
+                pow_arg[1] = {2'b11, t14c ? ~t5[11:0] : ~t12[11:0], 2'b11};
+                ls_go[1] = 1'b1;
+                ls_addr[1] = t12[12:10] == 0 ? t12[9:1] : 9'h1ff;
+            end
+            Y10: begin ls_go[0] = 1'b1; ls_addr[0] = l3[10] ? ~l3[9:1] : l3[9:1]; end
+            Y11: begin ls_go[1] = 1'b1; ls_addr[1] = l4[10] ? ~l4[9:1] : l4[9:1]; end
+            Y13: begin
+                pow_go = '{default: 1'b1};
+                pow_arg[0] = {t56, 2'b00};
+                pow_inv[0] = sign_flip ^ (w467 ^ w326);
+                pow_arg[1] = {t49, 2'b00};
+                pow_inv[1] = !t47_zero && (sign_flip ^ !w464);
+            end
+            default: ;
         endcase
     end
 
-    always_comb begin
-        ls_go = 1'b1;
-        ls_addr = 9'd0;
-        ls_dst = LD_1;
-        case (state)
-            WAVE: begin ls_addr = l1_next[14] ? l1_next[13:5] : ~l1_next[13:5]; ls_dst = LD_1; end
-            Y3: begin ls_addr = t12[12:10] == 0 ? t12[9:1] : 9'h1ff; ls_dst = LD_2; end
-            Y11: begin ls_addr = l3[10] ? ~l3[9:1] : l3[9:1]; ls_dst = LD_3; end
-            Y13: begin ls_addr = l4[10] ? ~l4[9:1] : l4[9:1]; ls_dst = LD_4; end
-            default: ls_go = 1'b0;
-        endcase
-    end
-
-    always_comb begin
-        mul_go = 1'b1;
-        mul_a_in = 14'd0;
-        mul_b_in = 8'd0;
-        mul_dst = MD_O1;
-        case (state)
-            P5: begin mul_go = mode; mul_a_in = pw_w1[19:6]; mul_b_in = {1'b0, ~interp}; mul_dst = MD_O1; end
-            P7: begin mul_go = mode; mul_a_in = pw_w2[19:6]; mul_b_in = {1'b0, interp}; mul_dst = MD_O2; end
-            Y6: begin mul_a_in = m1; mul_b_in = {1'b0, pw_p1[10:4]}; mul_dst = MD_M2; end
-            Y7: begin mul_a_in = m1; mul_b_in = {1'b0, pw_p1[17:11]}; mul_dst = MD_M3; end
-            Y8: begin mul_a_in = l2[16:3]; mul_b_in = {1'b0, pw_p1[10:4]}; mul_dst = MD_M4; end
-            Y9: begin mul_a_in = l2[16:3]; mul_b_in = {1'b0, pw_p1[17:11]}; mul_dst = MD_M5; end
-            Y14: begin mul_a_in = t45; mul_b_in = t44; mul_dst = MD_T42; end
-            RING1: begin mul_a_in = prev[13:0]; mul_b_in = ot8; mul_dst = MD_R5; end
-            RING2: begin mul_a_in = prev[13:0]; mul_b_in = {1'b0, oo_mix[6:0]}; mul_dst = MD_R6; end
-            PAN: begin mul_go = accumulate; mul_a_in = oo[13:0]; mul_b_in = pan; mul_dst = MD_PAN; end
-            default: mul_go = 1'b0;
-        endcase
-    end
-
-    // Exponent: ROM read, slope, shift.
-    logic [15:0] pow_q;
-    logic [3:0] pow_hi1, pow_hi2;
-    logic [2:0] pow_lo1;
-    logic pow_v1, pow_v2, pow_inv1, pow_inv2;
-    pow_dest_t pow_dst1, pow_dst2;
-    logic [12:0] pow_p;
-    wire [27:0] pow_shift = 28'(pow_p) << pow_hi2;
-    wire [19:0] pow_result = {1'b0, pow_shift[27:9]} ^ {20{pow_inv2}};
-    always_ff @(posedge clk) pow_q <= POW[pow_arg[11:3]];
-    always_ff @(posedge clk) begin
-        pow_v1 <= pow_go;
-        pow_hi1 <= pow_arg[15:12];
-        pow_lo1 <= pow_arg[2:0];
-        pow_inv1 <= pow_inv;
-        pow_dst1 <= pow_dst;
-        pow_v2 <= pow_v1;
-        pow_hi2 <= pow_hi1;
-        pow_inv2 <= pow_inv1;
-        pow_dst2 <= pow_dst1;
-        pow_p <= {1'b1, pow_q[11:0] + 12'((7'(pow_q[15:12]) * 7'(pow_lo1)) >> 3)};
-        if (pow_v2) begin
-            case (pow_dst2)
-                PD_TVA: pw_tva <= pow_result;
-                PD_TVF: pw_tvf <= pow_result;
-                PD_PITCH: pw_pitch <= pow_result;
-                PD_W1: pw_w1 <= pow_result;
-                PD_W2: pw_w2 <= pow_result;
-                PD_P1: pw_p1 <= pow_result;
-                default: pw_p2 <= pow_result;
-            endcase
-        end
-    end
-
-    // Log-sine table.
-    logic [12:0] ls_q;
-    logic ls_v1;
-    ls_dest_t ls_dst1;
-    always_ff @(posedge clk) ls_q <= LOGSIN[ls_addr];
-    always_ff @(posedge clk) begin
-        ls_v1 <= ls_go;
-        ls_dst1 <= ls_dst;
-        if (ls_v1) begin
-            case (ls_dst1)
-                LD_1: ls1 <= ls_q;
-                LD_2: ls2 <= ls_q;
-                LD_3: ls3 <= ls_q;
-                default: ls4 <= ls_q;
-            endcase
-        end
-    end
-
-    // 14 x 8 signed multiplier (mul in the reference).
-    logic signed [13:0] mul_a;
-    logic signed [7:0] mul_b;
-    logic signed [21:0] mul_p;
-    logic mul_v1, mul_v2;
-    mul_dest_t mul_dst1, mul_dst2;
-    always_ff @(posedge clk) begin
-        mul_v1 <= mul_go;
-        mul_a <= mul_a_in;
-        mul_b <= mul_b_in;
-        mul_dst1 <= mul_dst;
-        mul_v2 <= mul_v1;
-        mul_p <= mul_a * mul_b;
-        mul_dst2 <= mul_dst1;
-        if (mul_v2) begin
-            case (mul_dst2)
-                MD_O1: mo1 <= mul_p;
-                MD_O2: mo2 <= mul_p;
-                MD_R5: mr5 <= mul_p;
-                MD_R6: mr6 <= mul_p;
-                MD_M2: m2 <= mul_p;
-                MD_M3: m3 <= mul_p;
-                MD_M4: m4 <= mul_p;
-                MD_M5: m5 <= mul_p;
-                MD_T42: t42 <= mul_p;
-                default: ot1 <= mul_p;
-            endcase
-        end
-    end
-
-    wire [26:0] env_a = envelope(sum0, r0, w46[0], 1'b0, reg_1c3[7:4]);
-    wire [26:0] env_b = envelope(sum1, r2, w46[0], 1'b1, reg_1c3[7:4]);
-    wire [25:0] tvv0_next = env_a[25:0], tvv1_next = env_b[25:0];
+    // ---------------------------------------------------------------------
+    // PCM reads after the start: the word at wa1, then the word at wa2.
+    wire fetch_begin = state == PW && go && fetch == F_NONE;
+    fetch_t fetch_now;
+    assign fetch_now = fetch_begin ? F_W1 : fetch;
+    assign pcm_address = fetch_now == F_W2 ? wa2 : wa1;
+    assign pcm_valid = (fetch_now == F_W1 && (pcm_1mib || !wa1[19])) ||
+                       (fetch_now == F_W2 && (pcm_1mib || !wa2[19]));
+    wire fetch_step = !pcm_valid || pcm_ready;
 
     // ---------------------------------------------------------------------
     // Register file and state memories (LUT RAM, one write port each).
-    wire cpu_reg = reg_write && state == IDLE && reg_address[8:6] != 3'b111 && reg_address[0];
     wire clearing = state == CLEAR;
+    wire commit = state == FINAL && go;
+    wire cpu_reg = reg_write && !busy && reg_address[8:6] != 3'b111 && reg_address[0];
+    wire [15:0] cpu_word = {reg_wdata, data_low};
+    wire [4:0] cpu_index = reg_address[5:1];
     always_ff @(posedge clk) begin
-        if (clearing || (cpu_reg && reg_address[8:6] == 3'd0)) rf0[clearing ? clear_index : reg_address[5:1]] <= clearing ? 16'd0 : {reg_wdata, data_low};
-        if (clearing || (cpu_reg && reg_address[8:6] == 3'd1)) rf1[clearing ? clear_index : reg_address[5:1]] <= clearing ? 16'd0 : {reg_wdata, data_low};
-        if (clearing || (cpu_reg && reg_address[8:6] == 3'd2)) rf2[clearing ? clear_index : reg_address[5:1]] <= clearing ? 16'd0 : {reg_wdata, data_low};
-        if (clearing || (cpu_reg && reg_address[8:6] == 3'd3)) rf3[clearing ? clear_index : reg_address[5:1]] <= clearing ? 16'd0 : {reg_wdata, data_low};
-        if (clearing || (cpu_reg && reg_address[8:6] == 3'd4)) rf4[clearing ? clear_index : reg_address[5:1]] <= clearing ? 16'd0 : {reg_wdata, data_low};
-        if (clearing || (cpu_reg && reg_address[8:6] == 3'd5) || state == SLOPE2)
-            rf5[clearing ? clear_index : state == SLOPE2 ? slope_write : reg_address[5:1]] <=
-                clearing ? 16'd0 : state == SLOPE2 ? {1'b0, slope_t5[14:0]} : {reg_wdata, data_low};
-        if (clearing || state == TVA_DONE) env0[clearing ? clear_index : i] <= clearing ? 26'd0 : tvv0_next;
-        if (clearing || state == PHASE) env1[clearing ? clear_index : i] <= clearing ? 26'd0 : tvv1_next;
-        if (clearing || state == WAVE) phase_ram[clearing ? clear_index : i] <= clearing ? 26'd0 : phase;
+        if (clearing || (cpu_reg && reg_address[8:6] == 3'd0)) rf0[clearing ? clear_index : cpu_index] <= clearing ? 16'd0 : cpu_word;
+        if (clearing || (cpu_reg && reg_address[8:6] == 3'd1)) rf1[clearing ? clear_index : cpu_index] <= clearing ? 16'd0 : cpu_word;
+        if (clearing || (cpu_reg && reg_address[8:6] == 3'd2)) rf2[clearing ? clear_index : cpu_index] <= clearing ? 16'd0 : cpu_word;
+        if (clearing || (cpu_reg && reg_address[8:6] == 3'd3)) rf3[clearing ? clear_index : cpu_index] <= clearing ? 16'd0 : cpu_word;
+        if (clearing || (cpu_reg && reg_address[8:6] == 3'd4)) rf4[clearing ? clear_index : cpu_index] <= clearing ? 16'd0 : cpu_word;
+        if (clearing || (cpu_reg && reg_address[8:6] == 3'd5) || (commit && slope_partial))
+            rf5[clearing ? clear_index : commit ? slope_write : cpu_index] <=
+                clearing ? 16'd0 : commit ? {1'b0, slope_t5[14:0]} : cpu_word;
+        if (clearing || commit) env0[clearing ? clear_index : i] <= clearing ? 26'd0 : tvv0;
+        if (clearing || commit) env1[clearing ? clear_index : i] <= clearing ? 26'd0 : tvv1;
+        if (clearing || commit) phase_ram[clearing ? clear_index : i] <= clearing ? 26'd0 : phase;
     end
 
-    // Sign flip of the partial (from slot i + 2).
-    wire [4:0] slot = i + 5'd2;
-    wire w60 = slot[4:1] != 0;
-    wire w61 = !slot[4] || slot[3:1] == 0;
-    wire w59 = !((w60 && w61) || !reg_1c1[5] || !reg_1c1[4]);
-    wire w62 = slot[2] ^ slot[1];
-    wire sign_flip_next = !((w59 || w62) && (!w59 || slot[1]));
-
-    wire pcm_in_range1 = pcm_1mib || !wa1_next[19];
-    wire [15:0] s1x = s1, s2x = s2;
-    wire [13:0] s1d = end1 ? 14'd0 : reg_1c1[6] ? {s1x[14], s1x[6:0], s1x[13:8]} :
-                      (s1x[5:0] != 0 ? 14'h2000 : 14'd0);
-    wire [13:0] s2d = end2 ? 14'd0 : reg_1c1[6] ? {s2x[14], s2x[6:0], s2x[13:8]} :
-                      (s2x[5:0] != 0 ? 14'h2000 : 14'd0);
-    wire [14:0] t23 = {1'b0, s1d} + {1'b0, t27} + 15'd1;
-    wire [14:0] t25 = {1'b0, s2d} + {1'b0, mode ? t27 : t22} + 15'd1;
+    // A write that may change the partial being computed restarts it.
+    wire restart = reg_write && !busy && (reg_address[0] || reg_address[8:6] == 3'b111);
 
     always_ff @(posedge clk) begin
         if (reset) begin
             state <= CLEAR;
             clear_index <= 5'd0;
+            accepted <= 1'b0;
             partial <= 5'd0;
             {reg_1c0, reg_1c1, reg_1c3, data_low} <= '0;
             w46 <= 8'd0;
@@ -468,44 +440,40 @@ module la32 (
             acc <= '{default: '0};
             dry <= '{default: '0};
             prev <= '0;
-            pcm_valid <= 1'b0;
-            fetching <= 1'b0;
+            fetch <= F_NONE;
         end else begin
-            // PCM fetcher: the word at wa1, then the word at wa2.
-            if (fetching && (!pcm_valid || pcm_ready)) begin
-                if (!fetch_second) begin
-                    s1 <= pcm_valid ? pcm_data : 16'd0;
-                    s1_have <= 1'b1;
-                    fetch_second <= 1'b1;
-                    pcm_address <= wa2;
-                    pcm_valid <= pcm_1mib || !wa2[19];
-                end else begin
-                    s2 <= pcm_valid ? pcm_data : 16'd0;
-                    s2_have <= 1'b1;
-                    pcm_valid <= 1'b0;
-                    fetching <= 1'b0;
-                end
+            if (start) accepted <= 1'b1;
+            // CPU writes, between partials.
+            if (reg_write && !busy) begin
+                if (reg_address[8:6] == 3'b111) begin
+                    case (reg_address[1:0])
+                        2'd0: reg_1c0 <= reg_wdata;
+                        2'd1: reg_1c1 <= reg_wdata;
+                        2'd3: reg_1c3 <= reg_wdata & 8'hf3;
+                        default: ;
+                    endcase
+                end else if (!reg_address[0]) data_low <= reg_wdata;
+                else int_state <= 1'b0;
+            end
+
+            if (fetch_now == F_W1 && fetch_step) begin
+                s1 <= pcm_valid ? pcm_data : 16'd0;
+                s1_have <= 1'b1;
+                fetch <= F_W2;
+            end else if (fetch_now == F_W2 && fetch_step) begin
+                s2 <= pcm_valid ? pcm_data : 16'd0;
+                s2_have <= 1'b1;
+                fetch <= F_DONE;
+            end else begin
+                fetch <= fetch_now;
             end
 
             case (state)
                 CLEAR: begin
                     clear_index <= clear_index + 1'b1;
-                    if (&clear_index) state <= IDLE;
+                    if (&clear_index) state <= S0;
                 end
-                IDLE: begin
-                    if (reg_write) begin
-                        if (reg_address[8:6] == 3'b111) begin
-                            case (reg_address[1:0])
-                                2'd0: reg_1c0 <= reg_wdata;
-                                2'd1: reg_1c1 <= reg_wdata;
-                                2'd3: reg_1c3 <= reg_wdata & 8'hf3;
-                                default: ;
-                            endcase
-                        end else if (!reg_address[0]) data_low <= reg_wdata;
-                        else int_state <= 1'b0;
-                    end else if (start) state <= READ;
-                end
-                READ: begin
+                S0: begin
                     r0 <= rf0[i];
                     r1 <= rf1[i];
                     r2 <= rf2[i];
@@ -514,229 +482,195 @@ module la32 (
                     a0 <= env0[i];
                     a1 <= env1[i];
                     ph_old <= phase_ram[i];
+                    slope_entry <= rf5[slope_read];
+                    load1 <= rf5[load_base | 5'd1];
+                    load2 <= rf5[load_base | 5'd2];
+                    load3 <= rf5[load_base | 5'd3];
                     s1_have <= 1'b0;
                     s2_have <= 1'b0;
-                    state <= SHIFT;
+                    fetch <= F_NONE;
+                    state <= S1;
                 end
-                SHIFT: begin
-                    w46 <= next_w46(i, reg_1c0, reg_1c1, r3, w46);
-                    state <= ISSUE_TVF;
-                end
-                ISSUE_TVF: state <= ISSUE_PITCH;
-                ISSUE_PITCH: state <= TVA_SUM;
-                TVA_SUM: begin
-                    sum0 <= {1'b0, a0} + {1'b0, envelope_step(pw_tva, r0)};
-                    state <= TVA_DONE;
-                end
-                TVA_DONE: begin
-                    tvv0 <= tvv0_next;
-                    status0 <= env_a[26];
-                    sum1 <= {1'b0, a1} + {1'b0, envelope_step(pw_tvf, r2)};
-                    state <= PHASE;
-                end
-                PHASE: begin
-                    tvv1 <= tvv1_next;
-                    status1 <= env_b[26];
-                    phase <= w46[0] ? 26'd0 : ph_old + 26'(pw_pitch[18:0]);
-                    state <= WAVE;
-                end
-                WAVE: begin
+                S1: begin
+                    w46n <= next_w46(i, reg_1c0, reg_1c1, r3, w46);
+                    p0 <= envelope_step(r0);
+                    p1 <= envelope_step(r2);
+                    slope_sum <= {1'b0, ~slope_c1[14:1]} + {1'b0, slope_entry[15:3], 1'b0} + 15'd1;
+                    t3 <= {1'b0, r1[7:0], 6'd0} + {1'b0, w186[14:2], 1'b0};
+                    t8 <= {1'b0, r1[15:8], 6'd0} + {1'b0, w187[14:2], 1'b0};
                     sign_flip <= sign_flip_next;
-                    if (!int_state) begin
-                        if (status0) {int_state, irq_status} <= {1'b1, 3'b100, i};
-                        else if (status1) {int_state, irq_status} <= {1'b1, 3'b101, i};
-                        else if (wave && end_a) {int_state, irq_status} <= {1'b1, 3'b000, i + 5'd1};
-                        else if (wave && end_b) {int_state, irq_status} <= {1'b1, 3'b001, i + 5'd1};
-                    end
+                    state <= S2;
+                end
+                S2: begin
+                    sum0 <= {1'b0, a0} + {1'b0, p0};
+                    sum1 <= {1'b0, a1} + {1'b0, p1};
+                    slope_t5 <= {1'b0, slope_c1} + slope_t4 + 16'(slope_sum[14]);
+                    t5 <= {2'b10, t4[13:2]};
+                    t9 <= t9_next;
+                    state <= S3;
+                end
+                S3: begin
+                    tvv0 <= env_a[25:0];
+                    status0 <= env_a[26];
+                    tvv1 <= env_b[25:0];
+                    status1 <= env_b[26];
+                    phase <= w46n[0] ? 26'd0 : ph_old + 26'(pw_a[18:0]);
+                    state <= S4;
+                end
+                S4: begin
                     if (wave) begin
                         end1 <= end_a;
                         end2 <= end_b;
+                        wa1 <= wa1_next;
                         wa2 <= wa2_next;
-                        pcm_address <= wa1_next;
-                        pcm_valid <= pcm_in_range1;
-                        fetching <= 1'b1;
-                        fetch_second <= 1'b0;
                         t27 <= add1_carry(t10, 14'h3ffe);
                         t22 <= add1_carry(t17, 14'h3ffe);
-                        state <= P1;
+                        state <= PW;
                     end else begin
-                        t3 <= {1'b0, r1[7:0], 6'd0} + {1'b0, w186[14:2], 1'b0};
-                        t8 <= {1'b0, r1[15:8], 6'd0} + {1'b0, w187[14:2], 1'b0};
+                        t11 <= {1'b0, t9} + {1'b0, t10};
                         t30 <= add1_carry(t17, t18);
                         m1 <= {phase[18], phase[18], phase[17:6]};
                         l1 <= l1_next;
                         w467 <= mode && (l1_next[15] ^ l1_next[14]);
-                        state <= Y1;
+                        state <= Y5;
                     end
                 end
 
-                // PCM partials.
-                P1: if (s1_have) begin
-                    t24 <= t23[14] ? t23[13:0] : 14'd0;
-                    zero1 <= (t23[13:11] == 0 || !t23[14]) && mode;
-                    sign1 <= s1x[7];
-                    state <= P2;
+                // PCM partials: wait for the start, then the two words.
+                PW: if (go) state <= P1;
+                P1: if (s1_have) state <= P2;
+                P2: if (s2_have) state <= P3;
+                P3: begin
+                    mo1 <= mul(pw_a[19:6], {1'b0, ~interp});
+                    state <= mode ? P4 : MIX;
                 end
-                P2: state <= P3;
-                P3: if (s2_have) begin
-                    t26 <= t25[14] ? t25[13:0] : 14'd0;
-                    zero2 <= t25[13:11] == 0 || !t25[14];
-                    sign2 <= s2x[7];
-                    state <= P4;
-                end
-                P4: state <= P5;
-                P5: state <= P6;
-                P6: state <= P7;
-                P7: state <= mode ? P8 : MIX;
-                P8: state <= P9;
-                P9: state <= P10;
-                P10: begin
-                    oo <= 18'(mo1 >>> 7) + 18'(mo2 >>> 7);
-                    prev <= 18'(mo1 >>> 7) + 18'(mo2 >>> 7);
-                    state <= PAN;
+                P4: begin
+                    mo2 <= mul(pw_b[19:6], {1'b0, interp});
+                    state <= PMODE;
                 end
 
                 // Synthesized partials.
-                Y1: begin
-                    t5 <= {2'b10, t4[13:2]};
-                    t11 <= {1'b0, t9} + {1'b0, t10};
-                    state <= Y2;
-                end
-                Y2: begin
+                Y5: begin
                     t31 <= (t11[13] || t11[14]) ? 13'h1fff : t11[12:0];
                     if (!t11[14] && !t11[13]) t12 <= 14'h2000;
                     else if (t11[14] || t11[13:10] == 4'hf) t12 <= 14'h3bff;
                     else t12 <= {1'b1, t11[12:0]};
-                    state <= Y3;
-                end
-                Y3: begin
-                    t14c <= ({1'b0, t5 ^ 14'h3fff} + {1'b0, t12} + 15'd1) >> 14 != 0;
-                    t32 <= add1_carry(t30, {t31, 1'b0});
-                    state <= Y4;
-                end
-                Y4: begin
-                    t34 <= add1_carry(mode ? {1'b1, ~ls1} : 14'h3fff, t32);
-                    state <= Y5;
-                end
-                Y5: begin
-                    t50 <= add1_carry({ctrl[12:8] != 0, ctrl[12:8], 8'd0}, {1'b1, ~ls2});
+                    if (!t11[14] && !t11[13]) t14c <= ({1'b0, t5 ^ 14'h3fff} + 15'h2000 + 15'd1) >> 14 != 0;
+                    else if (t11[14] || t11[13:10] == 4'hf) t14c <= ({1'b0, t5 ^ 14'h3fff} + 15'h3bff + 15'd1) >> 14 != 0;
+                    else t14c <= ({1'b0, t5 ^ 14'h3fff} + {2'b01, t11[12:0]} + 15'd1) >> 14 != 0;
                     state <= Y6;
                 end
                 Y6: begin
-                    t52 <= add1_carry(t50, t34);
+                    t32 <= add1_carry(t30, {t31, 1'b0});
                     state <= Y7;
                 end
                 Y7: begin
-                    l2 <= {1'b0, l1} + {2'b0, pw_p2[18:4]} + 17'h10001;
+                    t34 <= add1_carry(mode ? {1'b1, ~ls1} : 14'h3fff, t32);
+                    t50 <= add1_carry({ctrl[12:8] != 0, ctrl[12:8], 8'd0}, {1'b1, ~ls2});
                     state <= Y8;
                 end
-                Y8: state <= Y9;
-                Y9: state <= Y10;
-                Y10: begin
+                Y8: begin
+                    m2 <= mul(m1, {1'b0, pw_a[10:4]});
+                    m3 <= mul(m1, {1'b0, pw_a[17:11]});
+                    l2 <= {1'b0, l1} + {2'b0, pw_b[18:4]} + 17'h10001;
+                    t52 <= add1_carry(t50, t34);
+                    state <= Y9;
+                end
+                Y9: begin
+                    m4 <= mul(l2[16:3], {1'b0, pw_a[10:4]});
+                    m5 <= mul(l2[16:3], {1'b0, pw_a[17:11]});
                     l3 <= {1'b0, m2[21], m2[21], m2[21:8]} + {1'b0, m3[16:1]};
                     l3w <= {1'b0, {4{m2[21]}}, m2[21:8]} + {1'b0, m3[18:1]};
+                    state <= Y10;
+                end
+                Y10: begin
+                    l4 <= {1'b0, m4[21], m4[21], m4[21:8]} + {1'b0, m5[16:1]};
+                    l4w <= {1'b0, {4{m4[21]}}, m4[21:8]} + {1'b0, m5[18:1]};
+                    w403 <= !(l3[16] || l3[15:10] != 0 || m3[20:17] != 0);
+                    w408 <= (l3[16] || (m3[20] ^ m2[21])) && m3[20:17] == 4'hf && l3[15:10] == 6'h3f;
                     state <= Y11;
                 end
                 Y11: begin
-                    w403 <= !(l3[16] || l3[15:10] != 0 || {m3[20:19], m3[18:17]} != 0);
-                    w408 <= (l3[16] || (m3[20] ^ m2[21])) && m3[20:17] == 4'hf && l3[15:10] == 6'h3f;
+                    w404 <= !(l4[16] || l4[15:10] != 0 || m5[20:17] != 0);
+                    w409 <= (l4[16] || (m5[20] ^ m4[21])) && m5[20:17] == 4'hf && l4[15:10] == 6'h3f;
+                    t53 <= add1_carry(t52, t40);
+                    t42 <= mul(t45, t44);
                     state <= Y12;
                 end
                 Y12: begin
-                    l4 <= {1'b0, m4[21], m4[21], m4[21:8]} + {1'b0, m5[16:1]};
-                    l4w <= {1'b0, {4{m4[21]}}, m4[21:8]} + {1'b0, m5[18:1]};
-                    state <= Y13;
-                end
-                Y13: begin
-                    w404 <= !(l4[16] || l4[15:10] != 0 || m5[20:17] != 0);
-                    w409 <= (l4[16] || (m5[20] ^ m4[21])) && m5[20:17] == 4'hf && l4[15:10] == 6'h3f;
-                    state <= Y14;
-                end
-                Y14: begin
-                    t53 <= add1_carry(t52, t40);
-                    state <= Y15;
-                end
-                Y15: begin
                     t56 <= add1_carry(t34, t55);
                     t48 <= t48_next;
-                    state <= Y16;
-                end
-                Y16: state <= Y17;
-                Y17: begin
                     t46 <= add1_carry(t53, t43);
-                    state <= Y18;
+                    state <= Y13;
                 end
-                Y18: begin
-                    t49 <= t47[14] ? t47[13:0] : 14'd0;
-                    t47_zero <= t47[13:11] == 0 || !t47[14];
-                    state <= Y19;
-                end
-                Y19: state <= Y20;
-                Y20: state <= Y21;
-                Y21: state <= MIX;
+                Y13: state <= Y14;
+                Y14: state <= MIX;
 
-                // Output and ring modulation.
+                // Output: ring modulation and the pan product.
                 MIX: begin
                     oo_mix <= oo_sum;
-                    if (ring) state <= RING1;
-                    else begin
+                    prev_n <= oo_sum;
+                    if (ring) begin
+                        mr5 <= mul(prev[13:0], ot8);
+                        mr6 <= mul(prev[13:0], {1'b0, oo_sum[6:0]});
+                        state <= RING;
+                    end else begin
                         oo <= oo_sum;
-                        prev <= oo_sum;
-                        state <= PAN;
+                        state <= FINAL;
                     end
                 end
-                RING1: state <= RING2;
-                RING2: begin
-                    prev <= oo_mix;
-                    state <= RING3;
+                RING: begin
+                    oo <= oo_ring;
+                    state <= FINAL;
                 end
-                RING3: state <= RING4;
-                RING4: state <= RING5;
-                RING5: begin
-                    oo <= 18'(mr5 >>> 6) + 18'(mr6 >>> 13);
-                    state <= PAN;
-                end
-                PAN: state <= accumulate ? PAN1 : SLOPE0;
-                PAN1: state <= PAN2;
-                PAN2: state <= ACC;
-                ACC: begin
-                    if (ctrl[4]) acc[ctrl[3] ? 1 : 0] <= acc[ctrl[3] ? 1 : 0] + 24'(ot1 >>> 7);
-                    ot2 <= oo + 18'(ot1_inv >>> 7) + 18'(ot1_inv[6]);
-                    state <= ACC2;
-                end
-                ACC2: begin
-                    if (ctrl[4] && ctrl[2:0] != 3'd7)
-                        acc[ctrl[3] ? 3 : 2] <= acc[ctrl[3] ? 3 : 2] + 24'(ot2);
-                    state <= SLOPE0;
+                PMODE: begin
+                    oo <= oo_mode;
+                    prev_n <= oo_mode;
+                    state <= FINAL;
                 end
 
-                // Slope registers.
-                SLOPE0: begin
-                    slope_entry <= rf5_q;
-                    if (i[2:0] == 3'd7) state <= LOAD0;
-                    else if (i[2:0] >= 3'd1 && i[2:0] <= 3'd3) state <= SLOPE1;
-                    else state <= DONE;
-                end
-                SLOPE1: begin
-                    slope_sum <= {1'b0, ~slope_c1[14:1]} + {1'b0, slope_entry[15:3], 1'b0} + 15'd1;
-                    state <= SLOPE2;
-                end
-                SLOPE2: state <= DONE;
-                LOAD0: begin w186 <= rf5_q[14:0]; state <= LOAD1; end
-                LOAD1: begin w187 <= rf5_q[14:0]; state <= LOAD2; end
-                LOAD2: begin w188 <= rf5_q[14:0]; state <= DONE; end
-                DONE: begin
-                    partial <= partial + 1'b1;
-                    if (&partial) begin
+                // Commit when started.
+                FINAL: if (go) begin
+                    accepted <= 1'b0;
+                    w46 <= w46n;
+                    prev <= prev_n;
+                    if (!int_state) begin
+                        if (status0) {int_state, irq_status} <= {1'b1, 3'b100, i};
+                        else if (status1) {int_state, irq_status} <= {1'b1, 3'b101, i};
+                        else if (wave && end1) {int_state, irq_status} <= {1'b1, 3'b000, i + 5'd1};
+                        else if (wave && end2) {int_state, irq_status} <= {1'b1, 3'b001, i + 5'd1};
+                    end
+                    if (load_partial) begin
+                        w186 <= load1[14:0];
+                        w187 <= load2[14:0];
+                        w188 <= load3[14:0];
+                    end
+                    if (&i) begin
                         for (int k = 0; k < 4; k++) begin
                             dry[k] <= clamp16(acc[k]);
                             acc[k] <= '0;
                         end
+                        if (accumulate) begin
+                            dry[acc_a] <= clamp16(acc_a_next);
+                            if (ctrl[2:0] != 3'd7) dry[acc_b] <= clamp16(acc_b_next);
+                        end
+                    end else if (accumulate) begin
+                        acc[acc_a] <= acc_a_next;
+                        if (ctrl[2:0] != 3'd7) acc[acc_b] <= acc_b_next;
                     end
-                    state <= IDLE;
+                    partial <= partial + 1'b1;
+                    state <= S0;
                 end
-                default: state <= IDLE;
+                default: state <= S0;
             endcase
+
+            // The pan product of the sample, from the state that sets oo.
+            if (state == MIX || state == RING || state == PMODE) begin
+                ot1 <= mul(oo_now[13:0], pan);
+                accb_oo <= acc[acc_b] + 24'(oo_now);
+            end
+
+            if (restart && state != CLEAR) state <= S0;
         end
     end
 

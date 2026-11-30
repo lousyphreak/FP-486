@@ -2,8 +2,14 @@
 // requires exact equality of every recorded output.
 //
 //   Vla32_tb TRACE PCM.rom REVERB.rom [--seed N] [--latency random|CLOCKS]
-//            [--samples N]
+//            [--samples N] [--idle CLOCKS]
 //
+// Between two steps the bench waits a random time (often none, sometimes
+// long enough for the chips to compute the next partial ahead), or with
+// --idle a fixed number of clocks from the end of one step to the start of
+// the next, like the CPU's share of a partial on the board. It reports the
+// clocks from an accepted step to its completion for synthesized and PCM
+// partials.
 // Each partial is stepped, then the CPU accesses the reference made after
 // that partial are applied, with random gaps. Half of the time the accesses
 // are presented while the partial still runs, so the bus handshake must hold
@@ -73,12 +79,16 @@ public:
     }
     ~Bench() { delete t_; }
 
-    uint64_t cycles = 0, pcm_reads = 0, pcm_misses = 0, max_partial = 0, partials = 0, partial_cycles = 0;
+    uint64_t cycles = 0, pcm_reads = 0, pcm_misses = 0;
+    // Step clocks of synthesized (0) and PCM (1) partials.
+    uint64_t kind_count[2] = {}, kind_clocks[2] = {}, kind_max[2] = {};
+    int idle = -1;
 
     void tick()
     {
         // PCM port: answer the request after its latency.
         t_->pcm_ready = 0;
+        if (t_->pcm_valid && !await_ && !(t_->step_valid && t_->step_ready)) fail("PCM read outside a step");
         if (t_->pcm_valid) {
             if (!pending_) {
                 pending_ = true;
@@ -120,11 +130,24 @@ public:
         for (int k = 0; k < n; ++k) tick();
     }
 
+    // Before a step: a random gap, or the fixed idle time since the last
+    // step completed.
+    void step_gap()
+    {
+        if (idle >= 0) {
+            while (cycles - done_ < uint64_t(idle)) tick();
+            return;
+        }
+        uint32_t r = rng_() % 100;
+        int n = r < 40 ? 0 : r < 70 ? int(rng_() % 10) + 1 : int(rng_() % 50) + 10;
+        for (int k = 0; k < n; ++k) tick();
+    }
+
     // Starts the next partial and returns its index. Waits for it to
     // complete unless early.
     unsigned step(bool early)
     {
-        gap();
+        step_gap();
         unsigned partial = t_->partial;
         t_->step_valid = 1;
         t_->eval();
@@ -173,10 +196,12 @@ private:
     void capture()
     {
         await_ = false;
+        done_ = cycles;
         uint64_t used = cycles - start_;
-        partial_cycles += used;
-        ++partials;
-        if (used > max_partial) max_partial = used;
+        int kind = t_->dbg_wave;
+        ++kind_count[kind];
+        kind_clocks[kind] += used;
+        if (used > kind_max[kind]) kind_max[kind] = used;
         snap.irq = t_->irq;
         snap.irq_status = t_->dbg_irq_status;
         snap.dry[0] = int16_t(t_->dbg_dry0);
@@ -214,7 +239,7 @@ private:
     std::mt19937 rng_;
     int latency_;
     bool pending_ = false, await_ = false;
-    uint64_t start_ = 0;
+    uint64_t start_ = 0, done_ = 0;
     uint32_t address_ = 0;
     int wait_ = 0;
 };
@@ -236,22 +261,26 @@ int main(int argc, char **argv)
 {
     Verilated::commandArgs(argc, argv);
     if (argc < 4) {
-        std::fprintf(stderr, "usage: %s TRACE PCM.rom REVERB.rom [--seed N] [--latency random|N] [--samples N]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s TRACE PCM.rom REVERB.rom [--seed N] [--latency random|N] [--samples N] "
+                             "[--idle N]\n", argv[0]);
         return 2;
     }
     uint32_t seed = 1;
     int latency = -1;
     uint64_t limit = UINT64_MAX;
+    int idle = -1;
     for (int k = 4; k + 1 < argc; k += 2) {
         std::string opt = argv[k];
         if (opt == "--seed") seed = uint32_t(std::stoul(argv[k + 1]));
         else if (opt == "--latency") latency = std::string(argv[k + 1]) == "random" ? -1 : std::stoi(argv[k + 1]);
         else if (opt == "--samples") limit = std::stoull(argv[k + 1]);
+        else if (opt == "--idle") idle = std::stoi(argv[k + 1]);
     }
     la32_trace::Reader reader(argv[1]);
     auto pcm = la32_trace::load_file(argv[2]);
     auto reverb = la32_trace::load_file(argv[3]);
     Bench bench(pcm, reverb, seed, latency);
+    bench.idle = idle;
     Vla32_tb *t = bench.top();
     // The reference starts from uninitialized envelope and phase memories.
     for (int k = 0; k < 32; ++k) {
@@ -354,11 +383,11 @@ int main(int argc, char **argv)
         std::printf("FAIL sample %" PRIu64 ": %s\n", samples, f.what.c_str());
         return 1;
     }
+    auto mean = [&](int k) { return bench.kind_count[k] ? double(bench.kind_clocks[k]) / double(bench.kind_count[k]) : 0.0; };
     std::printf("PASS %" PRIu64 " samples, %" PRIu64 " outputs, %" PRIu64 " CPU accesses (%" PRIu64
-                " reads), %" PRIu64 " PCM reads (%" PRIu64 " misses), %.1f clocks per partial (max %" PRIu64
-                ")%s\n",
-                samples, outputs, accesses, reads, bench.pcm_reads, bench.pcm_misses,
-                double(bench.partial_cycles) / double(bench.partials), bench.max_partial,
-                debug ? fmt(", %" PRIu64 " partial states", debug).c_str() : "");
+                " reads), %" PRIu64 " PCM reads (%" PRIu64 " misses), step clocks synth %.1f (max %" PRIu64
+                ") PCM %.1f (max %" PRIu64 ")%s\n",
+                samples, outputs, accesses, reads, bench.pcm_reads, bench.pcm_misses, mean(0), bench.kind_max[0],
+                mean(1), bench.kind_max[1], debug ? fmt(", %" PRIu64 " partial states", debug).c_str() : "");
     return 0;
 }

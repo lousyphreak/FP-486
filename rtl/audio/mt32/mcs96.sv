@@ -6,9 +6,13 @@
 // advances the CPU after every LA32 partial, eight LA32 clocks, to
 // (la32_cycles * 375) >> 8 periods; this module computes the same targets.
 // Pulse step for one clock after the LA32 has finished a partial, and do not
-// start the next partial before busy has fallen. A step takes 35 fabric
-// clocks on average with a zero-wait bus, 71 at most in the MT-32 and CM-32L
-// tests; a partial lasts 97.7 clocks at 100 MHz. step is ignored while busy.
+// start the next partial before busy has fallen. busy rises in the clock
+// after step; the first instruction starts in that clock and busy falls in
+// the clock after the last one ends. Afterwards the CPU spends 8 clocks with
+// busy low preparing the next step; a step that arrives earlier waits for it
+// with busy high. With a zero-wait bus a step takes about 10 fabric clocks on
+// average and 38 at most in the MT-32 and CM-32L tests; a partial lasts
+// 78.1 clocks at 80 MHz. A step that arrives while busy is high is held.
 //
 // extint and la32_sh3 may change only while busy is low, except that extint
 // falls in response to the CPU's write to an LA32 register. A rising extint
@@ -27,7 +31,10 @@
 // registers, opcode fetches included, one byte per transfer in the
 // reference's order. bus_valid, bus_write, bus_addr and bus_wdata are
 // registered and hold until bus_ready, which may be asserted in the same
-// clock; read data is taken with bus_ready. Wait states change no result.
+// clock; read data is taken with bus_ready. The operand bytes of an
+// instruction follow its opcode as one burst: after each bus_ready the next
+// address is presented in the following clock with bus_valid still high, so
+// a zero-wait bus delivers a byte per clock. Wait states change no result.
 module mt32_mcs96 #(
     parameter int TIME_BITS = 48
 ) (

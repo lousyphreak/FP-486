@@ -71,6 +71,8 @@ def run(args, seed, directed):
         command += ["--program", str(program)]
     if seed % 4 == 0:
         command += ["--wait", str(seed)]
+    # Steps that arrive before, during and after the CPU's preparation.
+    command += ["--gap", str((0, 3, 16)[seed % 3])]
     result = subprocess.run(command, capture_output=True, text=True)
     return seed, directed, result.returncode, result.stdout
 

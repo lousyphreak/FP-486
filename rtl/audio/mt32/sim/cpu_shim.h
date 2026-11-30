@@ -22,7 +22,8 @@ public:
 
     // Statistics for the test report.
     uint64_t steps = 0, fabric_clocks = 0, busy_clocks = 0, max_step_clocks = 0;
-    uint64_t step_histogram[8] = {};
+    uint16_t max_step_pc = 0;
+    uint64_t step_histogram[10] = {};
 
 protected:
     mt32_t *mt32;
@@ -62,3 +63,6 @@ public:
 // Bus wait states for the co-simulation: none, or a pseudo-random number of
 // clocks before each bus_ready.
 extern unsigned cpu_shim_wait_seed;
+// Idle fabric clocks before each step, standing in for the LA32 partial that
+// precedes it on the board. The CPU prepares the next step during them.
+extern unsigned cpu_shim_gap;

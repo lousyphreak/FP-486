@@ -28,27 +28,38 @@ MUTATIONS = [
     ("envelope target compare", "la32.sv",
      "cmp = sum[25:18] >= r[15:8];", "cmp = sum[25:18] > r[15:8];"),
     ("log-sine mirror of l3", "la32.sv",
-     "ls_addr = l3[10] ? ~l3[9:1] : l3[9:1];", "ls_addr = l3[10] ? l3[9:1] : ~l3[9:1];"),
+     "ls_addr[0] = l3[10] ? ~l3[9:1] : l3[9:1];", "ls_addr[0] = l3[10] ? l3[9:1] : ~l3[9:1];"),
     ("ring modulation shift", "la32.sv",
      "18'(mr6 >>> 13)", "18'(mr6 >>> 12)"),
     ("slope sign extension", "la32.sv",
      "slope_sum[14] ? 8'h00 : 8'hff", "slope_sum[14] ? 8'hff : 8'h00"),
     ("PCM sample bit order", "la32.sv",
-     "reg_1c1[6] ? {s1x[14], s1x[6:0], s1x[13:8]}", "reg_1c1[6] ? {s1x[13], s1x[6:0], s1x[13:8]}"),
+     "reg_1c1[6] ? {s1[14], s1[6:0], s1[13:8]}", "reg_1c1[6] ? {s1[13], s1[6:0], s1[13:8]}"),
     ("w46 tap", "la32.sv",
      "2'd2: bit_in = w[3];", "2'd2: bit_in = w[2];"),
     ("exponent read one clock early", "la32.sv",
-     "Y20: state <= Y21;", "Y20: state <= MIX;"),
+     "Y13: state <= Y14;", "Y13: state <= MIX;"),
     ("PCM range ignored", "la32.sv",
-     "pcm_valid <= pcm_1mib || !wa2[19];", "pcm_valid <= 1'b1;"),
+     "(fetch_now == F_W2 && (pcm_1mib || !wa2[19]))", "(fetch_now == F_W2)"),
     ("CPU writes while busy", "la32_sound.sv",
      "assign bus_ready = idle;", "assign bus_ready = 1'b1;"),
     ("reverb saturation", "mt32_reverb.sv",
      "if (sum > 18'sd32767) acc_n = 16'sd32767;", "if (sum > 18'sd32766) acc_n = 16'sd32766;"),
     ("reverb output step", "mt32_reverb.sv",
-     "if (step == 6'd57) out1 <= accum;", "if (step == 6'd56) out1 <= accum;"),
+     "out1 <= op_a[32:17];", "out1 <= accum;"),
     ("reverb ROM bank", "mt32_reverb.sv",
      "2'd0: bank <= ctrl_data[2:1];", "2'd0: bank <= ctrl_data[1:0];"),
+    ("LA32 look-ahead not restarted by a write", "la32.sv",
+     "wire restart = reg_write && !busy && (reg_address[0] || reg_address[8:6] == 3'b111);",
+     "wire restart = 1'b0;"),
+    ("LA32 commit without a start", "la32.sv",
+     "FINAL: if (go) begin", "FINAL: begin"),
+    ("PCM read before the start", "la32.sv",
+     "wire fetch_begin = state == PW && go && fetch == F_NONE;", "wire fetch_begin = state == PW && fetch == F_NONE;"),
+    ("reverb look-ahead not restarted by a write", "mt32_reverb.sv",
+     "                if (state != CLEAR) state <= V0;\n", ""),
+    ("reverb delay-memory forwarding", "mt32_reverb.sv",
+     "read_b <= write_a && addr_a == addr_b ? data_a : ram_qb;", "read_b <= ram_qb;"),
     ("mix reverb gain", "mt32_mix.sv",
      "rv17 <= 21'(rv) * 21'sd17;", "rv17 <= 21'(rv) * 21'sd16;"),
     ("mix volume divisor", "mt32_mix.sv",
@@ -82,6 +93,9 @@ def run(args, index, mutation):
         if build.returncode != 0:
             return f"{name}: build failed\n{build.stderr[-2000:]}", False
         runs += [(model, "fuzz-reverb", [str(work / "rv" / "Vmt32_reverb"), reverb])
+                 for model, pcm, reverb, case in args.traces if case == "polyphony"]
+        runs += [(model, "random-reverb", [str(work / "rv" / "Vmt32_reverb"),
+                                           str(args.build / "traces" / "random-reverb.rom")])
                  for model, pcm, reverb, case in args.traces if case == "polyphony"]
     for model, case, (binary, *roms) in runs:
         trace = args.build / "traces" / f"{model}-{case}.trace"

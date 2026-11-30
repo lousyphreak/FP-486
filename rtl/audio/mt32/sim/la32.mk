@@ -9,7 +9,7 @@
 #
 # The trace recorder is a copy of the reference with sim/la32_trace.patch on
 # top of sim/reference.patch, in $(BUILD)/la32/src. The traces, with every
-# partial's state, take about 2.7 GB in $(BUILD)/la32/traces.
+# partial's state, take about 3 GB in $(BUILD)/la32/traces.
 LA32_BUILD := $(BUILD)/la32
 LA32_SRC := $(LA32_BUILD)/src
 LA32_RTL := la32_tables.sv la32.sv mt32_reverb.sv mt32_mix.sv la32_sound.sv

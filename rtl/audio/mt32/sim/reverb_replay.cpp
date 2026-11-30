@@ -1,5 +1,7 @@
 // Replays the reverb chip alone: the LA32 samples it received and the CPU
 // control writes from a reference trace, checking both outputs per sample.
+// The time between steps and around writes is random, so the chip sometimes
+// finishes its look-ahead before a step and sometimes not.
 //
 //   Vmt32_reverb TRACE [REVERB.rom]
 //
@@ -10,6 +12,7 @@
 #include "verilated.h"
 #include <cinttypes>
 #include <cstdio>
+#include <random>
 
 int main(int argc, char **argv)
 {
@@ -49,22 +52,27 @@ int main(int argc, char **argv)
     t->eval();
     while (t->busy) tick();
 
+    std::mt19937 rng(1);
+    auto gap = [&] {
+        for (int n = rng() % 3 ? 0 : int(rng() % 12); n > 0; --n) tick();
+    };
     la32_trace::Sample s;
     uint64_t samples = 0, writes = 0;
     while (reader.next(s)) {
         size_t next = 0;
+        t->input4 = uint16_t(s.rv_input[0] * 2);
+        t->input20 = uint16_t(s.rv_input[1] * 2);
         for (unsigned i = 0; i < 32; ++i) {
+            gap();
             t->start = 1;
-            t->input_load = i == 4 || i == 20;
-            t->input_value = uint16_t(s.rv_input[i == 4 ? 0 : 1] * 2);
             tick();
             t->start = 0;
-            t->input_load = 0;
             while (t->busy) tick();
             for (; next < s.accesses.size() && s.accesses[next].partial == i; ++next) {
                 const auto &a = s.accesses[next];
                 unsigned page = a.address >> 7;
                 if (!a.write || (page != 4 && page != 8 && page != 16)) continue;
+                gap();
                 t->ctrl_write = 1;
                 t->ctrl_select = page == 4 ? 0 : page == 8 ? 1 : 2;
                 t->ctrl_data = a.data;

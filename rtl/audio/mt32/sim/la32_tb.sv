@@ -27,7 +27,8 @@ module la32_tb (
     output wire [25:0] dbg_env0, dbg_env1, dbg_phase,
     output wire [17:0] dbg_oo, dbg_prev,
     output wire [7:0]  dbg_w46,
-    output wire [14:0] dbg_w186, dbg_w187, dbg_w188
+    output wire [14:0] dbg_w186, dbg_w187, dbg_w188,
+    output wire        dbg_wave
 );
     la32_sound dut (
         .clk, .reset, .pcm_1mib, .step_valid, .step_ready, .partial,
@@ -44,13 +45,17 @@ module la32_tb (
     assign dbg_rv_input = dut.reverb.in_sample;
     assign dbg_rv_out0 = dut.reverb.out0;
     assign dbg_rv_out1 = dut.reverb.out1;
-    assign dbg_env0 = dut.core.tvv0;
-    assign dbg_env1 = dut.core.tvv1;
-    assign dbg_phase = dut.core.phase;
+    // The state memories after the last committed partial.
+    wire [4:0] last = dut.core.partial - 5'd1;
+    assign dbg_env0 = dut.core.env0[last];
+    assign dbg_env1 = dut.core.env1[last];
+    assign dbg_phase = dut.core.phase_ram[last];
     assign dbg_oo = dut.core.oo;
     assign dbg_prev = dut.core.prev;
     assign dbg_w46 = dut.core.w46;
     assign dbg_w186 = dut.core.w186;
     assign dbg_w187 = dut.core.w187;
     assign dbg_w188 = dut.core.w188;
+    // PCM partial (valid until the next partial's operands load).
+    assign dbg_wave = dut.core.ctrl[7];
 endmodule

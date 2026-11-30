@@ -10,7 +10,14 @@
 // internal_update() at the start of each chunk, at the event times it
 // predicts, and when the program commits an HSO entry or starts a
 // conversion. This module schedules the same chunks, asks the CPU core for
-// one instruction at a time and recomputes the same events. An HSO entry
+// one instruction at a time and recomputes the same events.
+//
+// The update at the start of the next chunk runs as soon as a step ends,
+// while busy is low. Its time is known by then, and the only inputs that
+// can change before the next step, EXTINT edges and received bytes, set
+// request and status bits that the update only ORs into. A step therefore
+// starts its first instruction at once, and a chunk that ends without an
+// event in it ends the step in the clock after its last instruction. An HSO entry
 // that starts a conversion re-enters internal_update() in the reference;
 // such updates step through the CAM slots one at a time, otherwise all slots
 // are evaluated at once.
@@ -35,11 +42,13 @@ module mt32_mcs96_io #(
     input  wire        exec_done,
     input  wire [5:0]  exec_states,
     // Special function registers 00h-17h except 08h, which the core keeps.
+    // The core holds sfr_req until sfr_ack, which answers in the same clock
+    // unless the write first runs internal_update().
     input  wire        sfr_req, sfr_write,
     input  wire [4:0]  sfr_addr,
     input  wire [7:0]  sfr_wdata,
-    output logic       sfr_ack,
-    output logic [7:0] sfr_rdata,
+    output wire        sfr_ack,
+    output wire  [7:0] sfr_rdata,
     output logic [7:0] pending,
     input  wire        irq_ack,
     input  wire [2:0]  irq_level,
@@ -89,7 +98,7 @@ module mt32_mcs96_io #(
     endfunction
 
     typedef enum logic [3:0] {
-        IDLE, CHECK, NEXT, EXECUTE,
+        IDLE, PREPARE, CHECK, NEXT, EXECUTE,
         U_TIMERS, U_TRIGGER, U_SLOT, U_LEVEL_END, U_HOLD, U_CANDIDATES, U_MIN4, U_MIN, U_CHUNK
     } state_t;
     state_t state, update_return;
@@ -98,15 +107,23 @@ module mt32_mcs96_io #(
     // call runs to, total the chunk start, now the current instruction time,
     // elapsed the distance between them. idle_cycles is what total_cycles()
     // returns between clock() calls.
-    logic [TIME_BITS-1:0] target, total_bin, now_bin, idle_cycles;
+    logic [TIME_BITS-1:0] target, target_next, total_bin, now_bin, idle_cycles, chunk_end_bin;
     logic [4:0] target_fraction;
     qtime_t total, now, chunk_end;
     logic [5:0] chunk;
     logic [7:0] elapsed;
     // The next event and whether it falls before the chunk end, which is
-    // what a nonzero bcount means in the reference.
+    // what a nonzero bcount means in the reference. event_ahead is its
+    // distance from the tick of the last update in periods, saturated.
     qtime_t event_time;
     logic event_in_chunk;
+    logic [7:0] event_ahead;
+    // stepping marks a step in progress, step_held a step that arrived while
+    // the update for the next chunk start was still running. prepared says
+    // that update is done: between steps nothing that the reference does at
+    // the start of clock() depends on the extint or serial input, so the
+    // update runs as soon as the previous step ends.
+    logic stepping, step_held, prepared;
     // internal_update() working registers.
     qtime_t update_time;
     logic [15:0] timer1_at, timer2_at;
@@ -130,13 +147,16 @@ module mt32_mcs96_io #(
     logic extint_q;
     // An SFR write that calls internal_update() is acknowledged afterwards.
     logic sfr_pending;
+    wire sfr_updates = sfr_write && ((sfr_addr == 5'h02 && sfr_wdata[3]) ||
+                                     (sfr_addr == 5'h05 && hso_active != 8'hff));
+    assign sfr_ack = sfr_req && state == EXECUTE && (sfr_pending || !sfr_updates);
 
     wire [9:0] knob_value = knob > 10'd1020 ? 10'd1020 : knob;
     wire [15:0] timer1_now = now.q[15:0];
     wire [15:0] timer2_now = now.q[15:0] - timer2_base.q[15:0] - 16'(now.r < timer2_base.r);
 
-    assign busy = state != IDLE || !core_ready;
-    assign cycles = state == IDLE ? idle_cycles : now_bin;
+    assign busy = stepping || step_held || !core_ready;
+    assign cycles = stepping ? now_bin : idle_cycles;
 
     // internal_update() starts with the timer overflow flags.
     typedef struct packed {
@@ -242,6 +262,7 @@ module mt32_mcs96_io #(
     end
 
     logic [7:0] sfr_value;
+    assign sfr_rdata = sfr_value;
     always_comb begin
         case (sfr_addr)
             5'h02: sfr_value = ad_result[7:0];
@@ -267,7 +288,7 @@ module mt32_mcs96_io #(
         logic [7:0] pend, stat;
         logic [5:0] len;
         logic [TIME_BITS-1:0] diff;
-        logic [7:0] spent;
+        logic [7:0] spent, elapsed_next;
         logic found, nested;
         logic [1:0] irq_select;
         offset_t m;
@@ -277,12 +298,18 @@ module mt32_mcs96_io #(
         pend = pending;
         stat = sp_stat;
         exec_start <= 1'b0;
-        sfr_ack <= 1'b0;
         tx_valid <= 1'b0;
+        if (step) step_held <= 1'b1;
 
         if (reset) begin
-            state <= IDLE;
+            state <= PREPARE;
+            stepping <= 1'b0;
+            step_held <= 1'b0;
+            prepared <= 1'b0;
             target <= '0;
+            target_next <= TIME_BITS'(11);
+            chunk_end_bin <= '0;
+            event_ahead <= '0;
             target_fraction <= '0;
             total_bin <= '0;
             now_bin <= '0;
@@ -314,7 +341,6 @@ module mt32_mcs96_io #(
             ioc1 <= 3'b000;
             sbuf <= '0;
             stat = '0;
-            sfr_rdata <= '0;
             port2 <= 8'h01;
             serial_buf <= '0;
             pwm <= '0;
@@ -324,18 +350,46 @@ module mt32_mcs96_io #(
             tx_data <= '0;
         end else begin
             case (state)
-                IDLE: if (step && core_ready) begin
+                // A step starts the chunk that the prepared update belongs
+                // to, and with it the first instruction, which always
+                // precedes the next event.
+                IDLE: if ((step || step_held) && core_ready && prepared) begin
+                    step_held <= 1'b0;
                     // clock((la32_cycles * 375) >> 8) with la32_cycles
                     // advancing by 8: 11 + 23/32 periods per partial.
-                    target <= target + TIME_BITS'(11) + TIME_BITS'(target_fraction >= 5'd9);
+                    target <= target_next;
                     target_fraction <= target_fraction + 5'd23;
-                    state <= CHECK;
+                    target_next <= target_next + TIME_BITS'(11) + TIME_BITS'(target_fraction + 5'd23 >= 5'd9);
+                    if (total_bin < target_next) begin
+                        diff = target_next - total_bin;
+                        len = diff > 33 ? 6'd33 : diff < 4 ? 6'd4 : diff[5:0];
+                        chunk <= len;
+                        chunk_end <= qadd(total, 8'(len));
+                        chunk_end_bin <= total_bin + TIME_BITS'(len);
+                        now_bin <= total_bin;
+                        elapsed <= '0;
+                        event_in_chunk <= event_ahead < 8'(total.r) + 8'(len);
+                        prepared <= 1'b0;
+                        stepping <= 1'b1;
+                        exec_start <= 1'b1;
+                        state <= EXECUTE;
+                    end
                 end
+                // internal_update() at the start of the next chunk.
+                PREPARE: begin
+                    now <= total;
+                    update_time <= total;
+                    update_return <= IDLE;
+                    prepared <= 1'b1;
+                    state <= U_TIMERS;
+                end
+                // A further chunk within the same clock() call.
                 CHECK: if (total_bin < target) begin
                     diff = target - total_bin;
                     len = diff > 33 ? 6'd33 : diff < 4 ? 6'd4 : diff[5:0];
                     chunk <= len;
                     chunk_end <= qadd(total, 8'(len));
+                    chunk_end_bin <= total_bin + TIME_BITS'(len);
                     now <= total;
                     now_bin <= total_bin;
                     elapsed <= '0;
@@ -343,7 +397,8 @@ module mt32_mcs96_io #(
                     update_return <= NEXT;
                     state <= U_TIMERS;
                 end else begin
-                    state <= IDLE;
+                    stepping <= 1'b0;
+                    state <= PREPARE;
                 end
                 // The execute_run() loop: run an instruction while the current
                 // time is before the next event in the chunk (or the chunk end
@@ -357,19 +412,16 @@ module mt32_mcs96_io #(
                     state <= U_TIMERS;
                 end else begin
                     idle_cycles <= now_bin + TIME_BITS'(chunk);
-                    total_bin <= total_bin + TIME_BITS'(chunk);
+                    total_bin <= chunk_end_bin;
                     total <= chunk_end;
                     state <= CHECK;
                 end
                 EXECUTE: begin
                     if (sfr_pending) begin
                         // Return from an internal_update() that an SFR write
-                        // started.
-                        sfr_pending <= 1'b0;
-                        sfr_ack <= 1'b1;
+                        // started; sfr_ack answers now.
+                        if (sfr_req) sfr_pending <= 1'b0;
                     end else if (sfr_req) begin
-                        sfr_ack <= 1'b1;
-                        sfr_rdata <= sfr_value;
                         if (!sfr_write) begin
                             if (sfr_addr == 5'h11) stat &= 8'h80;
                             if (sfr_addr == 5'h16) ios1 <= ios1 & 8'hc0;
@@ -382,7 +434,6 @@ module mt32_mcs96_io #(
                                     update_time <= now;
                                     update_return <= EXECUTE;
                                     sfr_pending <= 1'b1;
-                                    sfr_ack <= 1'b0;
                                     state <= U_TIMERS;
                                 end
                             end
@@ -400,7 +451,6 @@ module mt32_mcs96_io #(
                                     update_time <= now;
                                     update_return <= EXECUTE;
                                     sfr_pending <= 1'b1;
-                                    sfr_ack <= 1'b0;
                                     state <= U_TIMERS;
                                 end else begin
                                     ios0[7:6] <= 2'b11;
@@ -423,10 +473,24 @@ module mt32_mcs96_io #(
                     end
                     if (exec_done) begin
                         spent = 8'(exec_states) * 8'd3;
+                        elapsed_next = elapsed + spent;
                         now <= qadd(now, spent);
                         now_bin <= now_bin + TIME_BITS'(spent);
-                        elapsed <= elapsed + spent;
-                        state <= NEXT;
+                        elapsed <= elapsed_next;
+                        // Without an event in the chunk, the next instruction
+                        // or the chunk end follows directly.
+                        if (event_in_chunk) state <= NEXT;
+                        else if (elapsed_next < 8'(chunk)) exec_start <= 1'b1;
+                        else begin
+                            idle_cycles <= now_bin + TIME_BITS'(spent) + TIME_BITS'(chunk);
+                            total_bin <= chunk_end_bin;
+                            total <= chunk_end;
+                            if (chunk_end_bin < target) state <= CHECK;
+                            else begin
+                                stepping <= 1'b0;
+                                state <= PREPARE;
+                            end
+                        end
                     end
                 end
                 // internal_update(update_time). The instruction time now is
@@ -523,6 +587,7 @@ module mt32_mcs96_io #(
                 U_MIN: begin
                     m = min_offset(min_offset(partial_min[0], partial_min[1]), partial_min[2]);
                     event_time <= '{q: update_time.q + QB'(m.ticks), r: m.r};
+                    event_ahead <= m.ticks >= 18'd3 ? 8'hff : 8'(m.ticks[1:0]) * 8'd24 + 8'(m.r);
                     state <= U_CHUNK;
                 end
                 U_CHUNK: begin

@@ -7,6 +7,7 @@
 //   --compare REF    run REF with the same arguments and --emit, and compare
 //                    its trace with this run's, record by record
 //   --wait SEED      (co-simulation) pseudo-random bus wait states
+//   --gap N          (co-simulation) idle clocks before each step, default 16
 //   --la32-ram2 FILE initial contents of the LA32's ram2, which Nuked-MT32
 //                    leaves uninitialized (see cpu_ram2_probe.cpp)
 //
@@ -162,7 +163,7 @@ std::FILE *trace_stdout()
 int main(int argc, char **argv)
 {
     if (argc < 7) {
-        std::fprintf(stderr, "usage: %s MODEL CONTROL PCM REVERB EVENTS OUT [--emit | --compare REF] [--wait SEED]\n",
+        std::fprintf(stderr, "usage: %s MODEL CONTROL PCM REVERB EVENTS OUT [--emit | --compare REF] [--wait SEED] [--gap N]\n",
                      argv[0]);
         return 2;
     }
@@ -176,6 +177,7 @@ int main(int argc, char **argv)
         else if (arg == "--la32-ram2" && i + 1 < argc) ram2_path = argv[++i];
 #ifdef CPU_COSIM
         else if (arg == "--wait" && i + 1 < argc) cpu_shim_wait_seed = unsigned(std::strtoul(argv[++i], nullptr, 0));
+        else if (arg == "--gap" && i + 1 < argc) cpu_shim_gap = unsigned(std::strtoul(argv[++i], nullptr, 0));
 #endif
         else {
             std::fprintf(stderr, "unknown option %s\n", arg.c_str());

@@ -2,7 +2,7 @@
 // co-simulation shim. It covers the instructions, addressing modes and
 // peripheral paths that the MT-32 firmware does not reach.
 //
-//   fuzz SEED STEPS [--emit | --compare REF] [--wait SEED] [--program FILE]
+//   fuzz SEED STEPS [--emit | --compare REF] [--wait SEED] [--gap N] [--program FILE]
 //
 // --program replaces the random RAM contents by an image loaded at 0000h
 // (cpu_fuzz.py generates directed peripheral programs this way).
@@ -246,6 +246,7 @@ int main(int argc, char **argv)
         else if (arg == "--program" && i + 1 < argc) program = argv[++i];
 #ifdef CPU_COSIM
         else if (arg == "--wait" && i + 1 < argc) cpu_shim_wait_seed = unsigned(std::strtoul(argv[++i], nullptr, 0));
+        else if (arg == "--gap" && i + 1 < argc) cpu_shim_gap = unsigned(std::strtoul(argv[++i], nullptr, 0));
 #endif
         else {
             std::fprintf(stderr, "unknown option %s\n", arg.c_str());
