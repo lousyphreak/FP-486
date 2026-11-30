@@ -46,7 +46,7 @@ def main():
     for name, control, pcm, reverb in args.la32:
         image = args.build / f"{name}.pack"
         model = pack_la32(name, control, pcm, reverb, image)
-        board = "mt32" if model == LA32_MODELS["mt32"][0] else "cm32l"
+        board = {LA32_MODELS["mt32"][0]: "mt32", LA32_MODELS["mt32old"][0]: "mt32old"}.get(model, "cm32l")
         for case in args.la32_case or ["note", "polyphony", "reverb"]:
             frames, models, messages = la32_scenarios.SCENARIOS[case]
             if board not in models:

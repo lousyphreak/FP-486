@@ -1,6 +1,8 @@
-// Second-generation MT-32 family board: the 8098, its 32 KiB RAM, the gate
-// array (ROM banking, LCD interface, buttons), the LA32, the reverb chip and
-// the output mix. ROMs live in the synth window in DDR3 and reach the board
+// MT-32 family board: the 8098, its 32 KiB RAM, the gate array (ROM
+// banking, LCD interface, buttons), the LA32, the reverb chip and the output
+// mix. gen1 selects the first-generation MT-32, whose C8095 runs the same
+// memory map on a 16-bit bus; only the LA32 decode and the output stage
+// differ (see la32_sound and mt32_mix). The 8098 core runs it unchanged. ROMs live in the synth window in DDR3 and reach the board
 // through one read port: PCM ROM at 0x000000 (512 KiB, or 1 MiB with
 // pcm_1mib), control ROM at 0x300000 (128 KiB, or 64 KiB mirrored when
 // rom_128k is low) and the reverb ROM at 0x320000, which the host copies into
@@ -19,6 +21,8 @@ module mt32 #(
 ) (
     input  wire         clk, reset,
     input  wire         rom_128k, pcm_1mib,
+    // First-generation MT-32 board (1.0x firmware), see la32_sound.
+    input  wire         gen1,
     output wire         rom_valid,
     output wire [21:0]  rom_addr,
     input  wire         rom_ready,
@@ -97,7 +101,7 @@ module mt32 #(
     wire [19:0] pcm_address;
     wire sound_bus_valid = cpu_bus_valid && sound_page;
     la32_sound #(.REVERB_ROM_INIT(REVERB_ROM_INIT)) sound (
-        .clk, .reset(reset || clearing), .pcm_1mib,
+        .clk, .reset(reset || clearing), .pcm_1mib, .gen1,
         .step_valid(step_state == LA32_START), .step_ready(la32_step_ready), .partial,
         .bus_valid(sound_bus_valid), .bus_write(cpu_bus_write), .bus_address(cpu_bus_addr),
         .bus_wdata(cpu_bus_wdata), .bus_ready(sound_bus_ready), .bus_rdata(sound_bus_rdata),

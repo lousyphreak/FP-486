@@ -1,6 +1,6 @@
 // Runs one Roland synth at a time from the ROM window at E000000 in DDR3: the
-// SC-55 (Mk I, Mk II, ST) or a second-generation MT-32 family module (MT-32
-// with firmware 2.0x, CM-32L or LAPC-I, CM-32LN). Both share the window, the
+// SC-55 (Mk I, Mk II, ST) or an MT-32 family module (MT-32 with firmware 1.0x
+// or 2.0x, CM-32L or LAPC-I, CM-32LN). Both share the window, the
 // ROM caches, the DDR3 port and the audio output, so selecting one stops the
 // other and switching families means uploading the other image. The host
 // uploads a packed image through the I/O ports while stopped, then sets RUN.
@@ -15,7 +15,7 @@
 // "FP486ROM" and the model number.
 //
 // Models: 0 SC-55 Mk I, 1 SC-55 Mk II, 2 SC-55 ST, 4 MT-32 (firmware 2.0x),
-// 5 CM-32L and LAPC-I, 6 CM-32LN.
+// 5 CM-32L and LAPC-I, 6 CM-32LN, 7 first-generation MT-32 (firmware 1.0x).
 //
 // I/O registers, 32 bits wide at 530h:
 //   530h  read  ID, "SYNT"
@@ -71,7 +71,7 @@ module synth_host #(
                               RUNNING, STOPPING} state_t;
     state_t state = STOPPED;
     logic run = 1'b0, refused = 1'b0, header_bad = 1'b0;
-    // The MT-32 family uses models 4 to 6.
+    // The MT-32 family uses models 4 to 7.
     assign la32 = model[2];
     logic [21:2] address;
     logic info;
@@ -119,9 +119,10 @@ module synth_host #(
     );
     mt32 #(.CLOCK_HZ(CLOCK_HZ)) la32_synth (
         .clk, .reset(core_reset || !la32),
-        // The MT-32 has a 128 KiB control ROM and 512 KiB of PCM; the
-        // CM-32L, LAPC-I and CM-32LN have 64 KiB and 1 MiB.
-        .rom_128k(model == 3'd4), .pcm_1mib(model != 3'd4),
+        // The MT-32 2.0x has a 128 KiB control ROM and 512 KiB of PCM; the
+        // CM-32L, LAPC-I and CM-32LN have 64 KiB and 1 MiB; the MT-32 1.0x
+        // has 64 KiB and 512 KiB on the first-generation board.
+        .rom_128k(model == 3'd4), .pcm_1mib(model == 3'd5 || model == 3'd6), .gen1(model == 3'd7),
         .rom_valid(la32_rom_valid), .rom_addr(la32_rom_addr), .rom_ready(rom_ready && la32), .rom_data,
         .rom_load(load_valid && la32), .rom_load_address(load_addr), .rom_load_data(load_data),
         .midi_valid(core_midi_valid && la32), .midi_data, .midi_ready(la32_midi_ready),
@@ -307,8 +308,8 @@ module synth_host #(
                             io_rdata <= {22'b0, status};
                             if (io_we && io_sel[0]) begin
                                 run <= io_wdata[0];
-                                // Models 3 and 7 do not exist and select the SC-55 ST and CM-32LN.
-                                if (stopped) model <= io_wdata[3:1] == 3'd3 ? 3'd2 : io_wdata[3:1] == 3'd7 ? 3'd6 : io_wdata[3:1];
+                                // Model 3 does not exist and selects the SC-55 ST.
+                                if (stopped) model <= io_wdata[3:1] == 3'd3 ? 3'd2 : io_wdata[3:1];
                                 if (io_wdata[7]) begin
                                     refused <= 1'b0;
                                     header_bad <= 1'b0;

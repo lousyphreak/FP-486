@@ -1,6 +1,6 @@
 /* SYNTH.EXE: loads a packed Roland synth image into the FP-486 board's synth
  * host and starts it. One synth runs at a time: an SC-55 (Mk I, Mk II, ST) or
- * an MT-32 family module (MT-32 with firmware 2.0x, CM-32L or LAPC-I,
+ * an MT-32 family module (MT-32 with firmware 1.0x or 2.0x, CM-32L or LAPC-I,
  * CM-32LN). Loading one stops the other.
  *
  *   SYNTH file [/L:n] [/NV]   upload, verify and start
@@ -79,7 +79,7 @@ void in_block(unsigned port, void *buffer, unsigned count);
 static unsigned char buffer[CHUNK], check[CHUNK];
 static const char *models[] = {
     "SC-55 Mk I", "SC-55 Mk II", "SC-55 ST", "unknown model",
-    "MT-32", "CM-32L / LAPC-I", "CM-32LN", "unknown model"
+    "MT-32 (2.0x)", "CM-32L / LAPC-I", "CM-32LN", "MT-32 (1.0x)"
 };
 
 static void write32(unsigned port, unsigned long value)

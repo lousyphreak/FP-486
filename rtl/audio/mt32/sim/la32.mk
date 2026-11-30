@@ -1,7 +1,7 @@
 # LA32, reverb chip and output mix replays against the reference.
 #
 #   make la32-test       record traces of every scenario (and of the fuzz
-#                        cases in sim/la32_test.py) on both ROM sets, replay
+#                        cases in sim/la32_test.py) on every ROM set, replay
 #                        them on la32_sound with random PCM latency and on
 #                        the reverb chip alone, and check the output mix
 #   make la32-lint       Verilator lint of the sound chips
@@ -9,14 +9,16 @@
 #
 # The trace recorder is a copy of the reference with sim/la32_trace.patch on
 # top of sim/reference.patch, in $(BUILD)/la32/src. The traces, with every
-# partial's state, take about 3 GB in $(BUILD)/la32/traces.
+# partial's state, take about 5 GB in $(BUILD)/la32/traces. Both targets
+# record them afresh and delete them when they pass; set LA32_KEEP_TRACES=1
+# to keep them, and a failing run keeps them for inspection.
 LA32_BUILD := $(BUILD)/la32
 LA32_SRC := $(LA32_BUILD)/src
 LA32_RTL := la32_tables.sv la32.sv mt32_reverb.sv mt32_mix.sv la32_sound.sv
-LA32_ROMS := --rom mt32 "$(MT32_CONTROL)" "$(MT32_PCM)" "$(MT32_REVERB)" \
-             --rom cm32l "$(CM32L_CONTROL)" "$(CM32L_PCM)" "$(CM32L_REVERB)"
+LA32_ROMS = $(ROM_ARGS)
 VERILATOR ?= verilator
 LA32_SEED ?= 1
+LA32_KEEP_TRACES ?=
 
 .PHONY: la32-test la32-lint la32-mutate la32-record
 
@@ -64,6 +66,10 @@ la32-test: la32-lint la32-record $(LA32_BUILD)/sound/Vla32_tb $(LA32_BUILD)/reve
 	$(LA32_BUILD)/mix/Vmt32_mix
 	$(PYTHON) sim/la32_test.py replay --build "$(LA32_BUILD)" --seed $(LA32_SEED) $(LA32_ROMS) \
 	    $(if $(CASE),--case $(CASE))
+	$(LA32_CLEAN_TRACES)
 
 la32-mutate: la32-record
 	$(PYTHON) sim/la32_mutate.py --build "$(LA32_BUILD)" $(LA32_ROMS)
+	$(LA32_CLEAN_TRACES)
+
+LA32_CLEAN_TRACES = $(if $(LA32_KEEP_TRACES),,rm -rf "$(LA32_BUILD)/traces")

@@ -159,7 +159,7 @@ int main(int argc, char **argv)
     CHECK(ddr == image, "DDR3 window differs from the image after upload");
 
     // An image for another model is refused at the header check.
-    static const unsigned other[7] = {1, 2, 0, 0, 5, 6, 4};
+    static const unsigned other[8] = {1, 2, 0, 0, 5, 6, 7, 4};
     const unsigned wrong = other[model];
     io(true, CONTROL, 1 | wrong << 1);
     for (uint64_t start = now; io(false, CONTROL) & 1;)

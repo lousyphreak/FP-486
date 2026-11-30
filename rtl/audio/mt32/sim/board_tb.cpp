@@ -29,7 +29,7 @@ static std::vector<uint8_t> load(const char *path)
 int main(int argc, char **argv)
 {
     if (argc < 7) {
-        std::fprintf(stderr, "usage: board_tb mt32|cm32l CONTROL PCM REVERB EVENTS OUT [fast|slow]\n");
+        std::fprintf(stderr, "usage: board_tb mt32|cm32l|mt32old CONTROL PCM REVERB EVENTS OUT [fast|slow]\n");
         return 2;
     }
     const std::string model = argv[1];
@@ -51,6 +51,7 @@ int main(int argc, char **argv)
     Vmt32 t;
     std::mt19937_64 rng(11);
     t.rom_128k = model == "mt32";
+    t.gen1 = model == "mt32old";
     t.pcm_1mib = pcm.size() == 0x100000;
     t.reset = 1;
     t.midi_valid = 0;

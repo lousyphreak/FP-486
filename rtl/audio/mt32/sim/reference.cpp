@@ -2,8 +2,9 @@
 //
 //   reference MODEL CONTROL.rom PCM.rom REVERB.rom EVENTS.txt OUT.pcm
 //
-// MODEL is mt32 (second generation, 128 KiB control ROM) or cm32l (CM-32L
-// and LAPC-I, 64 KiB control ROM mirrored into the 128 KiB space). EVENTS
+// MODEL is mt32 (second generation, 128 KiB control ROM), cm32l (CM-32L,
+// LAPC-I and CM-32LN, 64 KiB control ROM mirrored into the 128 KiB space) or
+// mt32old (first-generation MT-32 with 1.0x firmware, 64 KiB mirrored). EVENTS
 // starts with the frame and warm-up counts, then one "frame hexbyte" line
 // per MIDI byte. Frame numbers count 32 kHz output samples after the
 // warm-up, so warm-up bytes have negative frames. OUT receives the captured
@@ -27,7 +28,7 @@ static std::vector<uint8_t> load(const char *path)
 int main(int argc, char **argv)
 {
     if (argc != 7) {
-        std::fprintf(stderr, "usage: reference mt32|cm32l CONTROL.rom PCM.rom REVERB.rom EVENTS.txt OUT.pcm\n");
+        std::fprintf(stderr, "usage: reference mt32|cm32l|mt32old CONTROL.rom PCM.rom REVERB.rom EVENTS.txt OUT.pcm\n");
         return 2;
     }
     const std::string model = argv[1];
@@ -35,13 +36,14 @@ int main(int argc, char **argv)
     static mt32_t mt32;
     if (model == "mt32" && control.size() == 0x20000) {
         std::memcpy(mt32.rom, control.data(), 0x20000);
-    } else if (model == "cm32l" && control.size() == 0x10000) {
+    } else if ((model == "cm32l" || model == "mt32old") && control.size() == 0x10000) {
         // The 64 KiB ROM leaves the top bank address line unconnected.
         std::memcpy(mt32.rom, control.data(), 0x10000);
         std::memcpy(mt32.rom + 0x10000, control.data(), 0x10000);
     } else {
         throw std::runtime_error("control ROM size does not match the model");
     }
+    mt32.gen1 = model == "mt32old";
     if (pcm.size() != 0x80000 && pcm.size() != 0x100000) throw std::runtime_error("PCM ROM must be 512 KiB or 1 MiB");
     std::memcpy(mt32.pcm, pcm.data(), pcm.size());
     mt32.pcm_size = uint32_t(pcm.size());

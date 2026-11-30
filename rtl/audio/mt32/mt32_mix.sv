@@ -3,6 +3,10 @@
 // truncation. Sequential: 121 clocks per sample.
 //   left  = clamp((expand(ch2) + expand(ch3) + reverb1 * 17 / 25) * (255 - pwm) / 255)
 //   right = clamp((expand(ch6) + expand(ch7) + reverb0 * 17 / 25) * (255 - pwm) / 255)
+// On the first-generation board (gen1) every DAC input, the reverb output
+// included, is shifted left by one bit without the wrap of bit 14 into
+// bit 0, and the PWM drives no VCA (the firmware sets the master volume
+// digitally), so the volume factor is 255/255.
 module mt32_mix (
     input  wire        clk, reset,
     input  wire        start,
@@ -10,6 +14,7 @@ module mt32_mix (
     input  wire signed [15:0] dry [4],
     input  wire signed [15:0] reverb0, reverb1,
     input  wire [7:0]  pwm,
+    input  wire        gen1,
     output logic       valid,
     output logic signed [15:0] left, right
 );
@@ -27,9 +32,9 @@ module mt32_mix (
     logic [16:0] magnitude;
     logic signed [18:0] total;
 
-    // output_expand in the reference.
+    // output_expand in the reference; bit 0 is 0 on the first generation.
     function automatic logic signed [15:0] expand(input logic signed [15:0] s);
-        return {s[15], s[13:0], s[14]};
+        return {s[15], s[13:0], s[14] && !gen1};
     endfunction
 
     wire signed [15:0] rv = channel ? rv0 : rv1;
@@ -52,8 +57,8 @@ module mt32_mix (
             case (state)
                 IDLE: if (start) begin
                     {d0, d1, d2, d3} <= {dry[0], dry[1], dry[2], dry[3]};
-                    {rv0, rv1} <= {reverb0, reverb1};
-                    vol <= 8'd255 - pwm;
+                    {rv0, rv1} <= gen1 ? {expand(reverb0), expand(reverb1)} : {reverb0, reverb1};
+                    vol <= gen1 ? 8'd255 : 8'd255 - pwm;
                     channel <= 1'b0;
                     state <= PRODUCT;
                 end

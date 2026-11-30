@@ -2,7 +2,12 @@
 """Pack Roland synth ROMs into the 4 MiB image that SYNTH.EXE uploads.
 
   synth_pack.py sc55 ROM_DIRECTORY OUT
-  synth_pack.py mt32|cm32l|lapc|cm32ln CONTROL.rom PCM.rom REVERB.rom OUT
+  synth_pack.py MODEL CONTROL.rom PCM.rom REVERB.rom OUT
+
+MODEL is mt32 (MT-32 with firmware 2.0x), mt32old (MT-32 with firmware
+1.0x, the interleaved 64 KiB image of its two control ROMs), cm32l, lapc,
+cm64 (CM-32L, LAPC-I and the CM-64's LA part, CM-32L control ROM), or
+cm32ln, lapcn, cm500 (CM-32LN control ROM).
 
 The SC-55 image uses the layout in rtl/audio/sc55/README.md. The MT-32
 family image holds the PCM ROM at 0, the control ROM at 300000h and the
@@ -23,6 +28,10 @@ LA32_MODELS = {
     "cm32l": (5, 0x10000, 0x100000),
     "lapc": (5, 0x10000, 0x100000),
     "cm32ln": (6, 0x10000, 0x100000),
+    "lapcn": (6, 0x10000, 0x100000),
+    "cm500": (6, 0x10000, 0x100000),
+    "cm64": (5, 0x10000, 0x100000),
+    "mt32old": (7, 0x10000, 0x80000),
 }
 
 

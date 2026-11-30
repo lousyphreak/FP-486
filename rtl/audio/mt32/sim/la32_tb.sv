@@ -1,7 +1,7 @@
 // Replay wrapper: la32_sound plus read-only views of internal state that the
 // reference trace also records.
 module la32_tb (
-    input  wire        clk, reset, pcm_1mib,
+    input  wire        clk, reset, pcm_1mib, gen1,
     input  wire        step_valid,
     output wire        step_ready,
     output wire [4:0]  partial,
@@ -31,7 +31,7 @@ module la32_tb (
     output wire        dbg_wave
 );
     la32_sound dut (
-        .clk, .reset, .pcm_1mib, .step_valid, .step_ready, .partial,
+        .clk, .reset, .pcm_1mib, .gen1, .step_valid, .step_ready, .partial,
         .bus_valid, .bus_write, .bus_address, .bus_wdata, .bus_ready, .bus_rdata,
         .irq, .sh3, .pwm, .pcm_valid, .pcm_address, .pcm_ready, .pcm_data,
         .rom_load, .rom_load_address, .rom_load_data,

@@ -22,11 +22,16 @@
 // sh3 is the LA32 sample phase input of the CPU (la32_sh3 in the reference):
 // low from the step of partial 16, high from the step of partial 0 once a
 // sample has completed.
+//
+// gen1 selects the first-generation MT-32 board. Its C8095 has a 16-bit bus
+// with the LA32 on the low byte lane and the LA32's A0 on the CPU's A1, so
+// LA32 register n sits at 0x0C00 + 2n and odd addresses do nothing. It feeds
+// the reverb chip the LA32 output without the DAC bit shift (see mt32_mix).
 module la32_sound #(
     parameter string REVERB_ROM_INIT = ""
 ) (
     input  wire        clk, reset,
-    input  wire        pcm_1mib,
+    input  wire        pcm_1mib, gen1,
     input  wire        step_valid,
     output wire        step_ready,
     output wire [4:0]  partial,
@@ -71,7 +76,9 @@ module la32_sound #(
     wire [8:0] rv_page = bus_address[15:7];
     wire rv_select = rv_page == 9'd4 || rv_page == 9'd8 || rv_page == 9'd16;
     wire [1:0] rv_reg = rv_page == 9'd4 ? 2'd0 : rv_page == 9'd8 ? 2'd1 : 2'd2;
-    assign bus_rdata = la32_select && bus_address[8:6] != 3'b111 ? irq_status : 8'hff;
+    wire [8:0] la32_address = gen1 ? bus_address[9:1] : bus_address[8:0];
+    wire la32_lane = !gen1 || !bus_address[0];
+    assign bus_rdata = la32_select && la32_lane && la32_address[8:6] != 3'b111 ? irq_status : 8'hff;
 
     // output_expand in the reference.
     function automatic logic signed [15:0] expand(input logic signed [15:0] s);
@@ -80,21 +87,22 @@ module la32_sound #(
 
     la32 core (
         .clk, .reset, .pcm_1mib, .start(step), .busy(la32_busy), .partial,
-        .reg_write(access && bus_write && la32_select), .reg_address(bus_address[8:0]),
+        .reg_write(access && bus_write && la32_select && la32_lane), .reg_address(la32_address),
         .reg_wdata(bus_wdata), .irq, .irq_status,
         .pcm_valid, .pcm_address, .pcm_ready, .pcm_data, .dry
     );
 
     mt32_reverb #(.ROM_INIT(REVERB_ROM_INIT)) reverb (
         .clk, .reset, .rom_load, .rom_load_address, .rom_load_data,
-        .start(step), .input4(expand(dry[2])), .input20(expand(dry[0])), .busy(rv_busy),
+        .start(step), .input4(gen1 ? dry[2] : expand(dry[2])), .input20(gen1 ? dry[0] : expand(dry[0])),
+        .busy(rv_busy),
         .ctrl_write(access && bus_write && rv_select), .ctrl_select(rv_reg), .ctrl_data(bus_wdata),
         .out0(rv_out0), .out1(rv_out1)
     );
 
     mt32_mix mix (
         .clk, .reset, .start(step && partial == 5'd0 && have_sample), .dry(mix_dry),
-        .reverb0(rv_out0), .reverb1(rv_out1), .pwm,
+        .reverb0(rv_out0), .reverb1(rv_out1), .pwm, .gen1,
         .valid(sample_valid), .left(sample_left), .right(sample_right)
     );
 

@@ -1,5 +1,5 @@
 diff --git a/la32.cpp b/la32.cpp
-index cfd2f1c..9dc3d82 100644
+index cfd2f1c..bf34b3e 100644
 --- a/la32.cpp
 +++ b/la32.cpp
 @@ -174,6 +174,8 @@ la32_t::la32_t(mt32_t *_mt32) : mt32(_mt32)
@@ -11,7 +11,29 @@ index cfd2f1c..9dc3d82 100644
      int_status = 0;
      w46 = 0;
      int_state = false;
-@@ -652,8 +654,8 @@ void la32_t::clock(uint32_t samples)
+@@ -301,6 +303,21 @@ static int16_t output_expand(int16_t sample) {
+     return (sample & 0x8000) | ((sample << 1) & 0x7ffe) | ((sample >> 14) & 1);
+ }
+ 
++// The first generation shifts every DAC input left by one bit without the
++// wrap of bit 14 into bit 0, and feeds the reverb chip the LA32 output as
++// is (as Munt's DACInputMode_GENERATION1 models it).
++static int16_t output_expand_gen1(int16_t sample) {
++    return (sample & 0x8000) | ((sample << 1) & 0x7ffe);
++}
++
++int16_t la32_t::reverb_feed(int16_t sample) {
++    return mt32->gen1 ? sample : output_expand(sample);
++}
++
++int16_t la32_t::dac_input(int16_t sample) {
++    return mt32->gen1 ? output_expand_gen1(sample) : output_expand(sample);
++}
++
+ void la32_t::clock(uint32_t samples)
+ {
+     uint64_t cycles = la32_cycles + 256 * samples;
+@@ -652,8 +669,8 @@ void la32_t::clock(uint32_t samples)
                              wa2 |= 0x80000;
                      }
  
@@ -22,7 +44,7 @@ index cfd2f1c..9dc3d82 100644
  
                      uint32_t s1d = 0;
  
-@@ -679,8 +681,8 @@ void la32_t::clock(uint32_t samples)
+@@ -679,8 +696,8 @@ void la32_t::clock(uint32_t samples)
                      if (!zero1 && (sign_flip ^ sign1))
                          w1 = ~w1;
  
@@ -33,6 +55,50 @@ index cfd2f1c..9dc3d82 100644
  
                      uint32_t s2d = 0;
  
+@@ -1177,9 +1194,9 @@ void la32_t::clock(uint32_t samples)
+             la32_cycles += 8;
+ 
+             if (i == 4) {
+-                mt32->rv2->set_input(output_expand(accum[oddeven ^ 1][6]));
++                mt32->rv2->set_input(reverb_feed(accum[oddeven ^ 1][6]));
+             } else if (i == 20) {
+-                mt32->rv2->set_input(output_expand(accum[oddeven ^ 1][2]));
++                mt32->rv2->set_input(reverb_feed(accum[oddeven ^ 1][2]));
+             }
+             mt32->rv2->clock(8);
+ 
+@@ -1204,10 +1221,15 @@ void la32_t::clock(uint32_t samples)
+         int16_t reverb[2];
+         mt32->rv2->get_samples(reverb);
+ 
+-        int32_t s_l = output_expand(accum[oddeven^1][2]) + output_expand(accum[oddeven^1][3]) + reverb[1] * 17 / 25;
+-        int32_t s_r = output_expand(accum[oddeven^1][6]) + output_expand(accum[oddeven^1][7]) + reverb[0] * 17 / 25;
++        // The first generation's reverb output also passes the DAC shift.
++        int16_t rv_l = mt32->gen1 ? output_expand_gen1(reverb[1]) : reverb[1];
++        int16_t rv_r = mt32->gen1 ? output_expand_gen1(reverb[0]) : reverb[0];
++        int32_t s_l = dac_input(accum[oddeven^1][2]) + dac_input(accum[oddeven^1][3]) + rv_l * 17 / 25;
++        int32_t s_r = dac_input(accum[oddeven^1][6]) + dac_input(accum[oddeven^1][7]) + rv_r * 17 / 25;
+ 
+-        int32_t vol = 255 - mt32->mcu->pwm_value();
++        // The first generation sets the master volume digitally; only the
++        // second generation's PWM output drives a VCA.
++        int32_t vol = mt32->gen1 ? 255 : 255 - mt32->mcu->pwm_value();
+ 
+         s_l = s_l * vol / 255;
+         s_r = s_r * vol / 255;
+diff --git a/la32.h b/la32.h
+index 6273222..c2e7b0f 100644
+--- a/la32.h
++++ b/la32.h
+@@ -61,6 +61,8 @@ public:
+ 
+     void write(uint16_t address, uint8_t data);
+     uint8_t read(uint16_t address);
++    int16_t reverb_feed(int16_t sample);
++    int16_t dac_input(int16_t sample);
+     void clock(uint32_t samples);
+ 
+ };
 diff --git a/mame/emu.h b/mame/emu.h
 index a9d8fdc..df89237 100644
 --- a/mame/emu.h
@@ -46,11 +112,38 @@ index a9d8fdc..df89237 100644
  
  typedef uint8_t u8;
  typedef uint16_t u16;
+diff --git a/mt32.cpp b/mt32.cpp
+index e9f20c6..88e1467 100644
+--- a/mt32.cpp
++++ b/mt32.cpp
+@@ -74,6 +74,10 @@ uint8_t mt32_t::cpu_read(uint16_t address)
+     }
+     else if (addr_hi >= 0x18 && addr_hi < 0x20)
+     {
++        // The first generation's 16-bit bus has the LA32 on the low byte
++        // lane, with its A0 on the CPU's A1.
++        if (gen1)
++            return (address & 1) ? 0xff : la32->read((address >> 1) & 0x1ff);
+         return la32->read(address & 0x1ff);
+     }
+     else if (addr_hi == 7)
+@@ -135,7 +139,10 @@ void mt32_t::cpu_write(uint16_t address, uint8_t data)
+     else if (addr_hi >= 0x18 && addr_hi < 0x20)
+     {
+         //printf("la32 write: %x %x\n", address & 0x1ff, data);
+-        la32->write(address & 0x1ff, data);
++        if (!gen1)
++            la32->write(address & 0x1ff, data);
++        else if ((address & 1) == 0)
++            la32->write((address >> 1) & 0x1ff, data);
+     }
+     else
+     {
 diff --git a/mt32.h b/mt32.h
-index e4b927c..0c9c863 100644
+index e4b927c..5679d17 100644
 --- a/mt32.h
 +++ b/mt32.h
-@@ -106,7 +106,9 @@ public:
+@@ -106,7 +106,11 @@ public:
      int32_t knob;
  
      uint8_t rom[0x20000];
@@ -58,6 +151,8 @@ index e4b927c..0c9c863 100644
 +    // 512 KiB on the MT-32, 1 MiB on the CM-32L and LAPC-I.
 +    uint8_t pcm[0x100000];
 +    uint32_t pcm_size = 0x80000;
++    // First-generation MT-32 board: C8095 with a 16-bit bus, 1.0x firmware.
++    bool gen1 = false;
      uint8_t rvrom[0x8000];
  
      uint32_t lcd_buffer[lcd_h][lcd_w];

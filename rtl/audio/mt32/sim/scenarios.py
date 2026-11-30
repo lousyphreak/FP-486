@@ -25,22 +25,22 @@ def sysex(address, data):
 
 # name: (frames, models, messages as (frame, bytes))
 SCENARIOS = {
-    "boot": (SAMPLE_RATE, ("mt32", "cm32l"), []),
-    "note": (3 * SAMPLE_RATE, ("mt32", "cm32l"), [
+    "boot": (SAMPLE_RATE, ("mt32", "cm32l", "mt32old"), []),
+    "note": (3 * SAMPLE_RATE, ("mt32", "cm32l", "mt32old"), [
         (0, (0xc1, 0)), (10000, (0x91, 60, 100)), (60000, (0x81, 60, 64)),
     ]),
-    "drums": (2 * SAMPLE_RATE, ("mt32", "cm32l"), [
+    "drums": (2 * SAMPLE_RATE, ("mt32", "cm32l", "mt32old"), [
         (1000, (0x99, 36, 110)), (8000, (0x99, 38, 100)), (16000, (0x99, 42, 90)),
         (24000, (0x99, 49, 110)), (40000, (0x89, 36, 0, 38, 0, 42, 0, 49, 0)),
     ]),
-    "polyphony": (3 * SAMPLE_RATE, ("mt32", "cm32l"), [
+    "polyphony": (3 * SAMPLE_RATE, ("mt32", "cm32l", "mt32old"), [
         *[(500 * part, (0x91 + part, 48 + 3 * part, 100, 52 + 3 * part, 100, 55 + 3 * part, 100,
                         60 + 3 * part, 100)) for part in range(8)],
         (64000, tuple(byte for part in range(8)
                       for byte in (0x81 + part, 48 + 3 * part, 0, 52 + 3 * part, 0,
                                    55 + 3 * part, 0, 60 + 3 * part, 0))),
     ]),
-    "reverb": (3 * SAMPLE_RATE, ("mt32", "cm32l"), [
+    "reverb": (3 * SAMPLE_RATE, ("mt32", "cm32l", "mt32old"), [
         (0, sysex((0x10, 0x00, 0x01), (2, 7, 7))), (6000, (0xc2, 24)),
         (10000, (0x92, 72, 120)), (14000, (0x82, 72, 64)),
     ]),

@@ -2,7 +2,7 @@
 # Nuked-MT32. Included by the Makefile.
 #
 #   make cpu-lint     Verilator lint of the CPU
-#   make cpu-test     MT-32 and CM-32L ROMs, all scenarios: traces and PCM
+#   make cpu-test     every ROM set, all scenarios: traces and PCM
 #   make cpu-fuzz     random and directed programs against MAME's core
 #   make cpu-mutate   deliberately broken CPUs must fail the test
 VERILATOR ?= verilator
@@ -54,8 +54,7 @@ $(eval $(call cpu_cosim_rule,$(CPU_BUILD)/cosim,.))
 
 cpu-cosim: $(CPU_BUILD)/cosim/Vmt32_mcs96
 
-CPU_ROM_ARGS = --rom mt32 "$(MT32_CONTROL)" "$(MT32_PCM)" "$(MT32_REVERB)" \
-               --rom cm32l "$(CM32L_CONTROL)" "$(CM32L_PCM)" "$(CM32L_REVERB)"
+CPU_ROM_ARGS = $(ROM_ARGS)
 
 CPU_TEST_DEPS = $(CPU_BUILD)/cpu_ref $(BUILD)/reference/reference
 CPU_TEST_ARGS = --jobs $(CPU_JOBS) --tracer $(CPU_BUILD)/cpu_ref \

@@ -8,7 +8,7 @@
  
  static uint32_t powrom[512] = {
      0, 6, 11, 17, 22, 28, 33, 39, 45, 50, 56, 61, 67, 73, 78, 84,
-@@ -182,6 +183,8 @@
+@@ -184,6 +185,8 @@ la32_t::la32_t(mt32_t *_mt32) : mt32(_mt32)
      w188 = 0;
  
      memset(accum, 0, sizeof(accum));
@@ -17,7 +17,7 @@
      oddeven = 0;
  
      mem[0] = mem[1] = 0;
-@@ -317,6 +320,7 @@
+@@ -334,6 +337,7 @@ void la32_t::clock(uint32_t samples)
          for (uint32_t i = 0; i < 32; i++)
          {
              bool sync_cpu = false;
@@ -25,7 +25,7 @@
  
              // FIXME:
              bool w49 = false;
-@@ -1097,6 +1101,7 @@
+@@ -1114,6 +1118,7 @@ void la32_t::clock(uint32_t samples)
                          prev = oo;
                  }
  
@@ -33,17 +33,17 @@
                  if (!(ring && (i & 1) == 0))
                  {
                      int32_t ot1 = mul(oo, pan1);
-@@ -1177,12 +1182,31 @@
+@@ -1194,12 +1199,31 @@ void la32_t::clock(uint32_t samples)
              la32_cycles += 8;
  
              if (i == 4) {
--                mt32->rv2->set_input(output_expand(accum[oddeven ^ 1][6]));
-+                int16_t rv_in = la32_trace::reverb_input(output_expand(accum[oddeven ^ 1][6]));
+-                mt32->rv2->set_input(reverb_feed(accum[oddeven ^ 1][6]));
++                int16_t rv_in = la32_trace::reverb_input(reverb_feed(accum[oddeven ^ 1][6]));
 +                mt32->rv2->set_input(rv_in);
 +                la32_trace::rv_input[0] = int16_t(rv_in >> 1);
              } else if (i == 20) {
--                mt32->rv2->set_input(output_expand(accum[oddeven ^ 1][2]));
-+                int16_t rv_in = la32_trace::reverb_input(output_expand(accum[oddeven ^ 1][2]));
+-                mt32->rv2->set_input(reverb_feed(accum[oddeven ^ 1][2]));
++                int16_t rv_in = la32_trace::reverb_input(reverb_feed(accum[oddeven ^ 1][2]));
 +                mt32->rv2->set_input(rv_in);
 +                la32_trace::rv_input[1] = int16_t(rv_in >> 1);
              }
@@ -67,7 +67,7 @@
              //if (i == 15 || i == 31 || sync_cpu)
              {
                  mt32->mcu->clock((la32_cycles * 375) >> 8);
-@@ -1221,6 +1245,7 @@
+@@ -1243,6 +1267,7 @@ void la32_t::clock(uint32_t samples)
          else if (s_r > 32767)
              s_r = 32767;
  
@@ -85,18 +85,23 @@
  
  mt32_t::mt32_t()
  {
-@@ -74,7 +75,9 @@
-     }
-     else if (addr_hi >= 0x18 && addr_hi < 0x20)
+@@ -76,9 +77,13 @@ uint8_t mt32_t::cpu_read(uint16_t address)
      {
+         // The first generation's 16-bit bus has the LA32 on the low byte
+         // lane, with its A0 on the CPU's A1.
++        uint8_t v;
+         if (gen1)
+-            return (address & 1) ? 0xff : la32->read((address >> 1) & 0x1ff);
 -        return la32->read(address & 0x1ff);
-+        uint8_t v = la32->read(address & 0x1ff);
++            v = (address & 1) ? 0xff : la32->read((address >> 1) & 0x1ff);
++        else
++            v = la32->read(address & 0x1ff);
 +        la32_trace::access('R', address, v);
 +        return v;
      }
      else if (addr_hi == 7)
      {
-@@ -123,6 +126,8 @@
+@@ -127,6 +132,8 @@ uint8_t mt32_t::cpu_read(uint16_t address)
  void mt32_t::cpu_write(uint16_t address, uint8_t data)
  {
      uint32_t addr_hi = (address >> 7) & 0x1ff;
@@ -105,7 +110,7 @@
      if (addr_hi >= 0x100 && addr_hi < 0x180)
      {
          if (reg_bank & 0x10)
-@@ -158,7 +163,7 @@
+@@ -165,7 +172,7 @@ void mt32_t::cpu_write(uint16_t address, uint8_t data)
                  if (ga_lcd_queue_cnt < 20)
                  {
                      ga_lcd_queue[ga_lcd_queue_cnt++] = data;

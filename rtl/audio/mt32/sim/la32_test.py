@@ -112,7 +112,8 @@ def replay(args):
             label = f"PCM latency {latency}" + (f", {idle} idle clocks" if idle else "")
             jobs.append((f"{model} {name} la32_sound, {label}",
                          [sound, trace, pcm, reverb, "--seed", str(args.seed), "--latency", latency,
-                          *(["--idle", idle] if idle else [])], None))
+                          *(["--idle", idle] if idle else []), *(["--gen1", "1"] if model == "mt32old" else [])],
+                         None))
         jobs.append((f"{model} {name} reverb, ROM load port", [reverb_port, trace, reverb], None))
         jobs.append((f"{model} {name} reverb, ROM_INIT", [reverb_hex, trace.resolve()], hexdir))
 

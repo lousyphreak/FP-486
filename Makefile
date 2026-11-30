@@ -140,7 +140,9 @@ SC55_CASES ?= gm-note polyphony
 LA32_ROMS ?= mt32 firmware/roland/mt32/ctrl_mt32_2_04.rom firmware/roland/mt32/pcm_mt32.rom \
 	firmware/roland/mt32/chip-dumps/r15179857.ic13.bin \
 	cm32l firmware/roland/cm32l/ctrl_cm32l_1_00.rom firmware/roland/cm32l/pcm_cm32l.rom \
-	firmware/roland/cm32l/chip-dumps/r15179917.ic19.bin
+	firmware/roland/cm32l/chip-dumps/r15179917.ic19.bin \
+	mt32old firmware/roland/mt32/ctrl_mt32_1_07.rom firmware/roland/mt32/pcm_mt32.rom \
+	firmware/roland/mt32/chip-dumps/r15179857.ic13.bin
 SYNTH_HOST_TB_RTL := rtl/board/memory_map_pkg.sv $(SC55_RTL) $(MT32_RTL) rtl/audio/synth_rom_cache.sv \
 	rtl/audio/synth_host.sv rtl/audio/sim/synth_host_tb.sv
 
@@ -148,7 +150,7 @@ synth-test: build/synth-host-tb/Vsynth_host_tb
 	$(MAKE) -C rtl/audio/mt32 reference
 	python3 rtl/audio/sim/synth_host_test.py $< build/synth-host-tb/run $(foreach rom,$(SC55_ROMS),--rom $(rom)) \
 	    $(foreach case,$(SC55_CASES),--case $(case)) --reference rtl/audio/mt32/.build/reference/reference \
-	    $(foreach i,1 5,--la32 $(wordlist $(i),$(shell expr $(i) + 3),$(LA32_ROMS))) --latency typ --latency 200
+	    $(foreach i,1 5 9,--la32 $(wordlist $(i),$(shell expr $(i) + 3),$(LA32_ROMS))) --latency typ --latency 200
 
 build/synth-host-tb/Vsynth_host_tb: $(SYNTH_HOST_TB_RTL) rtl/audio/sim/synth_host_tb.cpp rtl/audio/sc55/sim/sim_inputs.h
 	mkdir -p $(@D)

@@ -2,7 +2,9 @@
 // requires exact equality of every recorded output.
 //
 //   Vla32_tb TRACE PCM.rom REVERB.rom [--seed N] [--latency random|CLOCKS]
-//            [--samples N] [--idle CLOCKS]
+//            [--samples N] [--idle CLOCKS] [--gen1 1]
+//
+// --gen1 1 replays a first-generation MT-32 trace (la32_sound's gen1).
 //
 // Between two steps the bench waits a random time (often none, sometimes
 // long enough for the chips to compute the next partial ahead), or with
@@ -52,13 +54,14 @@ struct Failure {
 
 class Bench {
 public:
-    Bench(const std::vector<uint8_t> &pcm, const std::vector<uint8_t> &reverb, uint32_t seed, int latency)
+    Bench(const std::vector<uint8_t> &pcm, const std::vector<uint8_t> &reverb, uint32_t seed, int latency, bool gen1)
         : pcm_(pcm), rng_(seed), latency_(latency)
     {
         t_ = new Vla32_tb;
         t_->clk = 0;
         t_->reset = 1;
         t_->pcm_1mib = pcm.size() > 0x80000;
+        t_->gen1 = gen1;
         t_->step_valid = 0;
         t_->bus_valid = 0;
         t_->pcm_ready = 0;
@@ -262,24 +265,26 @@ int main(int argc, char **argv)
     Verilated::commandArgs(argc, argv);
     if (argc < 4) {
         std::fprintf(stderr, "usage: %s TRACE PCM.rom REVERB.rom [--seed N] [--latency random|N] [--samples N] "
-                             "[--idle N]\n", argv[0]);
+                             "[--idle N] [--gen1 1]\n", argv[0]);
         return 2;
     }
     uint32_t seed = 1;
     int latency = -1;
     uint64_t limit = UINT64_MAX;
     int idle = -1;
+    bool gen1 = false;
     for (int k = 4; k + 1 < argc; k += 2) {
         std::string opt = argv[k];
         if (opt == "--seed") seed = uint32_t(std::stoul(argv[k + 1]));
         else if (opt == "--latency") latency = std::string(argv[k + 1]) == "random" ? -1 : std::stoi(argv[k + 1]);
         else if (opt == "--samples") limit = std::stoull(argv[k + 1]);
         else if (opt == "--idle") idle = std::stoi(argv[k + 1]);
+        else if (opt == "--gen1") gen1 = std::stoi(argv[k + 1]) != 0;
     }
     la32_trace::Reader reader(argv[1]);
     auto pcm = la32_trace::load_file(argv[2]);
     auto reverb = la32_trace::load_file(argv[3]);
-    Bench bench(pcm, reverb, seed, latency);
+    Bench bench(pcm, reverb, seed, latency, gen1);
     bench.idle = idle;
     Vla32_tb *t = bench.top();
     // The reference starts from uninitialized envelope and phase memories.

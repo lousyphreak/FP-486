@@ -205,12 +205,13 @@ int main(int argc, char **argv)
     static mt32_t mt32;
     if (model == "mt32" && control.size() == 0x20000) {
         std::memcpy(mt32.rom, control.data(), 0x20000);
-    } else if (model == "cm32l" && control.size() == 0x10000) {
+    } else if ((model == "cm32l" || model == "mt32old") && control.size() == 0x10000) {
         std::memcpy(mt32.rom, control.data(), 0x10000);
         std::memcpy(mt32.rom + 0x10000, control.data(), 0x10000);
     } else {
         throw std::runtime_error("control ROM size does not match the model");
     }
+    mt32.gen1 = model == "mt32old";
     if (pcm.size() != 0x80000 && pcm.size() != 0x100000) throw std::runtime_error("PCM ROM must be 512 KiB or 1 MiB");
     std::memcpy(mt32.pcm, pcm.data(), pcm.size());
     mt32.pcm_size = uint32_t(pcm.size());
