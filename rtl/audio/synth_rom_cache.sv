@@ -1,11 +1,12 @@
-// Serves the SC-55's ROM port from two block RAM caches over the 4 MiB ROM
-// window in DDR3. Wave reads below 0x300000 and program reads above it each
-// use a 16 KiB two-way cache of 16-byte lines, one DDR3 read per line. Each
-// way is 512 words of 144 bits: the line, its tag and a valid bit, so a way
-// fills two 512 x 72 RAMB36 tiles. A hit answers two clocks after the
-// request appears. A miss reads its line, fills the least recently used way
-// and answers the clock after the line arrives.
-module sc55_rom_cache (
+// Serves the active synth's ROM port from two block RAM caches over the 4 MiB
+// window in DDR3. Reads below 0x300000 (SC-55 wave ROMs, MT-32 family PCM)
+// and reads above it (SC-55 programs, MT-32 family control ROM) each use a
+// 16 KiB two-way cache of 16-byte lines, one DDR3 read per line. Each way is
+// 512 words of 144 bits: the line, its tag and a valid bit, so a way fills
+// two 512 x 72 RAMB36 tiles. A hit answers two clocks after the request
+// appears. A miss reads its line, fills the least recently used way and
+// answers the clock after the line arrives.
+module synth_rom_cache (
     input  wire         clk, reset,
     // Invalidates every line. busy stays high until all sets are cleared.
     input  wire         clear,

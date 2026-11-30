@@ -1,14 +1,29 @@
-// Runs the SC-55 from the ROM window at E000000 in DDR3. The host uploads the
-// packed ROM image through the I/O ports while the SC-55 is stopped, then sets
-// RUN. The start sequence clears the ROM caches, copies the H8 and, for Mk II
-// and ST, the sub-CPU on-chip ROM images from the window into the core, and
-// releases reset. MIDI bytes reach the SC-55 only while it runs.
+// Runs one Roland synth at a time from the ROM window at E000000 in DDR3: the
+// SC-55 (Mk I, Mk II, ST) or a second-generation MT-32 family module (MT-32
+// with firmware 2.0x, CM-32L or LAPC-I, CM-32LN). Both share the window, the
+// ROM caches, the DDR3 port and the audio output, so selecting one stops the
+// other and switching families means uploading the other image. The host
+// uploads a packed image through the I/O ports while stopped, then sets RUN.
+// The start sequence clears the ROM caches, checks the image's header against
+// the selected model, copies the on-chip ROM images (SC-55) or the reverb ROM
+// (MT-32 family) from the window into the core, and releases its reset. MIDI
+// bytes reach the synth only while it runs.
+//
+// Window layouts. SC-55: wave ROMs from 0, H8 on-chip ROM at 300000h, sub-CPU
+// ROM at 308000h, program ROM at 340000h. MT-32 family: PCM ROM from 0,
+// control ROM at 300000h, reverb ROM at 320000h. Both: the last 16 bytes hold
+// "FP486ROM" and the model number.
+//
+// Models: 0 SC-55 Mk I, 1 SC-55 Mk II, 2 SC-55 ST, 4 MT-32 (firmware 2.0x),
+// 5 CM-32L and LAPC-I, 6 CM-32LN.
 //
 // I/O registers, 32 bits wide at 530h:
-//   530h  read  ID, "SC55"
-//   534h  read  STATUS: 0 RUN, 2:1 model, 3 running, 4 loading, 5 H8 fault,
-//               6 sub-CPU fault, 7 write refused while not stopped
-//         write CONTROL: 0 RUN, 2:1 model (0 Mk I, 1 Mk II, 2 ST), 7 clears bit 7
+//   530h  read  ID, "SYNT"
+//   534h  read  STATUS: 0 RUN, 3:1 model, 4 running, 5 loading, 6 write
+//               refused while not stopped, 7 start refused because the image
+//               header does not match the model, 8 CPU fault (H8 or 8098),
+//               9 SC-55 sub-CPU fault
+//         write CONTROL: 0 RUN, 3:1 model, 7 clears bits 6 and 7
 //   538h  ADDRESS: byte offset in the window for DATA, bits 21:2. With bit 31
 //               set, DATA reads the information words below instead.
 //   53Ch  DATA: each access moves ADDRESS on by four bytes. Writes use the
@@ -16,8 +31,9 @@
 //               return the window contents. Both work only while stopped.
 // Information words at ADDRESS 80000000h + 4n:
 //   0 window base address, 1 H8 fault PC, 2 sub-CPU fault PC,
-//   3 skipped synthesis frames, 4 MIDI bytes refused while running, 5 version
-module sc55_host #(
+//   3 skipped SC-55 synthesis frames, 4 MIDI bytes refused while running,
+//   5 version, 6 MT-32 partials started late
+module synth_host #(
     parameter int CLOCK_HZ = 100_000_000
 ) (
     input  wire         clk, reset,
@@ -37,22 +53,30 @@ module sc55_host #(
     input  wire [127:0] ddr_rdata,
     output wire         pcm_valid,
     output wire signed [15:0] pcm_left, pcm_right,
-    output logic [1:0]  model,
+    output logic [2:0]  model,
     output wire [4:0]   voice_slots,
+    output wire         la32,
     output wire         running
 );
     import memory_map_pkg::SC55_ROM_BASE;
-    localparam logic [31:0] ID = 32'h35354353;
-    localparam logic [31:0] VERSION = 32'd1;
-    localparam logic [21:4] H8_IMAGE_LINE = 18'h30000;    // 300000h
-    localparam logic [21:4] SUB_IMAGE_LINE = 18'h30800;   // 308000h
+    localparam logic [31:0] ID = 32'h544e5953;
+    localparam logic [31:0] VERSION = 32'd2;
+    localparam logic [21:4] H8_IMAGE_LINE = 18'h30000;      // 300000h
+    localparam logic [21:4] SUB_IMAGE_LINE = 18'h30800;     // 308000h
+    localparam logic [21:4] REVERB_IMAGE_LINE = 18'h32000;  // 320000h
+    localparam logic [21:4] HEADER_LINE = 18'h3ffff;        // 3FFFF0h
+    localparam logic [63:0] HEADER_MAGIC = "MOR684PF";      // "FP486ROM", first byte lowest
 
-    typedef enum logic [2:0] {STOPPED, FLUSH, CLEAR, LOAD_READ, LOAD_WAIT, LOAD_BYTES, RUNNING, STOPPING} state_t;
+    typedef enum logic [3:0] {STOPPED, FLUSH, CLEAR, HEADER_READ, HEADER_WAIT, LOAD_READ, LOAD_WAIT, LOAD_BYTES,
+                              RUNNING, STOPPING} state_t;
     state_t state = STOPPED;
-    logic run = 1'b0, refused = 1'b0;
+    logic run = 1'b0, refused = 1'b0, header_bad = 1'b0;
+    // The MT-32 family uses models 4 to 6.
+    assign la32 = model[2];
     logic [21:2] address;
     logic info;
     logic [15:0] missed_frames = '0, refused_midi = '0;
+    wire [15:0] late_partials;
 
     // DDR3 requests are answered in order. Count those still outstanding.
     logic [3:0] outstanding = '0;
@@ -67,33 +91,55 @@ module sc55_host #(
     logic [15:0] buffer_mask;
     logic [127:0] buffer_data;
 
-    // Core.
+    // Cores. Only the selected one leaves reset.
     logic core_reset = 1'b1;
     logic load_valid = 1'b0, load_sub;
     logic [14:0] load_addr;
     logic [7:0] load_data;
-    wire rom_valid, rom_ready, core_midi_ready, frame_missed, h8_fault, sub_fault;
-    wire [21:0] rom_addr;
+    wire rom_valid, rom_ready, frame_missed, h8_fault, sub_fault, la32_halted;
+    wire sc55_rom_valid, sc55_midi_ready, sc55_pcm_valid;
+    wire la32_rom_valid, la32_midi_ready, la32_pcm_valid;
+    wire [21:0] rom_addr, sc55_rom_addr, la32_rom_addr;
     wire [31:0] rom_data;
     wire [12:0] sub_fault_pc;
     wire [23:0] h8_fault_pc;
+    wire signed [15:0] sc55_left, sc55_right, la32_left, la32_right;
     wire core_midi_valid = midi_valid && state == RUNNING;
-    sc55 #(.CLOCK_HZ(CLOCK_HZ)) synth (
-        .clk, .reset(core_reset), .model_select(model),
-        .midi_valid(core_midi_valid), .midi_data, .midi_ready(core_midi_ready),
-        .irom_load_valid(load_valid), .irom_load_sub(load_sub), .irom_load_addr(load_addr),
+    wire core_midi_ready = la32 ? la32_midi_ready : sc55_midi_ready;
+    sc55 #(.CLOCK_HZ(CLOCK_HZ)) sc55_synth (
+        .clk, .reset(core_reset || la32), .model_select(model[1:0]),
+        .midi_valid(core_midi_valid && !la32), .midi_data, .midi_ready(sc55_midi_ready),
+        .irom_load_valid(load_valid && !la32), .irom_load_sub(load_sub), .irom_load_addr(load_addr),
         .irom_load_data(load_data),
-        .rom_valid, .rom_addr, .rom_ready, .rom_data,
-        .pcm_valid, .pcm_ready(1'b1), .pcm_left, .pcm_right, .dac_left(), .dac_right(),
+        .rom_valid(sc55_rom_valid), .rom_addr(sc55_rom_addr), .rom_ready(rom_ready && !la32), .rom_data,
+        .pcm_valid(sc55_pcm_valid), .pcm_ready(1'b1), .pcm_left(sc55_left), .pcm_right(sc55_right),
+        .dac_left(), .dac_right(),
         .gp_write(), .gp_addr(), .gp_data(), .voice_slots, .frame_missed,
         .fault(h8_fault), .sub_fault, .sub_fault_pc, .fault_pc(h8_fault_pc)
     );
+    mt32 #(.CLOCK_HZ(CLOCK_HZ)) la32_synth (
+        .clk, .reset(core_reset || !la32),
+        // The MT-32 has a 128 KiB control ROM and 512 KiB of PCM; the
+        // CM-32L, LAPC-I and CM-32LN have 64 KiB and 1 MiB.
+        .rom_128k(model == 3'd4), .pcm_1mib(model != 3'd4),
+        .rom_valid(la32_rom_valid), .rom_addr(la32_rom_addr), .rom_ready(rom_ready && la32), .rom_data,
+        .rom_load(load_valid && la32), .rom_load_address(load_addr), .rom_load_data(load_data),
+        .midi_valid(core_midi_valid && la32), .midi_data, .midi_ready(la32_midi_ready),
+        .sample_valid(la32_pcm_valid), .sample_left(la32_left), .sample_right(la32_right),
+        .sample_start(), .halted(la32_halted), .late_partials
+    );
+    assign rom_valid = la32 ? la32_rom_valid : sc55_rom_valid;
+    assign rom_addr = la32 ? la32_rom_addr : sc55_rom_addr;
+    assign pcm_valid = la32 ? la32_pcm_valid : sc55_pcm_valid;
+    assign pcm_left = la32 ? la32_left : sc55_left;
+    assign pcm_right = la32 ? la32_right : sc55_right;
+    wire cpu_fault = la32 ? la32_halted : h8_fault;
     assign running = state == RUNNING;
 
     logic clear_cache = 1'b0;
     wire cache_busy, fill_stb;
     wire [21:4] fill_line;
-    sc55_rom_cache cache (
+    synth_rom_cache cache (
         .clk, .reset, .clear(clear_cache), .busy(cache_busy),
         .rom_valid, .rom_addr, .rom_ready, .rom_data,
         .fill_stb, .fill_line, .fill_stall(ddr_stall),
@@ -133,20 +179,26 @@ module sc55_host #(
             3'd3: info_word = {16'b0, missed_frames};
             3'd4: info_word = {16'b0, refused_midi};
             3'd5: info_word = VERSION;
+            3'd6: info_word = {16'b0, late_partials};
             default: info_word = '0;
         endcase
     end
-    wire [7:0] status = {refused, sub_fault, h8_fault, state != STOPPED && state != RUNNING,
-                         state == RUNNING, model, run};
+    wire [9:0] status = {sub_fault && !la32, cpu_fault, header_bad, refused,
+                         state != STOPPED && state != RUNNING, state == RUNNING, model, run};
     // Line buffer flushes start from the I/O sequencer and the start sequence.
     wire flush_needed = buffer_valid;
 
-    // Load sequence.
-    logic [11:0] load_line;   // 2048 H8 lines then 256 sub-CPU lines
+    // Load sequence: 2048 H8 lines then, on Mk II and ST, 256 sub-CPU lines;
+    // or 2048 reverb ROM lines.
+    logic [11:0] load_line;
     logic [3:0] load_byte;
     logic [127:0] load_buffer;
-    wire load_last_line = load_line == (model == 0 ? 12'd2047 : 12'd2303);
+    wire load_last_line = load_line == (model == 0 || la32 ? 12'd2047 : 12'd2303);
     wire load_in_sub = load_line[11];
+    wire [21:4] load_source = la32 ? REVERB_IMAGE_LINE + 18'(load_line[10:0]) :
+                              load_in_sub ? SUB_IMAGE_LINE + 18'(load_line[7:0]) : H8_IMAGE_LINE + 18'(load_line[10:0]);
+    // The header names the model in the byte after the magic.
+    wire header_match = ddr_rdata[63:0] == HEADER_MAGIC && ddr_rdata[71:64] == 8'(model);
 
     always_ff @(posedge clk) begin
         load_valid <= 1'b0;
@@ -160,6 +212,7 @@ module sc55_host #(
             run <= 1'b0;
             model <= '0;
             refused <= 1'b0;
+            header_bad <= 1'b0;
             core_reset <= 1'b1;
             own_stb <= 1'b0;
             buffer_valid <= 1'b0;
@@ -185,13 +238,28 @@ module sc55_host #(
                     own_line <= buffer_line;
                     buffer_valid <= 1'b0;
                 end
-                CLEAR: if (!clear_cache && !cache_busy) state <= LOAD_READ;
+                CLEAR: if (!clear_cache && !cache_busy) state <= HEADER_READ;
+                HEADER_READ: begin
+                    own_stb <= 1'b1;
+                    own_we <= 1'b0;
+                    own_line <= HEADER_LINE;
+                    state <= HEADER_WAIT;
+                end
+                HEADER_WAIT: if (ddr_ack) begin
+                    if (header_match) begin
+                        state <= LOAD_READ;
+                    end else begin
+                        header_bad <= 1'b1;
+                        run <= 1'b0;
+                        state <= STOPPED;
+                    end
+                end
                 LOAD_READ: if (!run) begin
                     state <= STOPPING;
                 end else begin
                     own_stb <= 1'b1;
                     own_we <= 1'b0;
-                    own_line <= load_in_sub ? SUB_IMAGE_LINE + 18'(load_line[7:0]) : H8_IMAGE_LINE + 18'(load_line[10:0]);
+                    own_line <= load_source;
                     state <= LOAD_WAIT;
                 end
                 LOAD_WAIT: if (ddr_ack) begin
@@ -236,11 +304,15 @@ module sc55_host #(
                             io_ack <= 1'b1;
                         end
                         2'd1: begin
-                            io_rdata <= {24'b0, status};
+                            io_rdata <= {22'b0, status};
                             if (io_we && io_sel[0]) begin
                                 run <= io_wdata[0];
-                                if (stopped) model <= io_wdata[2:1] == 2'd3 ? 2'd2 : io_wdata[2:1];
-                                if (io_wdata[7]) refused <= 1'b0;
+                                // Models 3 and 7 do not exist and select the SC-55 ST and CM-32LN.
+                                if (stopped) model <= io_wdata[3:1] == 3'd3 ? 3'd2 : io_wdata[3:1] == 3'd7 ? 3'd6 : io_wdata[3:1];
+                                if (io_wdata[7]) begin
+                                    refused <= 1'b0;
+                                    header_bad <= 1'b0;
+                                end
                             end
                             io_ack <= 1'b1;
                         end

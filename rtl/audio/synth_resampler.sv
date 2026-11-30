@@ -1,20 +1,22 @@
-// Converts the SC-55's output (64 kHz on Mk I, 48 MHz / (25 * (slots + 2))
-// on Mk II and ST) to one stereo sample per request from the 48 kHz HDMI
-// side. Both rates come from the board crystal, so the step between output
-// positions is an exact fraction of input samples: 4/3 on Mk I and
-// 40 / (slots + 2) otherwise. Each output is a 64-tap windowed-sinc
-// interpolation between 128 stored filter phases, with the weights linearly
-// interpolated between neighbouring phases. Unit gain is 2^17.
+// Converts the active synth's output to one stereo sample per request from
+// the 48 kHz HDMI side: the SC-55 at 64 kHz on Mk I or 48 MHz / (25 * (slots
+// + 2)) on Mk II and ST, or the LA32 at 32 kHz. All rates come from the board
+// crystal, so the step between output positions is an exact fraction of input
+// samples: 4/3 on Mk I, 40 / (slots + 2) on Mk II and ST, and 2/3 on the LA32.
+// Each output is a 64-tap windowed-sinc interpolation between 128 stored
+// filter phases, with the weights linearly interpolated between neighbouring
+// phases. The SC-55 table cuts off at 21 kHz for a 64 kHz input and the LA32
+// table at 15 kHz. Unit gain is 2^17.
 //
 // Output n + num/den reads inputs n - 31 to n + 32 from a 128-sample history.
 // The read position trails the newest input by about 48 samples, 0.75 ms.
 // If it drifts outside the safe window, it restarts there and slips counts it.
-module sc55_resampler #(
-    parameter COEFFICIENT_FILE = "sc55_resampler.mem"
+module synth_resampler #(
+    parameter COEFFICIENT_FILE = "synth_resampler.mem"
 ) (
     input  wire         clk, reset,
     input  wire         active,
-    input  wire         gp4,
+    input  wire         gp4, la32,
     input  wire [4:0]   voice_slots,
     input  wire         in_valid,
     input  wire signed [15:0] in_left, in_right,
@@ -26,8 +28,9 @@ module sc55_resampler #(
     localparam int TAPS = 64;
     localparam logic [15:0] TARGET = 16'd48;
 
-    // Filter weights, 128 phases of 64 taps, filling four RAMB36 tiles.
-    (* rom_style = "block" *) logic [17:0] weights [0:8191];
+    // Filter weights, two tables of 128 phases of 64 taps, filling eight
+    // RAMB36 tiles.
+    (* rom_style = "block" *) logic [17:0] weights [0:16383];
     initial $readmemh(COEFFICIENT_FILE, weights);
 
     // Step per output and the phase scale num * 2^17 / den.
@@ -41,11 +44,13 @@ module sc55_resampler #(
         assign quotients[d] = d < 2 ? 6'd0 : 6'(40 / d);
         assign remainders[d] = d < 2 ? 6'd0 : 6'(40 % d);
     end
+    logic weight_table;
     always_ff @(posedge clk) begin
-        den <= gp4 ? slot_den : 6'd3;
-        step_int <= gp4 ? quotients[slot_den] : 6'd1;
-        step_frac <= gp4 ? remainders[slot_den] : 6'd1;
-        reciprocal <= gp4 ? reciprocals[slot_den] : 17'(131072 / 3 + 1);
+        weight_table <= la32;
+        den <= gp4 && !la32 ? slot_den : 6'd3;
+        step_int <= la32 ? 6'd0 : gp4 ? quotients[slot_den] : 6'd1;
+        step_frac <= la32 ? 6'd2 : gp4 ? remainders[slot_den] : 6'd1;
+        reciprocal <= gp4 && !la32 ? reciprocals[slot_den] : 17'(131072 / 3 + 1);
     end
 
     // Input history.
@@ -87,8 +92,8 @@ module sc55_resampler #(
     logic signed [41:0] sum_left, sum_right;
     logic zero_b;
 
-    wire [12:0] address_a = {phase, tap[5:0]};
-    wire [12:0] address_b = last_phase ? {7'd0, tap[5:0] - 6'd1} : {phase + 7'd1, tap[5:0]};
+    wire [13:0] address_a = {weight_table, phase, tap[5:0]};
+    wire [13:0] address_b = last_phase ? {weight_table, 7'd0, tap[5:0] - 6'd1} : {weight_table, phase + 7'd1, tap[5:0]};
 
     function automatic logic signed [15:0] saturate(input logic signed [41:0] value);
         logic signed [41:0] rounded = (value + 42'sd65536) >>> 17;

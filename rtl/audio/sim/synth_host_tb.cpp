@@ -4,7 +4,7 @@
 // plays a MIDI fixture and writes PCM and GP captures for the Python checks.
 // Every word the ROM caches return is compared with the image. The run
 // fails on a skipped synthesis frame, a refused MIDI byte or a CPU fault.
-#include "Vsc55_host_tb.h"
+#include "Vsynth_host_tb.h"
 #include "sim_inputs.h"
 #include <cinttypes>
 #include <cstdint>
@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-static Vsc55_host_tb t;
+static Vsynth_host_tb t;
 static std::mt19937_64 rng(5);
 static uint64_t now = 0;
 static int errors = 0;
@@ -102,6 +102,7 @@ static uint32_t word_at(const std::vector<uint8_t> &m, uint32_t a)
     return m[a] | m[a + 1] << 8 | m[a + 2] << 16 | uint32_t(m[a + 3]) << 24;
 }
 enum { ID = 0, CONTROL = 1, ADDRESS = 2, DATA = 3 };
+enum { RUNNING = 0x10, LOADING = 0x20, REFUSED = 0x40, HEADER = 0x80, FAULTS = 0x300 };
 static uint32_t info(int index)
 {
     io(true, ADDRESS, 0x80000000u + 4 * index);
@@ -126,8 +127,8 @@ int main(int argc, char **argv)
     for (int i = 0; i < 8; ++i) tick();
     t.reset = 0;
     for (int i = 0; i < 600; ++i) tick();   // cache clear
-    CHECK(io(false, ID) == 0x35354353, "ID");
-    CHECK((io(false, CONTROL) & 0xff) == 0, "status after reset");
+    CHECK(io(false, ID) == 0x544e5953, "ID");
+    CHECK((io(false, CONTROL) & 0x3ff) == 0, "status after reset");
     io(true, CONTROL, model << 1);
 
     // Upload: dword writes, then rewrite one block with byte and word writes.
@@ -154,28 +155,43 @@ int main(int argc, char **argv)
         CHECK(got == word_at(image, a), "sequential read-back %06x: %08x", a, got);
     }
     CHECK(info(0) == 0x0e000000, "window base");
-    CHECK(info(5) == 1, "version");
+    CHECK(info(5) == 2, "version");
     CHECK(ddr == image, "DDR3 window differs from the image after upload");
+
+    // An image for another model is refused at the header check.
+    static const unsigned other[7] = {1, 2, 0, 0, 5, 6, 4};
+    const unsigned wrong = other[model];
+    io(true, CONTROL, 1 | wrong << 1);
+    for (uint64_t start = now; io(false, CONTROL) & 1;)
+        if (now - start > 2'000'000) throw std::runtime_error("header check did not finish");
+    CHECK((io(false, CONTROL) & (HEADER | RUNNING)) == HEADER, "wrong model not refused");
+    io(true, CONTROL, 0x80 | model << 1);
+    CHECK(!(io(false, CONTROL) & HEADER), "header bit not cleared");
 
     // A write while starting is refused and leaves memory alone.
     io(true, CONTROL, 1 | model << 1);
     io(true, ADDRESS, 0x100);
     io(true, DATA, ~word_at(image, 0x100));
-    CHECK(io(false, CONTROL) & 0x80, "refused write not reported");
+    CHECK(io(false, CONTROL) & REFUSED, "refused write not reported");
     io(true, CONTROL, 0x81 | model << 1);
-    CHECK(!(io(false, CONTROL) & 0x80), "refused bit not cleared");
+    CHECK(!(io(false, CONTROL) & REFUSED), "refused bit not cleared");
     uint64_t start = now;
-    while (!(io(false, CONTROL) & 8)) {
-        if (now - start > 2'000'000) throw std::runtime_error("SC-55 did not start");
+    while (!(io(false, CONTROL) & RUNNING)) {
+        if (now - start > 2'000'000) throw std::runtime_error("synth did not start");
     }
     std::printf("start sequence took %" PRIu64 " clocks\n", now - start);
     CHECK(ddr == image, "DDR3 window changed");
 
-    // Play the fixture as rtl.cpp does: count frames after the firmware
-    // enables oversampling, then skip the warm-up frames.
+    // Play the fixture. The SC-55 counts frames as rtl.cpp does, after the
+    // firmware enables oversampling. The MT-32 family counts every sample
+    // and receives each MIDI byte at the start of the sample in which the
+    // reference renderer posts it.
     auto next = input.events.begin();
-    bool configured = false;
+    const bool la32 = model >= 4;
+    bool configured = la32;
     uint32_t frames = 0, warmup = input.warmup;
+    int64_t sample_starts = 0;
+    std::deque<uint8_t> la32_midi;
     const uint64_t limit = now + 300'000'000ull + (uint64_t(input.frames) + input.warmup) * 80'000ull;
     while (frames < input.frames && now < limit) {
         t.clk = 0;
@@ -192,33 +208,46 @@ int main(int argc, char **argv)
             if (t.gp_addr == 0x3c && (t.gp_data & 0x40)) configured = true;
         }
         // The board's MIDI port delivers each byte as a one-clock strobe.
-        const int64_t event_frame = int64_t(frames) - warmup;
-        t.midi_valid = configured && next != input.events.end() && next->frame <= event_frame;
-        if (t.midi_valid) {
-            t.midi_data = next->data;
-            ++next;
+        if (la32) {
+            if (t.la32_sample_start) {
+                while (next != input.events.end() && next->frame <= sample_starts - int64_t(input.warmup))
+                    la32_midi.push_back((next++)->data);
+                ++sample_starts;
+            }
+            t.midi_valid = !la32_midi.empty();
+            if (t.midi_valid) {
+                t.midi_data = la32_midi.front();
+                la32_midi.pop_front();
+            }
+        } else {
+            const int64_t event_frame = int64_t(frames) - warmup;
+            t.midi_valid = configured && next != input.events.end() && next->frame <= event_frame;
+            if (t.midi_valid) {
+                t.midi_data = next->data;
+                ++next;
+            }
         }
         tick();
         t.midi_valid = 0;
     }
-    if (frames != input.frames) throw std::runtime_error("SC-55 run exceeded its clock limit");
-    CHECK(next == input.events.end(), "MIDI bytes left over");
+    if (frames != input.frames) throw std::runtime_error("synth run exceeded its clock limit");
+    CHECK(next == input.events.end() && la32_midi.empty(), "MIDI bytes left over");
     const uint32_t status = io(false, CONTROL);
-    CHECK(!(status & 0x60), "CPU fault, status %02x, H8 PC %06x", status & 0xff, info(1));
-    const uint32_t missed = info(3), refused = info(4);
+    CHECK(!(status & FAULTS), "CPU fault, status %03x, H8 PC %06x", status & 0x3ff, info(1));
+    const uint32_t missed = info(3), refused = info(4), late = info(6);
     CHECK(missed == 0, "%u skipped synthesis frames", missed);
     CHECK(refused == 0, "%u refused MIDI bytes", refused);
 
     // Stop, update one word, start again and wait for output.
     io(true, CONTROL, model << 1);
-    while (io(false, CONTROL) & 0x18) {}
+    while (io(false, CONTROL) & (RUNNING | LOADING)) {}
     io(true, ADDRESS, 0x3ffffc);
     io(true, DATA, 0x12345678);
     io(true, ADDRESS, 0x3ffffc);
     CHECK(io(false, DATA) == 0x12345678, "upload after stop");
     image[0x3ffffc] = 0x78; image[0x3ffffd] = 0x56; image[0x3ffffe] = 0x34; image[0x3fffff] = 0x12;
     io(true, CONTROL, 1 | model << 1);
-    while (!(io(false, CONTROL) & 8)) {}
+    while (!(io(false, CONTROL) & RUNNING)) {}
     uint64_t restart = now;
     int samples = 0;
     while (samples < 64 && now - restart < 50'000'000) {
@@ -228,8 +257,8 @@ int main(int argc, char **argv)
     CHECK(samples == 64, "no output after restart");
 
     std::printf("%u frames, %" PRIu64 " ROM words checked, %" PRIu64 " DDR3 reads, %" PRIu64
-                " DDR3 writes, %u skipped frames, %u refused MIDI bytes\n",
-                frames, rom_checks, ddr_reads, ddr_writes, missed, refused);
+                " DDR3 writes, %u skipped frames, %u refused MIDI bytes, %u late partials\n",
+                frames, rom_checks, ddr_reads, ddr_writes, missed, refused, late);
     t.final();
     std::printf("%s: %d errors\n", errors ? "FAILED" : "PASSED", errors);
     return errors != 0;

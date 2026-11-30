@@ -1,14 +1,16 @@
-/* SC55.EXE: loads a packed SC-55 ROM image into the FP-486 board's SC-55
- * and starts it.
+/* SYNTH.EXE: loads a packed Roland synth image into the FP-486 board's synth
+ * host and starts it. One synth runs at a time: an SC-55 (Mk I, Mk II, ST) or
+ * an MT-32 family module (MT-32 with firmware 2.0x, CM-32L or LAPC-I,
+ * CM-32LN). Loading one stops the other.
  *
- *   SC55 file [/M:n] [/L:n] [/NV]   upload, verify and start
- *   SC55 /STOP                      stop the SC-55
- *   SC55 /STATUS                    show its state
+ *   SYNTH file [/L:n] [/NV]   upload, verify and start
+ *   SYNTH /STOP               stop the synth
+ *   SYNTH /STATUS             show its state
  *
- * The file is the 4 MiB image written by rtl/audio/sc55/sim/roms.py from
- * your own ROM dumps. Its last 16 bytes name the model, which /M:n
- * overrides (0 Mk I, 1 Mk II, 2 ST). /L:n sets the Sound Blaster Pro line
- * volume, 0-7, default 6. /NV skips the read-back check.
+ * The file is the 4 MiB image written by tools/synth_pack.py from your own ROM
+ * dumps. Its last 16 bytes name the model, which the board checks again
+ * before it starts. /L:n sets the Sound Blaster Pro line volume, 0-7,
+ * default 6. /NV skips the read-back check.
  *
  * Built with Open Watcom for 16-bit DOS. The upload uses 32-bit port
  * instructions and needs a 386 or later, which the 486 is.
@@ -25,17 +27,19 @@
 #define MIXER_INDEX  0x224
 #define MIXER_DATA   0x225
 
-#define ID_SC55   0x35354353UL
+#define ID_SYNTH  0x544e5953UL
 #define WINDOW    0x400000UL
 #define CHUNK     16384u
 #define INFO      0x80000000UL
 
-#define ST_RUN      0x01
-#define ST_RUNNING  0x08
-#define ST_LOADING  0x10
-#define ST_H8_FAULT 0x20
-#define ST_SUB_FAULT 0x40
-#define ST_REFUSED  0x80
+#define ST_RUN       0x001
+#define ST_RUNNING   0x010
+#define ST_LOADING   0x020
+#define ST_REFUSED   0x040
+#define ST_HEADER    0x080
+#define ST_CPU_FAULT 0x100
+#define ST_SUB_FAULT 0x200
+#define ST_CLEAR     0x080
 
 unsigned long in32(unsigned port);
 #pragma aux in32 = \
@@ -73,7 +77,10 @@ void in_block(unsigned port, void *buffer, unsigned count);
     parm [dx] [di] [cx] modify [di cx];
 
 static unsigned char buffer[CHUNK], check[CHUNK];
-static const char *models[] = { "Mk I", "Mk II", "ST" };
+static const char *models[] = {
+    "SC-55 Mk I", "SC-55 Mk II", "SC-55 ST", "unknown model",
+    "MT-32", "CM-32L / LAPC-I", "CM-32LN", "unknown model"
+};
 
 static void write32(unsigned port, unsigned long value)
 {
@@ -82,7 +89,7 @@ static void write32(unsigned port, unsigned long value)
 
 static unsigned status(void)
 {
-    return (unsigned)(in32(PORT_CONTROL) & 0xff);
+    return (unsigned)(in32(PORT_CONTROL) & 0x3ff);
 }
 
 static unsigned long info(unsigned index)
@@ -94,10 +101,10 @@ static unsigned long info(unsigned index)
 static int stop(void)
 {
     unsigned long spins = 0;
-    write32(PORT_CONTROL, (status() & 6));
+    write32(PORT_CONTROL, status() & 0x0e);
     while (status() & (ST_RUNNING | ST_LOADING))
         if (++spins > 10000000ul) {
-            puts("The SC-55 did not stop.");
+            puts("The synth did not stop.");
             return 0;
         }
     return 1;
@@ -105,18 +112,22 @@ static int stop(void)
 
 static void show_status(void)
 {
-    unsigned s = status(), model = (s >> 1) & 3;
-    printf("SC-55 %s, model %s%s%s%s\n",
+    unsigned s = status(), model = (s >> 1) & 7;
+    printf("%s %s%s%s%s%s\n", models[model],
            s & ST_RUNNING ? "running" : s & ST_LOADING ? "starting" : "stopped",
-           models[model > 2 ? 2 : model],
-           s & ST_H8_FAULT ? ", H8 fault" : "", s & ST_SUB_FAULT ? ", sub-CPU fault" : "",
+           s & ST_CPU_FAULT ? ", CPU fault" : "", s & ST_SUB_FAULT ? ", sub-CPU fault" : "",
+           s & ST_HEADER ? ", the image does not match the model" : "",
            s & ST_REFUSED ? ", a write was refused while running" : "");
-    if (s & ST_H8_FAULT)
+    if ((s & ST_CPU_FAULT) && model < 4)
         printf("H8 fault at %06lX\n", info(1));
     if (s & ST_SUB_FAULT)
         printf("Sub-CPU fault at %04lX\n", info(2));
     printf("ROM window at %08lX, interface version %lu\n", info(0), info(5));
-    printf("%lu skipped synthesis frames, %lu MIDI bytes refused\n", info(3), info(4));
+    if (model < 4)
+        printf("%lu skipped synthesis frames, ", info(3));
+    else
+        printf("%lu partials started late, ", info(6));
+    printf("%lu MIDI bytes refused\n", info(4));
 }
 
 static int upload(FILE *file, int verify)
@@ -134,7 +145,7 @@ static int upload(FILE *file, int verify)
     }
     printf("\rUploaded 4 MiB.    \n");
     if (status() & ST_REFUSED) {
-        puts("The SC-55 refused the upload.");
+        puts("The synth refused the upload.");
         return 0;
     }
     if (!verify)
@@ -161,13 +172,14 @@ static int upload(FILE *file, int verify)
 int main(int argc, char **argv)
 {
     const char *name = NULL;
-    int model = -1, line = 6, verify = 1, i;
+    int line = 6, verify = 1, i;
+    unsigned model;
     unsigned long spins;
     FILE *file;
     unsigned char header[16];
 
-    if (in32(PORT_ID) != ID_SC55) {
-        puts("No FP-486 SC-55 found at 530h.");
+    if (in32(PORT_ID) != ID_SYNTH) {
+        puts("No FP-486 synth host found at 530h.");
         return 1;
     }
     for (i = 1; i < argc; ++i) {
@@ -176,8 +188,6 @@ int main(int argc, char **argv)
             return 0;
         } else if (stricmp(argv[i], "/STOP") == 0) {
             return stop() ? 0 : 1;
-        } else if (strnicmp(argv[i], "/M:", 3) == 0) {
-            model = atoi(argv[i] + 3);
         } else if (strnicmp(argv[i], "/L:", 3) == 0) {
             line = atoi(argv[i] + 3);
         } else if (stricmp(argv[i], "/NV") == 0) {
@@ -190,11 +200,11 @@ int main(int argc, char **argv)
         }
     }
     if (name == NULL) {
-        puts("Usage: SC55 file [/M:n] [/L:n] [/NV] | SC55 /STATUS | SC55 /STOP");
+        puts("Usage: SYNTH file [/L:n] [/NV] | SYNTH /STATUS | SYNTH /STOP");
         return 1;
     }
-    if (line < 0 || line > 7 || model > 2) {
-        puts("/L takes 0-7 and /M takes 0-2.");
+    if (line < 0 || line > 7) {
+        puts("/L takes 0-7.");
         return 1;
     }
     file = fopen(name, "rb");
@@ -203,22 +213,17 @@ int main(int argc, char **argv)
         return 1;
     }
     if (fseek(file, (long)WINDOW - 16, SEEK_SET) != 0 || fread(header, 1, 16, file) != 16 ||
-        fseek(file, 0, SEEK_END) != 0 || ftell(file) != (long)WINDOW) {
-        puts("The image must be the 4 MiB file written by roms.py.");
+        fseek(file, 0, SEEK_END) != 0 || ftell(file) != (long)WINDOW ||
+        memcmp(header, "FP486ROM", 8) != 0 || header[8] > 6 || header[8] == 3) {
+        puts("The image must be a 4 MiB file written by tools/synth_pack.py.");
         return 1;
     }
-    if (model < 0) {
-        if (memcmp(header, "SC55PACK", 8) != 0 || header[8] > 2) {
-            puts("The image has no model header. Give the model with /M:n.");
-            return 1;
-        }
-        model = header[8];
-    }
+    model = header[8];
     rewind(file);
 
     if (!stop())
         return 1;
-    write32(PORT_CONTROL, 0x80 | (unsigned)model << 1);
+    write32(PORT_CONTROL, ST_CLEAR | model << 1);
     if (!upload(file, verify)) {
         fclose(file);
         return 1;
@@ -229,12 +234,17 @@ int main(int argc, char **argv)
     outp(MIXER_INDEX, 0x2e);
     outp(MIXER_DATA, (line << 5) | (line << 1));
 
-    write32(PORT_CONTROL, ST_RUN | (unsigned)model << 1);
-    for (spins = 0; !(status() & ST_RUNNING); ++spins)
-        if (spins > 10000000ul) {
-            puts("The SC-55 did not start.");
+    write32(PORT_CONTROL, ST_RUN | model << 1);
+    for (spins = 0; !(status() & ST_RUNNING); ++spins) {
+        if (status() & ST_HEADER) {
+            puts("The board refused the image: its header does not match the model.");
             return 1;
         }
-    printf("SC-55 %s running. MIDI goes to the MPU-401 at 330h or Sound Blaster MIDI.\n", models[model]);
+        if (spins > 10000000ul) {
+            puts("The synth did not start.");
+            return 1;
+        }
+    }
+    printf("%s running. MIDI goes to the MPU-401 at 330h or Sound Blaster MIDI.\n", models[model]);
     return 0;
 }

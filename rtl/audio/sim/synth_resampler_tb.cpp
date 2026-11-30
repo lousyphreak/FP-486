@@ -5,7 +5,7 @@
 // against the ideal waveform at each output position: signal to error for
 // tones up to 18 kHz, and rejection of tones from 25 kHz upward. The test
 // also stops and restarts the input and changes the slot count.
-#include "Vsc55_resampler.h"
+#include "Vsynth_resampler.h"
 #include <cinttypes>
 #include <cmath>
 #include <cstdint>
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-static Vsc55_resampler t;
+static Vsynth_resampler t;
 static uint64_t now = 0;
 static int errors = 0;
 #define CHECK(c, ...) do { if (!(c)) { if (errors++ < 20) { std::printf("FAIL line %d at %" PRIu64 ": ", __LINE__, now); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
@@ -30,12 +30,14 @@ struct Model {
     int num = 0, den = 3, step_int = 1, step_frac = 1;
     uint32_t reciprocal = 43691;
     bool synced = false;
-    void rates(bool gp4, int slots)
+    int table = 0;
+    void rates(bool gp4, bool la32, int slots)
     {
-        den = gp4 ? slots + 2 : 3;
-        step_int = gp4 ? 40 / den : 1;
-        step_frac = gp4 ? 40 % den : 1;
-        reciprocal = gp4 ? (131072 + den / 2) / den : 131072 / 3 + 1;
+        table = la32 ? 8192 : 0;
+        den = gp4 && !la32 ? slots + 2 : 3;
+        step_int = la32 ? 0 : gp4 ? 40 / den : 1;
+        step_frac = la32 ? 2 : gp4 ? 40 % den : 1;
+        reciprocal = gp4 && !la32 ? (131072 + den / 2) / den : 131072 / 3 + 1;
     }
     static int16_t saturate(int64_t v)
     {
@@ -61,8 +63,8 @@ struct Model {
         const int phase = product >> 10 & 127, fraction = product & 1023;
         int64_t sum_l = 0, sum_r = 0;
         for (int k = 0; k < 64; ++k) {
-            const int32_t a = weights[phase * 64 + k];
-            const int32_t b = phase == 127 ? (k == 0 ? 0 : weights[k - 1]) : weights[(phase + 1) * 64 + k];
+            const int32_t a = weights[table + phase * 64 + k];
+            const int32_t b = phase == 127 ? (k == 0 ? 0 : weights[table + k - 1]) : weights[table + (phase + 1) * 64 + k];
             const int64_t delta = int64_t(b - a) * fraction;
             const int32_t w = a + int32_t(delta >> 10);
             const int64_t index = position - 31 + k;
@@ -85,12 +87,13 @@ struct Model {
 struct Tone { double left_hz, right_hz, amplitude; };
 
 // Run one input rate for a number of outputs, measuring the given tones.
-static void run(bool gp4, int slots, Tone tone, int outputs, double &pass_db, double &gain_db,
+static void run(bool gp4, bool la32, int slots, Tone tone, int outputs, double &pass_db, double &gain_db,
                 double &reject_db, bool check_quality)
 {
     Model m;
-    m.rates(gp4, slots);
+    m.rates(gp4, la32, slots);
     t.gp4 = gp4;
+    t.la32 = la32;
     t.voice_slots = slots;
     // A request while stopped clears the history and the position.
     t.active = 0;
@@ -98,7 +101,7 @@ static void run(bool gp4, int slots, Tone tone, int outputs, double &pass_db, do
     t.clk = 0; t.eval(); t.clk = 1; t.eval();
     t.request = 0;
     t.active = 1;
-    const double input_hz = gp4 ? 48e6 / (25.0 * (slots + 2)) : 64000.0;
+    const double input_hz = la32 ? 32000.0 : gp4 ? 48e6 / (25.0 * (slots + 2)) : 64000.0;
     // Input timing as in sc55.sv: GP4 ticks after 25 * (slots + 2) 48 MHz
     // enables; Mk I ticks from a 64 kHz accumulator.
     uint64_t input_phase = 0, enable_count = 0, output_phase = 0;
@@ -109,10 +112,10 @@ static void run(bool gp4, int slots, Tone tone, int outputs, double &pass_db, do
     while (produced < outputs) {
         t.in_valid = 0;
         t.request = 0;
-        input_phase += gp4 ? 48'000'000 : 64'000;
+        input_phase += la32 ? 32'000 : gp4 ? 48'000'000 : 64'000;
         if (input_phase >= CLOCK_HZ) {
             input_phase -= CLOCK_HZ;
-            if (!gp4 || ++enable_count == uint64_t(25 * (slots + 2))) {
+            if (la32 || !gp4 || ++enable_count == uint64_t(25 * (slots + 2))) {
                 enable_count = 0;
                 const double s = double(written);
                 const int16_t l = int16_t(std::lround(tone.amplitude * 32767 * std::sin(2 * M_PI * tone.left_hz / input_hz * s)));
@@ -180,22 +183,29 @@ int main(int argc, char **argv)
         if (v & 0x20000) v -= 0x40000;
         weights.push_back(v);
     }
-    if (weights.size() != 8192) { std::printf("coefficient table has %zu entries\n", weights.size()); return 1; }
+    if (weights.size() != 16384) { std::printf("coefficient table has %zu entries\n", weights.size()); return 1; }
     t.reset = 1;
     for (int n = 0; n < 4; ++n) { t.clk = 0; t.eval(); t.clk = 1; t.eval(); }
     t.reset = 0;
 
-    struct Case { bool gp4; int slots; Tone tone; };
+    // Tones from 24 kHz up on the SC-55 rates must be rejected; the LA32's
+    // 32 kHz input has none, so both of its tones are in the passband.
+    struct Case { bool gp4, la32; int slots; Tone tone; };
     const Case cases[] = {
-        {false, 0, {1000, 25000, 0.9}}, {false, 0, {7000, 28000, 0.9}}, {false, 0, {15000, 32000, 0.9}},
-        {false, 0, {18000, 30000, 0.5}}, {true, 27, {1000, 25000, 0.9}}, {true, 27, {9000, 28000, 0.9}},
-        {true, 27, {18000, 32000, 0.9}}, {true, 27, {440, 26000, 0.25}},
+        {false, false, 0, {1000, 25000, 0.9}}, {false, false, 0, {7000, 28000, 0.9}},
+        {false, false, 0, {15000, 32000, 0.9}}, {false, false, 0, {18000, 30000, 0.5}},
+        {true, false, 27, {1000, 25000, 0.9}}, {true, false, 27, {9000, 28000, 0.9}},
+        {true, false, 27, {18000, 32000, 0.9}}, {true, false, 27, {440, 26000, 0.25}},
+        {false, true, 0, {1000, 9000, 0.9}}, {false, true, 0, {6000, 440, 0.9}},
+        {false, true, 0, {12000, 3000, 0.9}}, {false, true, 0, {440, 12000, 0.25}},
     };
     for (const Case &c : cases) {
         double pass, gain, reject;
-        run(c.gp4, c.slots, c.tone, 4000, pass, gain, reject, true);
-        std::printf("%s, %5.0f Hz: gain %+.4f dB, noise and distortion -%.1f dBFS; %5.0f Hz: %.1f dB rejection\n",
-                    c.gp4 ? "Mk II rate" : "Mk I rate ", c.tone.left_hz, gain, pass, c.tone.right_hz, reject);
+        run(c.gp4, c.la32, c.slots, c.tone, 4000, pass, gain, reject, true);
+        std::printf("%s, %5.0f Hz: gain %+.4f dB, noise and distortion -%.1f dBFS", c.la32 ? "LA32 rate " :
+                    c.gp4 ? "Mk II rate" : "Mk I rate ", c.tone.left_hz, gain, pass);
+        if (c.tone.right_hz >= 24000) std::printf("; %5.0f Hz: %.1f dB rejection", c.tone.right_hz, reject);
+        std::printf("\n");
     }
     CHECK(t.slips == 0, "%u slips while running", t.slips);
     // Stopping gives silence; a slot change restarts the position once.

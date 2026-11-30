@@ -20,11 +20,14 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech
 	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
 	io/sbpro_mixer.sv io/sbpro_fm.sv io/sbpro_dsp.sv io/mpu401.sv io/midi_port.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
-	audio/sc55_host.sv audio/sc55_rom_cache.sv audio/sc55_resampler.sv \
+	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv \
 	debug/ram_counters.sv)
 SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
 RTL += $(SC55_RTL)
+MT32_RTL := $(addprefix rtl/audio/mt32/,mt32.sv mcs96.sv mcs96_cpu.sv mcs96_io.sv la32_sound.sv la32.sv \
+	la32_tables.sv mt32_reverb.sv mt32_mix.sv)
+RTL += $(MT32_RTL)
 RTL += $(wildcard rtl/video/hdmi/*.sv) rtl/video/vga_types.sv \
        rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_memory.sv rtl/video/vga_scanout.sv \
        rtl/video/vga_display.sv
@@ -33,7 +36,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos midi-test cache-test shadow-test arbiter-test resampler-test sc55-test
+.PHONY: all bios bitstream pico dos midi-test cache-test shadow-test arbiter-test resampler-test synth-test
 
 all: bios
 
@@ -43,12 +46,12 @@ bitstream: $(BITSTREAM)
 
 # DOS tools, built with Open Watcom (WATCOM, default /opt/watcom).
 WATCOM ?= /opt/watcom
-dos: build/dos/SC55.EXE
+dos: build/dos/SYNTH.EXE
 
-build/dos/SC55.EXE: firmware/dos/sc55.c
+build/dos/SYNTH.EXE: firmware/dos/synth.c
 	mkdir -p $(@D)
 	cd $(@D) && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$$PATH \
-	    wcl -q -bt=dos -ms -3 -os -wx -we -fe=SC55.EXE $(abspath $<)
+	    wcl -q -bt=dos -ms -3 -os -wx -we -fe=SYNTH.EXE $(abspath $<)
 
 pico:
 	cmake -S firmware/pico -B build/pico
@@ -81,31 +84,39 @@ build/arbiter-tb/Vddr_arbiter_tb: $(ARBITER_TB_RTL) rtl/memory/sim/ddr_arbiter_t
 	+verilator --cc --exe --build -j 8 --top-module ddr_arbiter_tb --Mdir $(@D) \
 	    $(ARBITER_TB_RTL) $(abspath rtl/memory/sim/ddr_arbiter_tb.cpp)
 
-resampler-test: build/resampler-tb/Vsc55_resampler
-	$< rtl/audio/sc55_resampler.mem
+resampler-test: build/resampler-tb/Vsynth_resampler
+	$< rtl/audio/synth_resampler.mem
 
-build/resampler-tb/Vsc55_resampler: rtl/audio/sc55_resampler.sv rtl/audio/sc55_resampler.mem rtl/audio/sim/sc55_resampler_tb.cpp
+build/resampler-tb/Vsynth_resampler: rtl/audio/synth_resampler.sv rtl/audio/synth_resampler.mem rtl/audio/sim/synth_resampler_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module sc55_resampler --Mdir $(@D) \
-	    -GCOEFFICIENT_FILE='"$(abspath rtl/audio/sc55_resampler.mem)"' \
-	    rtl/audio/sc55_resampler.sv $(abspath rtl/audio/sim/sc55_resampler_tb.cpp)
+	+verilator --cc --exe --build -j 8 --top-module synth_resampler --Mdir $(@D) \
+	    -GCOEFFICIENT_FILE='"$(abspath rtl/audio/synth_resampler.mem)"' \
+	    rtl/audio/synth_resampler.sv $(abspath rtl/audio/sim/synth_resampler_tb.cpp)
 
-# Uses your own SC-55 ROM dumps, one directory per release as in
-# rtl/audio/sc55/README.md. Runs each model at typical and 200-clock DDR3 latency.
+# Uses your own ROM dumps: SC-55 directories as in rtl/audio/sc55/README.md,
+# and MT-32 family control, PCM and reverb ROMs as in rtl/audio/mt32/README.md.
+# Runs each SC-55 at typical and 200-clock DDR3 latency with the core's
+# playback checks, and each MT-32 family model against the Nuked-MT32
+# reference, byte for byte.
 SC55_ROMS ?= $(wildcard firmware/roland/sc55/mk1-v1.21 firmware/roland/sc55/mk2-v1.01 firmware/roland/sc55/st-v1.01)
 SC55_CASES ?= gm-note polyphony
-SC55_HOST_TB_RTL := rtl/board/memory_map_pkg.sv $(SC55_RTL) rtl/audio/sc55_rom_cache.sv rtl/audio/sc55_host.sv \
-	rtl/audio/sim/sc55_host_tb.sv
+LA32_ROMS ?= mt32 firmware/roland/mt32/ctrl_mt32_2_04.rom firmware/roland/mt32/pcm_mt32.rom \
+	firmware/roland/mt32/chip-dumps/r15179857.ic13.bin \
+	cm32l firmware/roland/cm32l/ctrl_cm32l_1_00.rom firmware/roland/cm32l/pcm_cm32l.rom \
+	firmware/roland/cm32l/chip-dumps/r15179917.ic19.bin
+SYNTH_HOST_TB_RTL := rtl/board/memory_map_pkg.sv $(SC55_RTL) $(MT32_RTL) rtl/audio/synth_rom_cache.sv \
+	rtl/audio/synth_host.sv rtl/audio/sim/synth_host_tb.sv
 
-sc55-test: build/sc55-host-tb/Vsc55_host_tb
-	$(if $(SC55_ROMS),,$(error Set SC55_ROMS to one or more SC-55 ROM directories))
-	python3 rtl/audio/sim/sc55_host_test.py $< build/sc55-host-tb/run $(foreach rom,$(SC55_ROMS),--rom $(rom)) \
-	    $(foreach case,$(SC55_CASES),--case $(case)) --latency typ --latency 200
+synth-test: build/synth-host-tb/Vsynth_host_tb
+	$(MAKE) -C rtl/audio/mt32 reference
+	python3 rtl/audio/sim/synth_host_test.py $< build/synth-host-tb/run $(foreach rom,$(SC55_ROMS),--rom $(rom)) \
+	    $(foreach case,$(SC55_CASES),--case $(case)) --reference rtl/audio/mt32/.build/reference/reference \
+	    $(foreach i,1 5,--la32 $(wordlist $(i),$(shell expr $(i) + 3),$(LA32_ROMS))) --latency typ --latency 200
 
-build/sc55-host-tb/Vsc55_host_tb: $(SC55_HOST_TB_RTL) rtl/audio/sim/sc55_host_tb.cpp rtl/audio/sc55/sim/sim_inputs.h
+build/synth-host-tb/Vsynth_host_tb: $(SYNTH_HOST_TB_RTL) rtl/audio/sim/synth_host_tb.cpp rtl/audio/sc55/sim/sim_inputs.h
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 24 -O3 --top-module sc55_host_tb --Mdir $(@D) \
-	    -CFLAGS "-O2 -I$(abspath rtl/audio/sc55/sim)" $(SC55_HOST_TB_RTL) $(abspath rtl/audio/sim/sc55_host_tb.cpp)
+	+verilator --cc --exe --build -j 24 -O3 --top-module synth_host_tb --Mdir $(@D) \
+	    -CFLAGS "-O2 -I$(abspath rtl/audio/sc55/sim)" $(SYNTH_HOST_TB_RTL) $(abspath rtl/audio/sim/synth_host_tb.cpp)
 
 SHADOW_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/ddr_write_buffer.sv rtl/memory/ram_cache.sv \
 	rtl/bus/wb_ram_arbiter.sv rtl/memory/rom_shadow.sv rtl/memory/sim/rom_shadow_tb.sv
@@ -142,7 +153,7 @@ build/led_gamma.mem: Makefile
 	mkdir -p build
 	python3 -c 'for level in range(256): print(f"{round(4096 * (level / 255) ** 2.2):04x}")' > $@
 
-$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/sc55_resampler.mem rtl/audio/sc55/sc55_timing.tcl
+$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sc55/sc55_timing.tcl
 	mkdir -p "$(@D)"
-	cp $(BOOT_MEM) build/led_gamma.mem rtl/audio/sc55_resampler.mem "$(@D)/"
+	cp $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem "$(@D)/"
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

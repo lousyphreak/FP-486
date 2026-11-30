@@ -314,14 +314,14 @@ module qmtech_486 #(
         wire pixel_clk, opl_clk, fm_valid;
         wire signed [15:0] fm_pcm [1:0];
         wire [15:0] dsp_pcm;
-        // The SC-55 survives CPU resets. Its output reaches the mixer's line
-        // input through the resampler.
-        wire sc55_pcm_valid, sc55_running, line_request, line_valid;
-        wire signed [15:0] sc55_left, sc55_right;
+        // The SC-55 or MT-32 family synth survives CPU resets. Its output
+        // reaches the mixer's line input through the resampler.
+        wire synth_pcm_valid, synth_running, synth_la32, line_request, line_valid;
+        wire signed [15:0] synth_left, synth_right;
         wire signed [15:0] line_pcm [1:0];
-        wire [1:0] sc55_model;
-        wire [4:0] sc55_slots;
-        sc55_host #(.CLOCK_HZ(WB_HZ)) sc55 (
+        wire [2:0] synth_model;
+        wire [4:0] synth_slots;
+        synth_host #(.CLOCK_HZ(WB_HZ)) synth (
             .clk(wb_clk), .reset(!clock_ready),
             .io_cyc(sc55_io_cyc), .io_stb, .io_we, .io_addr(io_addr[3:2]), .io_sel, .io_wdata,
             .io_ack(sc55_io_ack), .io_rdata(sc55_io_rdata),
@@ -329,12 +329,12 @@ module qmtech_486 #(
             .ddr_cyc(sc55_cyc), .ddr_stb(sc55_stb), .ddr_we(sc55_we), .ddr_addr(sc55_addr),
             .ddr_sel(sc55_sel), .ddr_wdata(sc55_wdata), .ddr_stall(sc55_stall), .ddr_ack(sc55_ack),
             .ddr_rdata(sc55_rdata),
-            .pcm_valid(sc55_pcm_valid), .pcm_left(sc55_left), .pcm_right(sc55_right),
-            .model(sc55_model), .voice_slots(sc55_slots), .running(sc55_running)
+            .pcm_valid(synth_pcm_valid), .pcm_left(synth_left), .pcm_right(synth_right),
+            .model(synth_model), .voice_slots(synth_slots), .la32(synth_la32), .running(synth_running)
         );
-        sc55_resampler resampler (
-            .clk(wb_clk), .reset(!clock_ready), .active(sc55_running), .gp4(sc55_model != 0),
-            .voice_slots(sc55_slots), .in_valid(sc55_pcm_valid), .in_left(sc55_left), .in_right(sc55_right),
+        synth_resampler resampler (
+            .clk(wb_clk), .reset(!clock_ready), .active(synth_running), .gp4(synth_model != 0), .la32(synth_la32),
+            .voice_slots(synth_slots), .in_valid(synth_pcm_valid), .in_left(synth_left), .in_right(synth_right),
             .request(line_request), .out_valid(line_valid), .out_left(line_pcm[0]), .out_right(line_pcm[1]),
             .slips()
         );
