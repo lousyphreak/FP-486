@@ -299,7 +299,7 @@ module qmtech_486 #(
     // General MIDI. The DSP's MIDI commands and the MPU-401 share one
     // 31,250-baud port, which paces the bytes to the SC-55. The board has no
     // MIDI connector.
-    mpu401 mpu (
+    mpu401 #(.CLOCK_HZ(WB_HZ)) mpu (
         .clk(wb_clk), .reset(cpu_reset), .cyc(mpu_cyc), .stb(io_stb), .we(io_we),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(mpu_ack), .rdata(mpu_rdata), .irq(mpu_irq),
         .midi_valid(mpu_midi_valid), .midi_data(mpu_midi_data), .midi_ready

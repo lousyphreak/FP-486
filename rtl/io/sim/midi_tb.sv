@@ -17,7 +17,7 @@ module midi_tb (
         .stereo(1'b0), .irq(), .dreq(), .dack(1'b0), .dma_data(8'h80), .adc_sample(8'h80),
         .dma_write_data(), .pcm(), .midi_valid(dsp_valid), .midi_data(dsp_data), .midi_ready(ready)
     );
-    mpu401 mpu (
+    mpu401 #(.CLOCK_HZ(WB_HZ)) mpu (
         .clk, .reset, .cyc(mpu_cyc), .stb(mpu_cyc), .we, .sel(sel[1:0]), .wdata(wdata[15:0]),
         .ack(mpu_ack), .rdata(mpu_rdata), .irq(mpu_irq),
         .midi_valid(mpu_valid), .midi_data(mpu_data), .midi_ready(ready)

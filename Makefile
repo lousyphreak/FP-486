@@ -36,7 +36,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos midi-test cache-test shadow-test arbiter-test resampler-test synth-test
+.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate cache-test shadow-test arbiter-test resampler-test synth-test
 
 all: bios
 
@@ -65,6 +65,43 @@ midi-test: build/midi-tb/Vmidi_tb
 build/midi-tb/Vmidi_tb: $(MIDI_TB_RTL) rtl/io/sim/midi_tb.cpp
 	mkdir -p $(@D)
 	+verilator --cc --exe --build -j 8 --top-module midi_tb --Mdir $(@D) $(MIDI_TB_RTL) $(abspath rtl/io/sim/midi_tb.cpp)
+
+# The MPU-401 against DOSBox Staging's MPU-401 (GPL-2.0-or-later), fetched at
+# release v0.83.1 and checked, and compiled into the testbench. The main runs
+# use a 2 MHz clock so that MPU ticks come often; a shorter set runs at the
+# board's 100 MHz. Runs go in parallel. mpu-mutate breaks the RTL on purpose
+# and checks that the testbench notices each change.
+MPU_REF_COMMIT := 8888ea1b2578a0ee099600eb6aba1eb85542078f
+MPU_REF_SHA256 := ac376b20587e98413dbab573759d053bc0da6efd28c092d2dd5afdf0b1c15dde
+MPU_REF := build/mpu-tb/reference/mpu401.cpp
+MPU_REF_STUBS := config/setup.h cpu/cpu.h dosbox.h hardware/pic.h hardware/port.h midi/midi.h utils/math_utils.h mpu401.h
+MPU_TB_RTL := rtl/io/mpu401.sv rtl/io/sim/mpu_tb.sv
+MPU_SCENARIOS := uart reset song tempo clock counters send stop conductor backpressure
+MPU_FAST_SCENARIOS := uart reset song clock send stop backpressure
+MPU_FUZZ_SEEDS ?= 1 2 3 4 5 6 7 8
+MPU_FUZZ_ACCESSES ?= 40000
+MPU_JOBS ?= $(shell nproc)
+
+mpu-test: build/mpu-tb/2000000/Vmpu_tb build/mpu-tb/100000000/Vmpu_tb
+	{ printf '2000000 %s\n' $(MPU_SCENARIOS); printf '2000000 fuzz %s $(MPU_FUZZ_ACCESSES)\n' $(MPU_FUZZ_SEEDS); \
+	  printf '100000000 %s\n' $(MPU_FAST_SCENARIOS); echo '100000000 fuzz 99 4000'; } | \
+	    xargs -P $(MPU_JOBS) -L 1 sh -c 'exec build/mpu-tb/$$0/Vmpu_tb "$$@"'
+
+mpu-mutate: $(MPU_REF)
+	python3 rtl/io/sim/mpu_mutate.py --build build/mpu-tb
+
+$(MPU_REF):
+	mkdir -p $(@D) $(addprefix $(@D)/stub/,$(sort $(dir $(MPU_REF_STUBS))))
+	touch $(addprefix $(@D)/stub/,$(MPU_REF_STUBS))
+	curl -sSfL -o $@.tmp https://raw.githubusercontent.com/dosbox-staging/dosbox-staging/$(MPU_REF_COMMIT)/src/hardware/audio/mpu401.cpp
+	echo "$(MPU_REF_SHA256)  $@.tmp" | sha256sum -c --quiet
+	mv $@.tmp $@
+
+build/mpu-tb/%/Vmpu_tb: $(MPU_TB_RTL) rtl/io/sim/mpu_tb.cpp rtl/io/sim/mpu_dosbox.h $(MPU_REF)
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module mpu_tb -GCLOCK_HZ=$* --Mdir $(@D) \
+	    -CFLAGS "-O2 -DCLOCK_HZ=$* -I$(abspath rtl/io/sim) -I$(abspath $(dir $(MPU_REF))) -I$(abspath $(dir $(MPU_REF))stub)" \
+	    $(MPU_TB_RTL) $(abspath rtl/io/sim/mpu_tb.cpp)
 
 # A 64-line cache forces evictions. 16,384 lines in two ways matches the board.
 CACHE_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/sim/xpm_memory_sdpram.sv rtl/memory/ddr_write_buffer.sv \

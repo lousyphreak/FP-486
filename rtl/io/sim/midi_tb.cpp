@@ -28,12 +28,13 @@ static void tick() {
 }
 static void ticks(int n) { while (n--) tick(); }
 
+// One access, held until the device acknowledges it.
 static uint32_t io(bool dsp, bool write, int addr, int sel, uint32_t wdata) {
     t.dsp_cyc = dsp; t.mpu_cyc = !dsp; t.we = write; t.addr = addr; t.sel = sel; t.wdata = wdata;
-    tick();
-    t.dsp_cyc = 0; t.mpu_cyc = 0; t.we = 0;
-    tick();
+    for (int n = 0; tick(), !(dsp ? t.dsp_ack : t.mpu_ack); ++n)
+        if (n > 1000000) { CHECK(false, "no acknowledge"); break; }
     uint32_t r = dsp ? t.dsp_rdata : t.mpu_rdata;
+    t.dsp_cyc = 0; t.mpu_cyc = 0; t.we = 0;
     ticks(3);
     return r;
 }
@@ -59,8 +60,18 @@ static void mpu_data(int v) {
     for (int n = 0; mpu_status() & 0x40; ++n) { CHECK(n < 100000, "MPU stayed busy"); if (n >= 100000) return; ticks(10); }
     io(false, true, 0, 1, v);
 }
+// A reset holds commands for 14 ms and sends All Notes Off and Reset All
+// Controllers on every channel.
+static const int RESET_WAIT = 3125 * 15;
+static std::vector<int> device_reset() {
+    std::vector<int> v;
+    for (int ch = 0; ch < 16; ++ch)
+        for (int b : {0xb0 | ch, 0x7b, 0x00, 0xb0 | ch, 0x79, 0x00}) v.push_back(b);
+    return v;
+}
 
-static void drain() { ticks(BIT * 10 * 20); }
+// Long enough for the 96 bytes of a device reset.
+static void drain() { ticks(BIT * 10 * 120); }
 static void expect_bytes(const std::vector<int> &want, const char *what) {
     drain();
     CHECK(strobe == want, "%s: strobe got %zu bytes", what, strobe.size());
@@ -101,16 +112,18 @@ int main() {
     CHECK(mpu_status() == 0x3f, "MPU status with ACK pending");
     CHECK(mpu_read() == 0xfe, "MPU reset ACK");
     CHECK(mpu_status() == 0xbf && !t.mpu_irq, "MPU queue empty after ACK");
+    ticks(RESET_WAIT);
     mpu_command(0xac);
     CHECK(mpu_read() == 0xfe && mpu_read() == 0x15, "MPU version");
     mpu_command(0xad);
     CHECK(mpu_read() == 0xfe && mpu_read() == 0x01, "MPU revision");
-    CHECK(mpu_read() == 0xff, "MPU empty read");
-    // Intelligent-mode data is not sent. Other commands are acknowledged.
+    CHECK(mpu_read() == 0xfe, "MPU empty read");
+    // Intelligent-mode data without a request is not sent. Other commands
+    // are acknowledged.
     mpu_data(0x90);
     mpu_command(0x8a);
     CHECK(mpu_read() == 0xfe, "MPU ACK for an intelligent command");
-    expect_bytes({}, "MPU intelligent mode");
+    expect_bytes(device_reset(), "MPU reset");
 
     // UART mode.
     mpu_command(0x3f);
@@ -122,11 +135,13 @@ int main() {
     mpu_command(0xff);
     CHECK(mpu_status() == 0xbf && !t.mpu_irq, "MPU UART reset sends no ACK");
     mpu_data(0x55);
-    expect_bytes({}, "MPU after leaving UART mode");
+    expect_bytes(device_reset(), "MPU after leaving UART mode");
+    ticks(RESET_WAIT);
 
     // Back-pressure: a burst fills the queue, both ports report busy, and
-    // every accepted byte leaves in write order across both sources.
-    mpu_command(0x3f); mpu_read();
+    // every byte leaves in write order across both sources.
+    mpu_command(0x3f);
+    CHECK(mpu_read() == 0xfe, "MPU UART ACK");
     dsp_write(0x34);
     std::vector<int> want;
     bool saw_busy = false;
@@ -136,13 +151,14 @@ int main() {
         want.push_back(i % 2 ? i : 0x80 + i);
     }
     CHECK(saw_busy, "queue never reported busy");
-    // Fill the queue, then check that a write while busy is dropped.
+    // Fill the queue. A write while the MPU reports busy waits in its buffer.
     for (int n = 0; !(mpu_status() & 0x40) && n < 100; ++n) {
         io(false, true, 0, 1, 0x11);
         want.push_back(0x11);
     }
-    CHECK(mpu_status() & 0x40, "expected busy before the dropped write");
+    CHECK(mpu_status() & 0x40, "expected busy before the buffered write");
     io(false, true, 0, 1, 0x22);
+    want.push_back(0x22);
     CHECK(dsp_write_status() & 0x80, "DSP busy while the queue is full");
     ticks(BIT * 10 * 60);
     expect_bytes(want, "interleaved burst");
