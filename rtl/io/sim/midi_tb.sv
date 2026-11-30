@@ -12,10 +12,12 @@ module midi_tb (
     localparam int WB_HZ = 3_125_000;
     wire dsp_valid, mpu_valid, ready;
     wire [7:0] dsp_data, mpu_data;
-    sbpro_dsp #(.WB_HZ(WB_HZ)) dsp (
+    sb_dsp #(.WB_HZ(WB_HZ)) dsp (
         .clk, .reset, .cyc(dsp_cyc), .stb(dsp_cyc), .we, .addr, .sel, .wdata, .ack(dsp_ack), .rdata(dsp_rdata),
-        .stereo(1'b0), .irq(), .dreq(), .dack(1'b0), .dma_data(8'h80), .adc_sample(8'h80),
-        .dma_write_data(), .pcm(), .midi_valid(dsp_valid), .midi_data(dsp_data), .midi_ready(ready)
+        .card_type(4'd6), .sbpro_stereo(1'b0), .dma16_on_dma8(1'b0), .irq(), .irq8_pending(), .irq16_pending(),
+        .dreq8(), .dack8(1'b0), .dma8_rdata(8'h80), .dma8_wdata(), .dreq16(), .dack16(1'b0), .dma16_rdata(16'h0),
+        .dma16_wdata(), .dac_valid(), .dac_left(), .dac_right(), .dac_phase(), .dac_streaming(), .dac_muted(),
+        .midi_valid(dsp_valid), .midi_data(dsp_data), .midi_ready(ready)
     );
     mpu401 #(.CLOCK_HZ(WB_HZ)) mpu (
         .clk, .reset, .cyc(mpu_cyc), .stb(mpu_cyc), .we, .sel(sel[1:0]), .wdata(wdata[15:0]),

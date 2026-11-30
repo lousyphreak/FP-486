@@ -41,7 +41,7 @@ struct Op { uint64_t ready; int id; uint32_t data[4]; };
 static std::deque<Op> queue;
 static uint64_t last_ready = 0;
 
-struct Cpu { bool ack, stall; uint32_t rdata; bool dma_ack; uint32_t dma_rdata; };
+struct Cpu { bool ack, stall; uint32_t rdata; bool dma_ack; uint32_t dma_rdata[4]; };
 static Cpu clock_edge()
 {
     t->ddr_stall = rng() % 100 < 20;
@@ -51,7 +51,8 @@ static Cpu clock_edge()
     for (int i = 0; i < 4; ++i) t->ddr_rdata[i] = ack ? queue.front().data[i] : 0xdeadbeef;
     t->clk = 0;
     t->eval();
-    const Cpu cpu{bool(t->cpu_ack), bool(t->cpu_stall), t->cpu_rdata, bool(t->dma_ack), t->dma_rdata};
+    Cpu cpu{bool(t->cpu_ack), bool(t->cpu_stall), t->cpu_rdata, bool(t->dma_ack), {}};
+    for (int i = 0; i < 4; ++i) cpu.dma_rdata[i] = t->dma_rdata[i];
     if (t->ddr_stb && !t->ddr_stall) {
         Op op{};
         op.id = t->ddr_id;
@@ -98,13 +99,17 @@ static uint32_t access(bool write, uint32_t address, uint32_t wdata = 0)
     }
 }
 
-// One ISA DMA byte transfer through the arbiter's snoop handshake.
+// One ISA DMA line access through the arbiter's snoop handshake: a read of
+// the line holding the address, or a write of one byte into it. Returns the
+// word holding the address.
 static uint32_t dma(bool write, uint32_t address, uint8_t value = 0)
 {
     t->dma_req = 1;
     t->dma_we = write;
-    t->dma_addr = address;
-    t->dma_wdata = value;
+    t->dma_addr = address >> 4;
+    for (int i = 0; i < 4; ++i) t->dma_wdata[i] = 0x5a5a5a5au;
+    t->dma_wdata[address / 4 % 4] = uint32_t(value) << (8 * (address % 4));
+    t->dma_sel = 1u << (address % 16);
     for (int n = 0; !t->dma_snoop_req; ++n) {
         if (n > 1000) { CHECK(false, "no DMA snoop request"); std::exit(1); }
         clock_edge();
@@ -113,7 +118,7 @@ static uint32_t dma(bool write, uint32_t address, uint8_t value = 0)
     uint32_t data = 0;
     for (int n = 0;; ++n) {
         const Cpu bus = clock_edge();
-        data = bus.dma_rdata;
+        data = bus.dma_rdata[address / 4 % 4];
         if (bus.dma_ack) break;
         if (n > 5000) { CHECK(false, "no DMA ACK at %06x", address); std::exit(1); }
     }

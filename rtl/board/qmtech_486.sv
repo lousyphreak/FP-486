@@ -125,7 +125,8 @@ module qmtech_486 #(
 
     wire dma_snoop_req, dma_snoop_grant;
     wire dma_we;
-    wire [23:0] dma_mem_addr;
+    // The DMA controllers move whole 16-byte lines.
+    wire [23:4] dma_mem_addr;
     cpu486_wishbone #(.REGISTER_CPU_INPUTS(REGISTER_CPU_INPUTS), .FAST_KEN(FAST_KEN), .KEN_EXTRA_CYCLE(KEN_EXTRA_CYCLE)) bridge (
         .clk(wb_clk), .reset(cpu_reset), .memory_reset(!clock_ready),
         .sample_address, .sample_write, .launch_reply, .complete_reply,
@@ -140,7 +141,7 @@ module qmtech_486 #(
         .cpu_rdy_n, .cpu_brdy_n, .cpu_ken_n, .cpu_wb_wt, .cpu_data_oe, .cpu_data_out,
         .cpu_hlda(pin_hlda), .cpu_hold, .cpu_eads_n, .cpu_inv, .cpu_addr_oe, .cpu_snoop_addr,
         .cpu_hitm_n(pin_hitm_n), .dma_snoop_req, .dma_snoop_write(dma_we),
-        .dma_snoop_addr(dma_mem_addr[23:4]), .dma_snoop_grant,
+        .dma_snoop_addr(dma_mem_addr), .dma_snoop_grant,
         .irq(irq_pending), .irq_vector, .cpu_intr, .inta_start, .inta_first, .inta_second,
         .mem_cyc, .mem_stb, .mem_lock, .mem_we, .mem_addr, .mem_sel, .mem_wdata, .mem_rdata,
         .mem_stall, .mem_ack,
@@ -178,9 +179,9 @@ module qmtech_486 #(
     wire [27:2] ram_slave_addr;
     wire [3:0] ram_slave_sel;
     wire dma_req, dma_busy, dma_mem_ack;
-    wire [7:0] dma_write_data;
     wire [31:0] ram_slave_wdata;
-    wire [31:0] dma_mem_rdata;
+    wire [127:0] dma_mem_wdata, dma_mem_rdata;
+    wire [15:0] dma_mem_sel;
     wire vga_mem_cyc, vga_mem_ack, vga_mem_stall;
     wire [31:0] vga_mem_rdata;
     wire video_cyc, video_stb, video_we, video_stall, video_ack;
@@ -215,7 +216,7 @@ module qmtech_486 #(
         .clk(wb_clk), .reset(cpu_reset),
         .cpu_cyc(ram_cyc), .cpu_stb(mem_stb), .cpu_we(mem_we), .cpu_lock(mem_lock),
         .cpu_addr(memory_location(mem_addr)), .cpu_sel(mem_sel), .cpu_wdata(mem_wdata), .cpu_stall(ram_stall), .cpu_ack(ram_ack),
-        .dma_req, .dma_we, .dma_addr(dma_mem_addr), .dma_wdata(dma_write_data),
+        .dma_req, .dma_we, .dma_addr(dma_mem_addr), .dma_wdata(dma_mem_wdata), .dma_sel(dma_mem_sel),
         .dma_snoop_req, .dma_snoop_grant, .dma_busy, .dma_ack(dma_mem_ack), .dma_rdata(dma_mem_rdata),
         .copy_active(shadow_busy), .copy_stb(shadow_stb), .copy_addr(shadow_addr), .copy_wdata(shadow_wdata),
         .copy_stall(shadow_stall), .copy_ack(shadow_ack),
@@ -248,16 +249,24 @@ module qmtech_486 #(
     wire com_cyc, com_baud_port, pic_cyc, com_ack, pic_ack, com_irq;
     wire pit_cyc, pit_system_port, pit_ack, pit_irq, speaker;
     wire rtc_cyc, rtc_ack, rtc_irq;
-    wire dma_cyc, dma_page_port, dma_ack;
+    wire dma_cyc, dma_ack;
     wire [31:0] dma_rdata;
-    wire mixer_cyc, mixer_ack, pcm_filter_bypass, pcm_stereo;
-    wire [31:0] mixer_rdata;
+    wire [7:0] dma_dreq, dma_dack;
+    wire [15:0] dma_read_data, dma_write_data;
+    wire mixer_cyc, mixer_ack, sbcfg_cyc, sbcfg_ack, pcm_filter, pcm_stereo;
+    wire [31:0] mixer_rdata, sbcfg_rdata;
     wire opl_cyc, opl_ack;
     wire [31:0] opl_rdata;
-    wire dsp_cyc, dsp_ack, dsp_irq, dma_dreq, dma_dack;
+    wire dsp_cyc, dsp_ack, dsp_irq, dsp_irq8, dsp_irq16;
+    wire dsp_dreq8, dsp_dreq16;
+    wire [7:0] dsp_dma8_wdata;
+    wire [15:0] dsp_dma16_wdata;
     wire [31:0] dsp_rdata;
-    wire [7:0] dma_data;
-    wire [5:0] master_volume, fm_volume, pcm_volume, line_volume;
+    wire [3:0] sb_card_type, sb_irq_select;
+    wire [2:0] sb_dma8, sb_dma16;
+    wire [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, output_switches;
+    wire [1:0] output_gain_l, output_gain_r;
+    wire [3:0] treble_l, treble_r, bass_l, bass_r;
     wire mpu_cyc, mpu_ack, mpu_irq;
     wire [31:0] mpu_rdata;
     wire dsp_midi_valid, mpu_midi_valid, midi_ready, midi_byte_valid;
@@ -281,20 +290,45 @@ module qmtech_486 #(
         .vga_cyc(vga_io_cyc), .vga_ack(vga_io_ack), .vga_rdata(vga_io_rdata),
         .vga_stall(vga_io_stall), .vga_underrun, .vga_frame_visible,
         .vga_timing_port, .vesa_port,
-        .dma_cyc, .dma_page_port, .dma_ack, .dma_busy, .dma_rdata,
+        // The DMA controllers accept every strobe and acknowledge later.
+        .dma_cyc, .dma_page_port(), .dma_ack, .dma_busy(1'b0), .dma_rdata,
         .mixer_cyc, .mixer_ack, .mixer_rdata,
         .opl_cyc, .opl_ack, .opl_rdata,
         .dsp_cyc, .dsp_ack, .dsp_rdata,
         .mpu_cyc, .mpu_ack, .mpu_rdata,
         .sc55_cyc(sc55_io_cyc), .sc55_ack(sc55_io_ack), .sc55_rdata(sc55_io_rdata),
+        .sbcfg_cyc, .sbcfg_ack, .sbcfg_rdata,
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );
 
-    sbpro_mixer mixer (
-        .clk(wb_clk), .reset(cpu_reset), .cyc(mixer_cyc), .stb(io_stb), .we(io_we),
-        .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(mixer_ack), .rdata(mixer_rdata),
-        .master_volume, .fm_volume, .pcm_volume, .line_volume, .pcm_stereo, .pcm_filter_bypass
+    // Sound Blaster 16 mixer (CT1745) and the card configuration at 52Ch:
+    // card type (SB 2.0, SB Pro 2 or SB16), IRQ and DMA channels. The
+    // configuration survives CPU resets.
+    sb_mixer mixer (
+        .clk(wb_clk), .reset(cpu_reset), .config_reset(!clock_ready),
+        .cyc(mixer_cyc), .config_cyc(sbcfg_cyc), .stb(io_stb), .we(io_we), .sel(io_sel), .wdata(io_wdata),
+        .ack(mixer_ack), .config_ack(sbcfg_ack), .rdata(mixer_rdata), .config_rdata(sbcfg_rdata),
+        .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16), .mpu_irq,
+        .card_type(sb_card_type), .irq_select(sb_irq_select), .dma8_channel(sb_dma8), .dma16_channel(sb_dma16),
+        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .output_switches,
+        .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_stereo, .pcm_filter
     );
+    // The DSP's 8-bit and 16-bit requests go to the configured channels.
+    // With both set to the same channel the DSP moves 16-bit samples as
+    // byte pairs over the 8-bit channel and never raises dreq16.
+    // The card's interrupt goes to the configured IRQ; 2 means IRQ 9 on the AT.
+    wire [10:0] sb_irq = {dsp_irq && sb_irq_select == 4'd10, dsp_irq && sb_irq_select == 4'd2, 1'b0,
+                          dsp_irq && sb_irq_select == 4'd7, 1'b0, dsp_irq && sb_irq_select == 4'd5, 5'b0};
+    wire sb_dma16_separate = sb_dma16 != sb_dma8;
+    for (genvar channel = 0; channel < 8; channel++) begin : dma_request
+        assign dma_dreq[channel] = (dsp_dreq8 && sb_dma8 == 3'(channel)) ||
+                                   (dsp_dreq16 && sb_dma16_separate && sb_dma16 == 3'(channel));
+    end
+    wire dsp_dack8 = dma_dack[sb_dma8];
+    wire dsp_dack16 = sb_dma16_separate && dma_dack[sb_dma16];
+    // At most one DACK is high per clock, and the controller samples the
+    // write data with it.
+    assign dma_write_data = |dma_dack[7:5] ? dsp_dma16_wdata : {8'h00, dsp_dma8_wdata};
 
     // General MIDI. The DSP's MIDI commands and the MPU-401 share one
     // 31,250-baud port, which paces the bytes to the SC-55. The board has no
@@ -313,7 +347,6 @@ module qmtech_486 #(
     if (DDR3_ENABLED) begin : video
         wire pixel_clk, opl_clk, fm_valid;
         wire signed [15:0] fm_pcm [1:0];
-        wire [15:0] dsp_pcm;
         // The SC-55 or MT-32 family synth survives CPU resets. Its output
         // reaches the mixer's line input through the resampler.
         wire synth_pcm_valid, synth_running, synth_la32, line_request, line_valid;
@@ -338,13 +371,27 @@ module qmtech_486 #(
             .request(line_request), .out_valid(line_valid), .out_left(line_pcm[0]), .out_right(line_pcm[1]),
             .slips()
         );
-        sbpro_dsp #(.WB_HZ(WB_HZ)) dsp (
+        // Sound Blaster DSP at 220h. Recording delivers silence: the board
+        // has no analog input. Its frames reach the HDMI mix through the
+        // resampler.
+        wire dac_valid, dac_streaming, dac_muted, voice_request, voice_valid;
+        wire signed [15:0] dac_left, dac_right;
+        wire [15:0] dac_phase;
+        wire signed [15:0] voice_pcm [1:0];
+        sb_dsp #(.WB_HZ(WB_HZ)) dsp (
             .clk(wb_clk), .reset(cpu_reset), .cyc(dsp_cyc), .stb(io_stb), .we(io_we),
             .addr(io_addr[3:2]), .sel(io_sel), .wdata(io_wdata), .ack(dsp_ack), .rdata(dsp_rdata),
-            // The board has no analog ADC. An idle unsigned input is midscale.
-            .stereo(pcm_stereo), .irq(dsp_irq), .dreq(dma_dreq), .dack(dma_dack), .dma_data,
-            .adc_sample(8'h80), .dma_write_data, .pcm(dsp_pcm),
+            .card_type(sb_card_type), .sbpro_stereo(pcm_stereo), .dma16_on_dma8(!sb_dma16_separate),
+            .irq(dsp_irq), .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16),
+            .dreq8(dsp_dreq8), .dack8(dsp_dack8), .dma8_rdata(dma_read_data[7:0]), .dma8_wdata(dsp_dma8_wdata),
+            .dreq16(dsp_dreq16), .dack16(dsp_dack16), .dma16_rdata(dma_read_data), .dma16_wdata(dsp_dma16_wdata),
+            .dac_valid, .dac_left, .dac_right, .dac_phase, .dac_streaming, .dac_muted,
             .midi_valid(dsp_midi_valid), .midi_data(dsp_midi_data), .midi_ready
+        );
+        sb_resampler voice_resampler (
+            .clk(wb_clk), .reset(cpu_reset), .dac_valid, .dac_left, .dac_right, .dac_phase,
+            .dac_streaming, .dac_muted, .request(voice_request), .out_valid(voice_valid),
+            .out_left(voice_pcm[0]), .out_right(voice_pcm[1])
         );
         wire opl_legacy_alias = {io_addr, 2'b00} == 16'h0228;
         sbpro_fm #(.WB_HZ(WB_HZ)) fm (
@@ -357,8 +404,10 @@ module qmtech_486 #(
         vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(RAM_COMBINE_WRITES),
                       .HDMI_INVERT(HDMI_INVERT)) device (
             .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .speaker,
-            .master_volume, .fm_volume, .pcm_volume, .line_volume, .pcm_filter_bypass,
-            .pixel_clk, .opl_clk, .fm_valid, .fm_pcm, .dsp_pcm, .line_request, .line_valid, .line_pcm,
+            .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .output_switches,
+            .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_filter,
+            .pixel_clk, .opl_clk, .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm,
+            .line_request, .line_valid, .line_pcm,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
             .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
@@ -371,7 +420,8 @@ module qmtech_486 #(
             .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
         );
     end else begin : no_video
-        assign {dsp_ack, dsp_rdata, dsp_irq, dma_dreq, dma_write_data, dsp_midi_valid, dsp_midi_data} = '0;
+        assign {dsp_ack, dsp_rdata, dsp_irq, dsp_irq8, dsp_irq16, dsp_dreq8, dsp_dreq16, dsp_dma8_wdata,
+                dsp_dma16_wdata, dsp_midi_valid, dsp_midi_data} = '0;
         assign {sc55_io_ack, sc55_io_rdata, sc55_cyc, sc55_stb, sc55_we, sc55_addr, sc55_sel, sc55_wdata} = '0;
         assign {opl_ack, opl_rdata, vga_io_ack, vga_io_stall, vga_io_rdata, vga_mem_ack, vga_mem_stall, vga_mem_rdata, vga_underrun, vga_frame_visible,
                 video_cyc, video_stb, video_we, video_addr, video_sel, video_wdata} = '0;
@@ -405,7 +455,8 @@ module qmtech_486 #(
     dual_pic interrupt_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),
-        .irq_inputs({6'b0, mpu_irq, rtc_irq, 2'b0, dsp_irq, com_irq, 2'b0, kbd_irq, pit_irq}),
+        .irq_inputs({5'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], 1'b0, sb_irq[5], com_irq, 2'b0,
+                     kbd_irq, pit_irq}),
         .inta_start, .inta_second, .irq(irq_pending), .irq_vector
     );
 
@@ -425,12 +476,12 @@ module qmtech_486 #(
         .clk(wb_clk), .reset(cpu_reset), .cyc(rtc_cyc), .stb(io_stb), .we(io_we),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(rtc_ack), .rdata(rtc_rdata), .irq(rtc_irq)
     );
-    isa_dma dma_controller (
+    isa_dma #(.WB_HZ(WB_HZ)) dma_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(dma_cyc), .stb(io_stb), .we(io_we),
-        .page_port(dma_page_port), .addr(io_addr[3:2]), .sel(io_sel), .wdata(io_wdata), .ack(dma_ack), .rdata(dma_rdata),
-        .dreq(dma_dreq), .dack(dma_dack), .terminal(), .data(dma_data),
-        .mem_req(dma_req), .mem_we(dma_we), .mem_addr(dma_mem_addr),
-        .mem_busy(dma_busy), .mem_ack(dma_mem_ack), .mem_rdata(dma_mem_rdata)
+        .addr(io_addr[7:2]), .sel(io_sel), .wdata(io_wdata), .ack(dma_ack), .rdata(dma_rdata),
+        .dreq(dma_dreq), .dack(dma_dack), .terminal(), .read_data(dma_read_data), .write_data(dma_write_data),
+        .mem_req(dma_req), .mem_we(dma_we), .mem_addr(dma_mem_addr), .mem_wdata(dma_mem_wdata),
+        .mem_sel(dma_mem_sel), .mem_ack(dma_mem_ack), .mem_rdata(dma_mem_rdata)
     );
 
     localparam int PWM_COUNTER_BITS = WB_HZ >= 75_000_000 ? 17 : 16;

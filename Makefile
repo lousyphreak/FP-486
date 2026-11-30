@@ -18,9 +18,9 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech
 	memory/rom_shadow.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv \
 	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
-	io/sbpro_mixer.sv io/sbpro_fm.sv io/sbpro_dsp.sv io/mpu401.sv io/midi_port.sv \
+	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
-	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv \
+	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv \
 	debug/ram_counters.sv)
 SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
@@ -36,7 +36,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate cache-test shadow-test arbiter-test resampler-test synth-test
+.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test synth-test
 
 all: bios
 
@@ -46,18 +46,23 @@ bitstream: $(BITSTREAM)
 
 # DOS tools, built with Open Watcom (WATCOM, default /opt/watcom).
 WATCOM ?= /opt/watcom
-dos: build/dos/SYNTH.EXE
+dos: build/dos/SYNTH.EXE build/dos/SBCFG.EXE
 
 build/dos/SYNTH.EXE: firmware/dos/synth.c
 	mkdir -p $(@D)
 	cd $(@D) && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$$PATH \
 	    wcl -q -bt=dos -ms -3 -os -wx -we -fe=SYNTH.EXE $(abspath $<)
 
+build/dos/SBCFG.EXE: firmware/dos/sbcfg.c
+	mkdir -p $(@D)
+	cd $(@D) && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$$PATH \
+	    wcl -q -bt=dos -ms -os -wx -we -fe=SBCFG.EXE $(abspath $<)
+
 pico:
 	cmake -S firmware/pico -B build/pico
 	+cmake --build build/pico
 
-MIDI_TB_RTL := rtl/io/sbpro_dsp.sv rtl/io/mpu401.sv rtl/io/midi_port.sv rtl/io/sim/midi_tb.sv
+MIDI_TB_RTL := rtl/io/sb_dsp.sv rtl/io/mpu401.sv rtl/io/midi_port.sv rtl/io/sim/midi_tb.sv
 
 midi-test: build/midi-tb/Vmidi_tb
 	$<
@@ -103,6 +108,74 @@ build/mpu-tb/%/Vmpu_tb: $(MPU_TB_RTL) rtl/io/sim/mpu_tb.cpp rtl/io/sim/mpu_dosbo
 	    -CFLAGS "-O2 -DCLOCK_HZ=$* -I$(abspath rtl/io/sim) -I$(abspath $(dir $(MPU_REF))) -I$(abspath $(dir $(MPU_REF))stub)" \
 	    $(MPU_TB_RTL) $(abspath rtl/io/sim/mpu_tb.cpp)
 
+# Both DMA controllers behind the I/O decode, the RAM arbiter and a 64-line
+# RAM cache, against an 8237A model and a memory model. Seeds run in
+# parallel. dma-mutate breaks the RTL on purpose and checks that the
+# testbench notices each change.
+DMA_TB_RTL := rtl/board/memory_map_pkg.sv rtl/bus/wb_io_decode.sv rtl/bus/wb_ram_arbiter.sv rtl/io/isa_dma.sv \
+	rtl/memory/ddr_write_buffer.sv rtl/memory/ram_cache.sv rtl/io/sim/dma_tb.sv
+DMA_SEEDS ?= 1 2 3 4 5 6 7 8
+DMA_RUNS ?= 300
+DMA_FUZZ ?= 20000
+
+dma-test: build/dma-tb/Vdma_tb
+	printf '%s\n' $(DMA_SEEDS) | xargs -P $(MPU_JOBS) -I{} $< {} $(DMA_RUNS) $(DMA_FUZZ)
+
+dma-mutate:
+	python3 rtl/io/sim/dma_mutate.py --build build/dma-tb
+
+build/dma-tb/Vdma_tb: $(DMA_TB_RTL) rtl/io/sim/dma_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module dma_tb --Mdir $(@D) -CFLAGS "-O2 -std=c++20" \
+	    $(DMA_TB_RTL) $(abspath rtl/io/sim/dma_tb.cpp)
+
+# The Sound Blaster DSP and mixer against DOSBox Staging's Sound Blaster
+# (GPL-2.0-or-later) at the MPU-401's release, checked, prepared by
+# sb_reference_patch.py and compiled into the testbench. Each card type runs
+# the scenarios and random runs at the board's 100 MHz. sb-mutate breaks the
+# RTL on purpose and checks that the testbench notices each change.
+SB_REF_URL := https://raw.githubusercontent.com/dosbox-staging/dosbox-staging/$(MPU_REF_COMMIT)/src/hardware/audio
+SB_REF_SHA256 := 34ce7e3e958a1ec40ce42c811601ceb12be49a2263098ad611e7e6e17be4f3df
+SB_REF_HEADER_SHA256 := 3caef525cb2666b1b31df4b753932e337c03807a46f46c4d7d18f1263ebfeb5f
+SB_REF_DIR := build/sb-tb/reference
+SB_REF := $(SB_REF_DIR)/soundblaster_tb.cpp
+SB_REF_STUBS := private/cms.h private/gus.h hardware/audio/opl.h audio/mixer.h audio/channel_names.h \
+	config/config.h config/setup.h hardware/dma.h hardware/pic.h hardware/port.h hardware/timer.h ints/bios.h \
+	midi/midi.h misc/messages.h misc/notifications.h misc/support.h shell/autoexec.h shell/shell.h \
+	utils/bit_view.h utils/bitops.h utils/math_utils.h utils/rwqueue.h utils/string_utils.h
+SB_TB_RTL := rtl/io/sb_mixer.sv rtl/io/sb_dsp.sv rtl/io/sim/sb_tb.sv
+SB_SCENARIOS := detect pcm8 stereo highspeed adpcm pcm16 pause irq record speaker midi
+SB_CARDS := 3 4 6
+SB_FUZZ_SEEDS ?= 1 2 3 4 5 6 7 8
+SB_FUZZ_STEPS ?= 3000
+SB_JOBS ?= $(shell nproc)
+
+sb-test: build/sb-tb/Vsb_tb
+	{ for card in $(SB_CARDS); do printf "$$card %s\n" $(SB_SCENARIOS); \
+	  printf "$$card fuzz %s $(SB_FUZZ_STEPS)\n" $(SB_FUZZ_SEEDS); done; echo 6 config; } | \
+	    xargs -P $(SB_JOBS) -L 1 $<
+
+sb-mutate: $(SB_REF)
+	python3 rtl/io/sim/sb_mutate.py --build build/sb-tb
+
+$(SB_REF): rtl/io/sim/sb_reference_patch.py
+	mkdir -p $(@D)/private $(addprefix $(@D)/stub/,$(sort $(dir $(SB_REF_STUBS))))
+	touch $(addprefix $(@D)/stub/,$(SB_REF_STUBS))
+	curl -sSfL -o $(@D)/soundblaster.cpp.tmp $(SB_REF_URL)/soundblaster.cpp
+	echo "$(SB_REF_SHA256)  $(@D)/soundblaster.cpp.tmp" | sha256sum -c --quiet
+	curl -sSfL -o $(@D)/private/soundblaster.h.tmp $(SB_REF_URL)/private/soundblaster.h
+	echo "$(SB_REF_HEADER_SHA256)  $(@D)/private/soundblaster.h.tmp" | sha256sum -c --quiet
+	mv $(@D)/private/soundblaster.h.tmp $(@D)/private/soundblaster.h
+	mv $(@D)/soundblaster.cpp.tmp $(@D)/soundblaster.cpp
+	python3 rtl/io/sim/sb_reference_patch.py $(@D)/soundblaster.cpp $@
+
+build/sb-tb/Vsb_tb: $(SB_TB_RTL) rtl/io/sim/sb_tb.cpp rtl/io/sim/sb_dosbox.h $(SB_REF)
+	mkdir -p $(@D)/obj
+	+verilator --cc --exe --build -j 8 --top-module sb_tb -GCLOCK_HZ=100000000 --Mdir $(@D)/obj \
+	    -CFLAGS "-O2 -std=c++20 -DNDEBUG -DCLOCK_HZ=100000000 -I$(abspath rtl/io/sim) -I$(abspath $(SB_REF_DIR)) \
+	    -I$(abspath $(SB_REF_DIR))/stub" $(SB_TB_RTL) $(abspath rtl/io/sim/sb_tb.cpp)
+	cp $(@D)/obj/Vsb_tb $@
+
 # A 64-line cache forces evictions. 16,384 lines in two ways matches the board.
 CACHE_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/sim/xpm_memory_sdpram.sv rtl/memory/ddr_write_buffer.sv \
 	rtl/memory/ram_cache.sv rtl/memory/sim/ram_cache_tb.sv
@@ -129,6 +202,23 @@ build/resampler-tb/Vsynth_resampler: rtl/audio/synth_resampler.sv rtl/audio/synt
 	+verilator --cc --exe --build -j 8 --top-module synth_resampler --Mdir $(@D) \
 	    -GCOEFFICIENT_FILE='"$(abspath rtl/audio/synth_resampler.mem)"' \
 	    rtl/audio/synth_resampler.sv $(abspath rtl/audio/sim/synth_resampler_tb.cpp)
+
+sb-resampler-test: build/sb-resampler-tb/Vsb_resampler
+	$< rtl/audio/sb_resampler.mem
+
+build/sb-resampler-tb/Vsb_resampler: rtl/audio/sb_resampler.sv rtl/audio/sb_resampler.mem rtl/audio/sim/sb_resampler_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 -O3 --top-module sb_resampler --Mdir $(@D) -CFLAGS -O2 \
+	    -GCOEFFICIENT_FILE='"$(abspath rtl/audio/sb_resampler.mem)"' \
+	    rtl/audio/sb_resampler.sv $(abspath rtl/audio/sim/sb_resampler_tb.cpp)
+
+mixer-test: build/mixer-tb/Vaudio_mixer
+	$<
+
+build/mixer-tb/Vaudio_mixer: rtl/audio/audio_mixer.sv rtl/audio/sim/audio_mixer_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module audio_mixer --Mdir $(@D) -CFLAGS -O2 \
+	    rtl/audio/audio_mixer.sv $(abspath rtl/audio/sim/audio_mixer_tb.cpp)
 
 # Uses your own ROM dumps: SC-55 directories as in rtl/audio/sc55/README.md,
 # and MT-32 family control, PCM and reverb ROMs as in rtl/audio/mt32/README.md.
@@ -192,7 +282,7 @@ build/led_gamma.mem: Makefile
 	mkdir -p build
 	python3 -c 'for level in range(256): print(f"{round(4096 * (level / 255) ** 2.2):04x}")' > $@
 
-$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sc55/sc55_timing.tcl
+$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl
 	mkdir -p "$(@D)"
-	cp $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem "$(@D)/"
+	cp $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem "$(@D)/"
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

@@ -88,7 +88,7 @@ int main() {
     // 38h sends one byte. The next command byte is parsed normally.
     dsp_write(0x38); dsp_write(0x90);
     dsp_write(0xe1);
-    CHECK(dsp_get() == 0x03 && dsp_get() == 0x02, "DSP version after 38h");
+    CHECK(dsp_get() == 0x04 && dsp_get() == 0x05, "DSP version after 38h");
     expect_bytes({0x90}, "DSP 38h");
 
     // UART mode: every write is MIDI, including command codes, until reset.
@@ -97,12 +97,12 @@ int main() {
     expect_bytes({0x90, 0x3c, 0x64, 0x38, 0xe1}, "DSP UART");
     dsp_full_reset();
     dsp_write(0xe1);
-    CHECK(dsp_get() == 0x03 && dsp_get() == 0x02, "DSP version after leaving UART mode");
+    CHECK(dsp_get() == 0x04 && dsp_get() == 0x05, "DSP version after leaving UART mode");
     expect_bytes({}, "DSP after reset");
 
     // MIDI read commands are accepted without effect.
     dsp_write(0x30); dsp_write(0x31); dsp_write(0xe1);
-    CHECK(dsp_get() == 0x03 && dsp_get() == 0x02, "DSP version after 30h/31h");
+    CHECK(dsp_get() == 0x04 && dsp_get() == 0x05, "DSP version after 30h/31h");
 
     // MPU-401: idle status, reset acknowledge, version, revision.
     CHECK(mpu_status() == 0xbf, "MPU idle status %02x", mpu_status());
