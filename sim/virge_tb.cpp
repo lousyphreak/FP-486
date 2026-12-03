@@ -1,0 +1,2055 @@
+// Verilator testbench for the S3 ViRGE/DX core (virge.sv), phases 1 and 2:
+// host interface, PCI configuration, extended registers, address decode,
+// FIFOs, status and interrupts, S3d register file, the CPU path to video
+// memory through the MIU, VGA (registers, graphics controller, CRTC timing,
+// DAC) and the display, compared frame by frame with 86Box's renderer.
+//
+// The reference is 86Box's vid_s3_virge.c at a pinned commit, patched by
+// virge_reference_patch.py and run in the stub environment of
+// virge_ref_env.c. Both take the same host accesses. Where 86Box does not
+// model something, a databook model in this file stands in.
+//
+// Video memory sits behind a DDR3 model with random stalls (including
+// another master's 16-line turns) and a latency from idle up to 400 clocks.
+// Results must not depend on it.
+//
+// Deviations from 86Box. The reference is patched to follow the databook
+// for these (see virge_reference_patch.py):
+//   - SR08 is 8 bits; SR09-SR1C need SR08 = xxxx0110b; nothing above SR1F.
+//   - CR36 (bits 7-2), CR37, CR68, CR6F need CR39 = A5h; CR37 does not use
+//     the CR38 key; CR2D-CR30 are read-only; nothing from CRA0 up.
+//   - CR33 bit 2 and CR5C read back as written.
+//   - CR31, CR35, CR51, CR69 and CR6A are separate registers. The CPU bank
+//     is CR6A bits 5-0 when non-zero, else CR51 bits 3-2 and CR35 bits 3-0,
+//     enabled by CR31 bit 0; display start bits 19-16 are CR69 bits 3-0
+//     when non-zero, else CR51 bits 1-0 and CR31 bits 5-4. 86Box aliases
+//     them to two variables the last write sets.
+//   - The CRTC offset counts 8-byte units at 24 bpp too (86Box: 3/4 of it).
+//   - No PCI capability bytes above the header.
+//   - SR09 bit 7: with MMIO enabled, port accesses to SR08 and up and CR19
+//     and up are ignored and read FFh (86Box does not implement the bit).
+// Compared against the databook model here instead of 86Box:
+//   - MM8504: interrupt enables at the databook positions (HD 7, CD 12,
+//     3DF 13), free S3d slots and engine idle from the real FIFO, bit 3 for
+//     the command FIFO (86Box sets it with bit 6 when its S3d queue drains),
+//     bits 15-14 read 0.
+//   - MM850C keeps bits 4 and 1-0 only; bits 9-6 show the free command slots.
+//   - MM8200-MM8224 read back (86Box returns FFFFFFFFh) and are reset with the
+//     S3d engine; the DMA registers are plain storage.
+//   - The PCI configuration mirror at MMIO 8000h-80FFh (86Box sends these
+//     accesses to the VGA ports).
+//   - S3d registers are one physical register per mnemonic, shared between
+//     2D and 3D (86Box keeps separate 2D and 3D copies), store only their
+//     documented bits, accept byte enables, and all read back.
+//   - Streams registers (MM8180-MM81FC) keep their documented bits (databook
+//     20), read FFFFFFFFh where there is no register, and MM81EC starts at
+//     3000h. 86Box keeps whole dwords for some and FFFFFFFFh for others.
+//   - The 64 KiB linear window (CR58 size 00b), which 86Box routes through
+//     its VGA path: CR6A bits 5-0 select the bank when CR31 bit 0 is set,
+//     checked against video memory directly.
+//   - PCI command starts at 0 (86Box: 7); the testbench enables the card.
+//   - The expansion ROM BAR is disabled at reset (86Box maps the ROM at
+//     C0000h from power-on), decodes only with PCI memory space enabled,
+//     and decodes 64 KiB, the 32 KiB image twice.
+//   - New MMIO sits at BAR0 + 16 MiB (CR59 bits 7-2). 86Box uses the linear
+//     base from CR59 and CR5A, which differs when CR59 bits 1-0 or CR5A are
+//     set; such configurations are compared against the model only.
+//   - MM850C written with byte enables (86Box's byte path drops it).
+// 86Box shortcuts in VGA that the vga and display tests work around:
+//   - With chain 4, GR8 = FFh, no ALU function and GR1 = 0, 86Box takes a
+//     fast path for word and dword accesses: writes ignore the write mode
+//     and SR2, and reads leave the latches. The test splits such writes into
+//     bytes and reloads the latches with a byte read.
+//   - Chain 4 reads ignore read mode 1 (86Box returns the byte); the core
+//     does the colour compare, and such reads are not compared.
+//   - Odd/even is stored compactly by the core and sparsely by 86Box, so
+//     those accesses compare reads, not raw video memory.
+//   - With the linear window on, 86Box treats the whole VGA aperture as a
+//     plain frame buffer; the VGA tests keep it off.
+//   - CR31 bit 3 moves 86Box's window to 64 KiB at A0000h, but its address
+//     decode still follows GR6, so with GR6 at B0000h or B8000h nothing
+//     decodes (the core decodes A0000h-AFFFFh). Phase A avoids the pair.
+//   - 3DAh bits 5-4 toggle on every read in 86Box; the core shows two
+//     attribute outputs selected by AR12. 3DAh is read for its side effect.
+//   - 86Box's DAC mask starts at 0 and its CRTC power-on values differ; the
+//     tests program both first.
+//   - The text cursor: 86Box swaps foreground and background on its lines
+//     and blinks it with bit 4 of its frame counter; the core draws the
+//     foreground (IBM VGA) every 16 frames. compare_frame draws the cursor
+//     into the expected picture itself.
+//   - Frames: 86Box renders the CRTC's own raster; the core scales it into
+//     1280x720 HDMI, and compare_frame samples the reference the same way.
+#include <verilated.h>
+#include "Vvirge.h"
+#include "Vvirge___024root.h"
+#include "virge_ref.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+enum Space { SPACE_MEMORY = 0, SPACE_IO = 1, SPACE_CONFIG = 2 };
+constexpr uint32_t VRAM_BYTES = 4u << 20;
+constexpr uint32_t NEW_MMIO = 0x0100'0000;
+
+std::mt19937_64 rng;
+uint64_t rnd(uint64_t n) { return n ? rng() % n : 0; }
+bool chance(double p) { return std::uniform_real_distribution<double>(0, 1)(rng) < p; }
+// The memory model draws from its own generator, so the test's accesses
+// stay the same whatever the timing does.
+std::mt19937_64 mem_rng;
+uint64_t mem_rnd(uint64_t n) { return n ? mem_rng() % n : 0; }
+bool mem_chance(double p) { return std::uniform_real_distribution<double>(0, 1)(mem_rng) < p; }
+
+int failures;
+#define CHECK(cond, ...)                                                    \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);       \
+            std::fprintf(stderr, __VA_ARGS__);                              \
+            std::fprintf(stderr, "\n");                                     \
+            if (++failures >= 20) std::exit(1);                             \
+        }                                                                   \
+    } while (0)
+
+// ------------------------------------------------------------- DDR3 model
+// In-order controller: requests are accepted unless stalled and answered in
+// order after a random latency. Writes take effect when acknowledged.
+struct Ddr3 {
+    std::vector<uint8_t> mem = std::vector<uint8_t>(VRAM_BYTES, 0);
+    struct Req {
+        bool we;
+        uint32_t line;
+        uint16_t sel;
+        uint8_t data[16];
+        uint64_t due;
+    };
+    std::deque<Req> queue;
+    uint64_t last_due = 0, stall_until = 0;
+    int lat_min = 20, lat_max = 60;
+    double long_latency = 0.0, stall = 0.0, turn = 0.0;
+    uint64_t reads = 0, writes = 0, write_bytes = 0, partial_writes = 0;
+
+    void configure(const std::string &mode) {
+        if (mode == "fast") { lat_min = 1; lat_max = 4; }
+        else if (mode == "typical") { lat_min = 20; lat_max = 60; stall = 0.05; turn = 0.01; }
+        else if (mode == "slow") { lat_min = 40; lat_max = 400; long_latency = 0.2; stall = 0.2; turn = 0.03; }
+        else { std::fprintf(stderr, "unknown latency mode %s\n", mode.c_str()); std::exit(2); }
+    }
+};
+
+// -------------------------------------------------------------- testbench
+// HDMI raster for the display: 1650 x 750 pixel clocks, 1280 x 720 shown.
+constexpr int HDMI_LINE = 1650, HDMI_LINES = 750, VIEW_W = 1280, VIEW_H = 720;
+
+struct Tb {
+    Vvirge *top;
+    Ddr3 ddr;
+    uint64_t cycle = 0;
+    // The pixel clock runs at 74.25 MHz against the 100 MHz core clock,
+    // only while a test asks for pictures.
+    bool pixels = false;
+    double pixel_phase = 0;
+    int px = 0, py = 0;
+    uint64_t frames = 0;
+    std::vector<uint32_t> picture = std::vector<uint32_t>(VIEW_W * VIEW_H, 0);
+    std::vector<uint8_t> rom;
+    uint32_t rom_word = 0;
+    bool ack_now = false;
+    uint64_t launches = 0;
+    bool host_accepted = false, host_rvalid = false, host_hit = false;
+    uint32_t host_rdata = 0;
+
+    explicit Tb(const std::string &latency) {
+        top = new Vvirge;
+        ddr.configure(latency);
+        top->pixel_reset = 1;
+        top->reset = 1;
+        for (int i = 0; i < 8; i++) tick();
+        top->reset = 0;
+        tick();
+    }
+
+    void drive_memory() {
+        if (cycle >= ddr.stall_until && mem_chance(ddr.turn))
+            ddr.stall_until = cycle + 16 + mem_rnd(32);    // another master's turn
+        top->mem_stall = cycle < ddr.stall_until || mem_chance(ddr.stall);
+        ack_now = !ddr.queue.empty() && ddr.queue.front().due <= cycle;
+        top->mem_ack = ack_now;
+        if (ack_now) {
+            Ddr3::Req &r = ddr.queue.front();
+            uint8_t *line = &ddr.mem[r.line * 16];
+            if (r.we) {
+                for (int b = 0; b < 16; b++)
+                    if (r.sel >> b & 1) line[b] = r.data[b];
+            }
+            for (int w = 0; w < 4; w++)
+                top->mem_rdata[w] = r.we ? 0xdeadbeef : line[w*4] | line[w*4+1] << 8 |
+                                                        line[w*4+2] << 16 | (uint32_t) line[w*4+3] << 24;
+        }
+    }
+
+    void observe_memory() {
+        if (ack_now) {
+            CHECK(top->mem_cyc, "acknowledge outside a cycle");
+            ddr.queue.pop_front();
+        }
+        CHECK(ddr.queue.empty() || top->mem_cyc, "cycle dropped with %zu requests outstanding", ddr.queue.size());
+        if (top->mem_stb && !top->mem_stall) {
+            CHECK(top->mem_cyc, "strobe outside a cycle");
+            Ddr3::Req r{};
+            r.we = top->mem_we;
+            r.line = top->mem_addr;
+            r.sel = top->mem_sel;
+            for (int w = 0; w < 4; w++)
+                for (int b = 0; b < 4; b++) r.data[w*4+b] = top->mem_wdata[w] >> (b * 8);
+            int lat = ddr.lat_min + (int) mem_rnd(ddr.lat_max - ddr.lat_min + 1);
+            if (mem_chance(ddr.long_latency)) lat = 200 + (int) mem_rnd(201);
+            r.due = std::max(cycle + lat, ddr.last_due + 1);
+            ddr.last_due = r.due;
+            if (r.we) {
+                CHECK(r.sel != 0, "write with no byte enabled at line %x", r.line);
+                ddr.writes++;
+                ddr.write_bytes += __builtin_popcount(r.sel);
+                if (r.sel != 0xffff) ddr.partial_writes++;
+            } else {
+                CHECK(r.sel == 0xffff, "read with partial select");
+                ddr.reads++;
+            }
+            ddr.queue.push_back(r);
+        }
+    }
+
+    // One pixel clock: the raster position goes in, the colour of that
+    // position comes out.
+    void pixel_tick() {
+        top->cx = px;
+        top->cy = py;
+        top->pixel_clk = 0;
+        top->eval();
+        if (px < VIEW_W && py < VIEW_H) picture[py * VIEW_W + px] = top->rgb;
+        top->pixel_clk = 1;
+        top->eval();
+        if (++px == HDMI_LINE) {
+            px = 0;
+            if (++py == HDMI_LINES) { py = 0; frames++; }
+        }
+    }
+
+    void tick() {
+        drive_memory();
+        top->clk = 0;
+        top->eval();
+        observe_memory();
+        if (top->host_valid && top->host_ready) host_accepted = true;
+        if (top->host_valid) host_hit = top->host_hit;
+        if (top->host_rvalid) { host_rvalid = true; host_rdata = top->host_rdata; }
+        bool rom_read = top->rom_read;
+        uint32_t rom_addr = top->rom_addr;
+        if (pixels) {
+            for (pixel_phase += 0.7425; pixel_phase >= 1.0; pixel_phase -= 1.0) pixel_tick();
+            top->pixel_clk = 0;
+            top->eval();
+        }
+        top->clk = 1;
+        top->eval();
+        if (top->rootp->virge__DOT__launch) launches++;
+        if (rom_read) {
+            uint32_t a = rom_addr * 4;
+            rom_word = 0xffffffff;
+            if (a + 3 < rom.size())
+                rom_word = rom[a] | rom[a+1] << 8 | rom[a+2] << 16 | (uint32_t) rom[a+3] << 24;
+        }
+        top->rom_data = rom_word;
+        cycle++;
+    }
+
+    void run(int n) { for (int i = 0; i < n; i++) tick(); }
+
+    // Start the pixel clock with a few clocks of reset.
+    void start_pixels() {
+        if (pixels) return;
+        pixels = true;
+        top->pixel_reset = 1;
+        run(16);
+        top->pixel_reset = 0;
+    }
+
+    // Run to the start of the next HDMI frame.
+    void next_frame() {
+        uint64_t f = frames;
+        while (frames == f) tick();
+    }
+
+    // One host access. Returns the read data and whether the core claimed it.
+    uint32_t access(Space space, uint32_t addr, uint8_t sel, bool we, uint32_t data, bool *hit = nullptr) {
+        top->host_valid = 1;
+        top->host_space = space;
+        top->host_we = we;
+        top->host_addr = addr >> 2;
+        top->host_sel = sel;
+        top->host_wdata = data;
+        host_accepted = false;
+        uint64_t start = cycle;
+        while (!host_accepted) {
+            tick();
+            if (cycle - start > 200000) { std::fprintf(stderr, "host access %x not accepted\n", addr); std::exit(1); }
+        }
+        top->host_valid = 0;
+        if (hit) *hit = host_hit;
+        if (we) return 0;
+        while (!host_rvalid) {
+            tick();
+            if (cycle - start > 200000) { std::fprintf(stderr, "host read %x not answered\n", addr); std::exit(1); }
+        }
+        host_rvalid = false;
+        return host_rdata;
+    }
+};
+
+Tb *tb;
+
+// ------------------------------------------------------- paired accesses
+// Every access goes to the core and to the reference.
+uint8_t lane_mask(uint32_t addr, int size) { return ((1u << size) - 1) << (addr & 3); }
+
+void outb(uint16_t port, uint8_t v) {
+    tb->access(SPACE_IO, port & ~3u, lane_mask(port, 1), true, (uint32_t) v << (port & 3) * 8);
+    ref_io_write(port, v);
+}
+
+void outw(uint16_t port, uint16_t v) {
+    tb->access(SPACE_IO, port & ~3u, lane_mask(port, 2), true, (uint32_t) v << (port & 3) * 8);
+    ref_io_write(port, v & 0xff);
+    ref_io_write(port + 1, v >> 8);
+}
+
+// Read one I/O byte from both; returns the core's.
+uint8_t inb_pair(uint16_t port, uint8_t *ref) {
+    uint32_t d = tb->access(SPACE_IO, port & ~3u, lane_mask(port, 1), false, 0);
+    *ref = ref_io_read(port);
+    return d >> (port & 3) * 8;
+}
+
+void cfg_write(int addr, uint8_t v) {
+    tb->access(SPACE_CONFIG, addr & ~3, lane_mask(addr, 1), true, (uint32_t) v << (addr & 3) * 8);
+    ref_cfg_write(addr, v);
+}
+
+uint8_t cfg_read_core(int addr) {
+    return tb->access(SPACE_CONFIG, addr & ~3, lane_mask(addr, 1), false, 0) >> (addr & 3) * 8;
+}
+
+void mem_write(uint32_t addr, int size, uint32_t v, bool reference = true) {
+    tb->access(SPACE_MEMORY, addr & ~3u, lane_mask(addr, size), true, v << (addr & 3) * 8);
+    if (reference) ref_mem_write(addr, size, v);
+}
+
+uint32_t mem_read_core(uint32_t addr, int size, bool *hit = nullptr) {
+    uint32_t d = tb->access(SPACE_MEMORY, addr & ~3u, lane_mask(addr, size), false, 0, hit) >> (addr & 3) * 8;
+    return size == 4 ? d : d & ((1u << size * 8) - 1);
+}
+
+// --------------------------------------------------------- shared state
+// What the testbench has set up, so it knows where things are.
+struct State {
+    uint8_t misc = 0;
+    uint8_t sr_index = 0, cr_index = 0;
+    uint8_t cr[256] = {};
+    bool pci_mem = false, pci_io = false;
+    uint8_t adv = 0;                 // MM850C bits the core keeps
+    bool rom_enable = false;
+    uint16_t rom_base = 0x000c;
+    State() {
+        cr[0x36] = 0x12;
+        cr[0x37] = 0xe1;
+        cr[0x53] = 0x08;
+        cr[0x59] = 0x70;
+        cr[0x6c] = 0x01;
+    }
+} st;
+
+uint16_t crtc_port(int low) { return (st.misc & 1 ? 0x3d0 : 0x3b0) | low; }
+
+// Write a CRTC register. The copy in st is right only while the locks are
+// open, which is how the tests that rely on it run.
+void set_cr(uint8_t index, uint8_t v) {
+    outb(crtc_port(4), index);
+    outb(crtc_port(5), v);
+    st.cr_index = index;
+    st.cr[index] = index == 0x36 ? (v & 0xfc) | (st.cr[0x36] & 3) : v;
+}
+
+uint8_t get_cr(uint8_t index) {
+    outb(crtc_port(4), index);
+    st.cr_index = index;
+    uint8_t r;
+    uint8_t c = inb_pair(crtc_port(5), &r);
+    CHECK(c == r, "CR%02X core %02x reference %02x", index, c, r);
+    return c;
+}
+
+void set_misc(uint8_t v) {
+    outb(0x3c2, v);
+    st.misc = v;
+}
+
+void enable_card() {
+    cfg_write(4, 0x03);     // I/O and memory decode
+    st.pci_mem = true;
+    st.pci_io = true;
+    // PCI 2.1 6.2.5.2: the expansion ROM BAR is disabled at reset. 86Box
+    // maps the ROM at C0000h from power-on; turn that off.
+    cfg_write(0x30, 0x00);
+    st.rom_enable = false;
+    set_misc(0x01);         // colour: CRTC at 3D4h
+    set_cr(0x38, 0x48);
+    set_cr(0x39, 0xa5);
+    // The graphics controller as enhanced modes set it: chain 4 with
+    // extended memory, all planes, write mode 0, bit mask FFh. CPU bytes
+    // then reach video memory unchanged.
+    outb(0x3c4, 0x02);
+    outb(0x3c5, 0x0f);
+    outb(0x3c4, 0x04);
+    outb(0x3c5, 0x0e);
+    outb(0x3ce, 0x05);
+    outb(0x3cf, 0x40);
+    outb(0x3ce, 0x06);
+    outb(0x3cf, 0x05);
+    outb(0x3ce, 0x08);
+    outb(0x3cf, 0xff);
+}
+
+// MMIO window base for register accesses: new MMIO at BAR0 + 16 MiB.
+uint32_t new_mmio_base() { return ((uint32_t) (st.cr[0x59] & 0xfc) << 24) + NEW_MMIO; }
+
+// ===================================================================== tests
+
+uint32_t merge(uint32_t old, uint32_t v, uint8_t sel) {
+    for (int b = 0; b < 4; b++)
+        if (sel >> b & 1) old = (old & ~(0xffu << b * 8)) | (v & 0xffu << b * 8);
+    return old;
+}
+
+// Streams processor registers (databook 20): documented bits only,
+// FFFFFFFFh where there is no register, MM81EC from 3000h.
+struct StreamsModel {
+    uint32_t r[32];
+    static uint32_t mask(int i) {
+        static const uint32_t m[32] = {
+            0x77000000, 0x17ffffff, 0, 0, 0x77000fff, 0x00ffffff, 0x07ff07ff, 0,
+            0x07001c1c, 0, 0, 0, 0, 0, 0, 0,
+            0x003fffff, 0x003fffff, 0x00000fff, 0x00000077, 0x003fffff, 0x003fffff, 0x00000fff, 0xdff81ff8,
+            0x000007ff, 0x000007ff, 0x00000fff, 0x003db000, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff, 0x07ff07ff};
+        return m[i];
+    }
+    static bool defined(int i) { return !(i == 2 || i == 3 || i == 7 || (i >= 9 && i <= 15)); }
+    StreamsModel() {
+        std::memset(r, 0, sizeof r);
+        r[0x1b] = 0x3000;
+    }
+    void write(uint32_t off, uint8_t sel, uint32_t v) {
+        int i = (off & 0x7f) / 4;
+        r[i] = merge(r[i], v, sel) & mask(i);
+    }
+    uint32_t read(uint32_t off) const {
+        int i = (off & 0x7f) / 4;
+        return defined(i) ? r[i] : 0xffffffff;
+    }
+} streams;
+
+
+// Random traffic on the extended VGA registers and PCI configuration space.
+void test_regs(int steps) {
+    enable_card();
+    st.cr[0x59] = 0x70;
+    static const uint8_t keys38[] = {0x48, 0x48, 0x4b, 0xc8, 0x00, 0x08, 0x44};
+    static const uint8_t keys39[] = {0xa0, 0xa5, 0xa5, 0xbf, 0x00, 0x25, 0x85, 0x9f, 0xe5};
+    static const uint8_t keys08[] = {0x06, 0x06, 0x16, 0xf6, 0x00, 0x07, 0x0e, 0x86};
+    // The VGA alias in the new MMIO window (CR53 bit 3 stays set here).
+    auto alias = [](uint16_t port) { return new_mmio_base() + 0x8000 + port; };
+    auto alias_owned = [](uint16_t port) {
+        return port == 0x3c4 || port == crtc_port(4) || (port == 0x3c5 && st.sr_index >= 8) ||
+               (port == crtc_port(5) && st.cr_index >= 0x19);
+    };
+    for (int i = 0; i < steps; i++) {
+        if (st.pci_mem && chance(0.03)) {
+            // What a driver does after setting SR09 bit 7: reach the extended
+            // registers through MMIO, here to clear it again.
+            mem_write(alias(0x3c4), 2, 0x0608);
+            mem_write(alias(0x3c4), 2, (uint16_t) (rnd(128) << 8 | 0x09));
+            st.sr_index = 9;
+            continue;
+        }
+        if (st.pci_mem && chance(0.1)) {
+            // Extended registers through the VGA alias, bytes and words.
+            int kind = (int) rnd(6);
+            uint16_t ip = rnd(2) ? 0x3c4 : crtc_port(4);
+            bool seq = ip == 0x3c4;
+            uint8_t index = seq ? (chance(0.8) ? 0x08 + rnd(0x18) : 5 + rnd(251))
+                                : (chance(0.8) ? 0x19 + rnd(0x90) : rnd(256));
+            if (!seq && (index == 0x53 || index == 0x58 || index == 0x59 || index == 0x5a)) continue;
+            if (kind < 2) {
+                mem_write(alias(ip), 2, (uint16_t) (index | rnd(256) << 8));
+            } else if (kind < 3) {
+                mem_write(alias(ip), 1, index);
+                mem_write(alias(ip + 1), 1, rnd(256));
+            } else {
+                mem_write(alias(ip), 1, index);
+            }
+            if (seq) st.sr_index = index; else st.cr_index = index;
+            if (kind >= 3) {
+                for (uint16_t port : {ip, (uint16_t) (ip + 1)}) {
+                    uint32_t r, c = mem_read_core(alias(port), 1);
+                    ref_mem_read(alias(port), 1, &r);
+                    if (alias_owned(port))
+                        CHECK(c == r, "alias %03x (index %02x) core %02x reference %02x", port, index, c, r);
+                }
+            }
+            continue;
+        }
+        if (st.pci_mem && chance(0.03)) {
+            // Streams processor registers (databook 20), against the databook
+            // model: 86Box keeps whole dwords for some and reads others as
+            // FFFFFFFFh.
+            uint32_t off = 0x8180 + 4 * (uint32_t) rnd(32);
+            if (chance(0.6)) {
+                static const uint8_t sels[] = {0xf, 0xf, 0xf, 0x1, 0x2, 0x4, 0x8, 0x3, 0xc};
+                uint8_t sel = sels[rnd(9)];
+                uint32_t v = rng();
+                tb->access(SPACE_MEMORY, new_mmio_base() + off, sel, true, v);
+                streams.write(off, sel, v);
+            }
+            uint32_t c = mem_read_core(new_mmio_base() + off, 4);
+            CHECK(c == streams.read(off), "streams %04x core %08x expected %08x", off, c, streams.read(off));
+            continue;
+        }
+        if (chance(0.005)) {
+            // With I/O decode off nothing is claimed and writes are lost.
+            uint8_t cmd = (uint8_t) (rnd(2) << 5);
+            cfg_write(4, cmd | (st.pci_mem ? 2 : 0));
+            st.pci_io = false;
+            bool hit;
+            uint32_t d = tb->access(SPACE_IO, 0x3c4, 0x3, false, 0, &hit);
+            CHECK(!hit && d == 0xffffffff, "3C4h claimed with I/O decode off");
+            outb(0x3c4, rnd(256));
+            cfg_write(4, cmd | 1 | (st.pci_mem ? 2 : 0));
+            st.pci_io = true;
+            uint8_t r, c = inb_pair(0x3c4, &r);
+            CHECK(c == r && c == st.sr_index, "3C4h after I/O decode off: core %02x reference %02x expected %02x", c,
+                  r, st.sr_index);
+            continue;
+        }
+        if (chance(0.02)) {
+            // 3B0h-3BFh belong to the card only in mono mode (misc bit 0 clear).
+            uint16_t port = 0x3b0 + rnd(16);
+            bool hit;
+            uint32_t d = tb->access(SPACE_IO, port & ~3u, lane_mask(port, 1), false, 0, &hit);
+            if (!st.pci_io)
+                CHECK(!hit && d == 0xffffffff, "port %03x claimed with I/O decode off", port);
+            else if (st.misc & 1)
+                CHECK(!hit && d == 0xffffffff, "port %03x claimed in colour mode", port);
+            else {
+                // Phase 1 answers only the CRTC index there.
+                uint8_t r, c = inb_pair(0x3b4, &r);
+                CHECK(c == r && c == st.cr_index, "mono CRTC index core %02x reference %02x expected %02x", c, r, st.cr_index);
+            }
+            continue;
+        }
+        int op = (int) rnd(100);
+        if (op < 6) {
+            set_cr(0x38, keys38[rnd(7)]);
+        } else if (op < 12) {
+            set_cr(0x39, keys39[rnd(9)]);
+        } else if (op < 16) {
+            outb(0x3c4, 0x08);
+            outb(0x3c5, keys08[rnd(8)]);
+            st.sr_index = 8;
+        } else if (op < 36) {
+            // Any CRTC index. The mapping registers are left to the mapping
+            // test; the VGA core answers below CR19.
+            uint8_t index = chance(0.8) ? 0x19 + rnd(0x90) : rnd(256);
+            if (index == 0x53 || index == 0x58 || index == 0x59 || index == 0x5a) continue;
+            if (chance(0.3)) {
+                outw(crtc_port(4), index | (uint16_t) rnd(256) << 8);
+                st.cr_index = index;
+            } else
+                set_cr(index, rnd(256));
+        } else if (op < 50) {
+            uint8_t index = chance(0.8) ? 0x19 + rnd(0x90) : rnd(256);
+            outb(crtc_port(4), index);
+            st.cr_index = index;
+            if (index >= 0x19) {
+                uint8_t r, c = inb_pair(crtc_port(5), &r);
+                CHECK(c == r, "CR%02X core %02x reference %02x", index, c, r);
+            }
+        } else if (op < 62) {
+            uint8_t index = chance(0.8) ? 0x08 + rnd(0x18) : rnd(256);
+            if (index < 5) continue;
+            if (chance(0.5)) {
+                outb(0x3c4, index);
+                outb(0x3c5, rnd(256));
+            } else
+                outw(0x3c4, index | (uint16_t) rnd(256) << 8);
+            st.sr_index = index;
+        } else if (op < 72) {
+            uint8_t index = chance(0.8) ? 0x05 + rnd(0x1b) : 5 + rnd(251);
+            outb(0x3c4, index);
+            st.sr_index = index;
+            uint8_t r, c = inb_pair(0x3c5, &r);
+            CHECK(c == r, "SR%02X core %02x reference %02x", index, c, r);
+        } else if (op < 76) {
+            uint8_t r, c = inb_pair(0x3c4, &r);
+            CHECK(c == r, "3C4 core %02x reference %02x", c, r);
+            c = inb_pair(crtc_port(4), &r);
+            CHECK(c == r, "CRTC index core %02x reference %02x", c, r);
+        } else if (op < 80) {
+            set_misc(chance(0.7) ? 0x01 : rnd(2) ? 0x00 : 0x67);
+        } else if (op < 90) {
+            int addr = (int) rnd(chance(0.7) ? 0x40 : 0x100);
+            uint8_t c = cfg_read_core(addr), r = ref_cfg_read(addr);
+            CHECK(c == r, "config %02x core %02x reference %02x", addr, c, r);
+        } else {
+            // Writable configuration bytes; the command keeps I/O and memory
+            // decode on most of the time.
+            static const int writable[] = {0x04, 0x05, 0x07, 0x0d, 0x30, 0x31, 0x32, 0x33, 0x3c, 0x3d, 0x3f, 0x06};
+            int addr = writable[rnd(12)];
+            uint8_t v = rnd(256);
+            // I/O decode stays on (the port copies here assume it); memory
+            // decode goes off now and then.
+            if (addr == 0x04) {
+                v = chance(0.9) ? (v | 3) : (v | 1);
+                st.pci_mem = v & 2;
+            }
+            cfg_write(addr, v);
+        }
+    }
+    // Every register once more, with all locks open.
+    set_cr(0x38, 0x48);
+    set_cr(0x39, 0xa0);
+    for (int index = 0x19; index < 0x100; index++) get_cr(index);
+    for (int index = 5; index < 0x100; index++) {
+        outb(0x3c4, index);
+        uint8_t r, c = inb_pair(0x3c5, &r);
+        CHECK(c == r, "SR%02X core %02x reference %02x", index, c, r);
+    }
+    for (int addr = 0; addr < 0x100; addr++) {
+        uint8_t c = cfg_read_core(addr), r = ref_cfg_read(addr);
+        CHECK(c == r, "config %02x core %02x reference %02x", addr, c, r);
+    }
+}
+
+
+// ------------------------------------------------------- databook models
+// Expected address decode (databook 15.1, 15.2; PCI expansion ROM).
+enum Kind { K_NONE, K_LINEAR, K_MMIO, K_ROM };
+struct Expect {
+    Kind kind;
+    uint32_t offset;       // video memory offset, MMIO offset or ROM offset
+};
+
+uint32_t linear_size() {
+    static const uint32_t sizes[4] = {0x10000, 0x100000, 0x200000, 0x400000};
+    return sizes[st.cr[0x58] & 3];
+}
+
+Expect expect_decode(uint32_t a) {
+    if (!st.pci_mem) return {K_NONE, 0};
+    if ((st.cr[0x53] & 0x08) && (a >> 26) == (uint32_t) (st.cr[0x59] >> 2) && ((a >> 16) & 0x3ff) == 0x100)
+        return {K_MMIO, a & 0xffff};
+    if ((st.cr[0x58] & 0x10) || (st.adv & 0x10)) {
+        uint32_t size = linear_size();
+        uint32_t base = (((uint32_t) st.cr[0x59] << 24) | ((uint32_t) st.cr[0x5a] << 16)) & ~(size - 1);
+        if ((a & ~(size - 1)) == base) {
+            if (size == 0x10000)
+                return {K_LINEAR, (st.cr[0x31] & 1 ? (st.cr[0x6a] & 0x3fu) << 16 : 0) | (a & 0xffff)};
+            return {K_LINEAR, a & 0x3fffff};
+        }
+    }
+    if (st.cr[0x53] & 0x10) {
+        bool in = st.cr[0x53] & 0x20 ? a >= 0xb8000 && a < 0xc0000 : a >= 0xa0000 && a < 0xb0000;
+        if (in) return {K_MMIO, a & 0xffff};
+    }
+    if (st.rom_enable && (a >> 16) == st.rom_base) return {K_ROM, a & 0xffff};
+    return {K_NONE, 0};
+}
+
+enum MmioClass { M_IMAGE, M_PCI, M_STREAMS, M_MPC, M_VGA, M_STATUS, M_S3D, M_LPB, M_HOLE };
+MmioClass classify(uint32_t off) {
+    if (off < 0x8000 || (off >= 0xd000 && off < 0xf000)) return M_IMAGE;
+    if (off < 0x8100) return M_PCI;
+    if (off >= 0x8180 && off < 0x8200) return M_STREAMS;
+    if (off >= 0x8200 && off < 0x8300) return M_MPC;
+    if (off >= 0x83b0 && off < 0x83e0) return M_VGA;
+    if ((off & 0xff00) == 0x8500) return M_STATUS;
+    if (off >= 0xa000 && off < 0xc000) return M_S3D;
+    if (off >= 0xff00 && off < 0xff60) return M_LPB;
+    return M_HOLE;
+}
+
+// The address of an MMIO offset in the window the configuration enables,
+// or 0 if there is none.
+uint32_t mmio_addr(uint32_t off) {
+    if (!st.pci_mem) return 0;
+    if (st.cr[0x53] & 0x08) return new_mmio_base() + off;
+    if (st.cr[0x53] & 0x10) {
+        if (!(st.cr[0x53] & 0x20)) return 0xa0000 + off;
+        if (off >= 0x8000) return 0xb0000 + off;
+    }
+    return 0;
+}
+
+// Memory port controller registers (databook 21).
+struct MpcModel {
+    uint32_t r[10];
+    void reset() {
+        std::memset(r, 0, sizeof r);
+        r[0] = 0x00010400;
+        r[2] = 0x00000808;
+        r[3] = 0x08080810;
+    }
+    MpcModel() { reset(); }
+    static uint32_t mask(int i) {
+        static const uint32_t m[10] = {0x0001f7df, 0x00000787, 0x0001ffff, 0xffffffff, 0, 0, 0, 0,
+                                       0x007ffff8, 0x0ff80ffb};
+        return m[i];
+    }
+} mpc;
+
+
+// S3d registers (databook 19): one physical register per mnemonic.
+struct S3dModel {
+    std::map<int, uint32_t> regs;
+    uint64_t launches = 0;
+
+    // Physical register id, its documented bits, and whether it is the last
+    // register of a command's set. Built from Table 19-1 and 19.2-19.4.
+    static bool lookup(uint32_t off, int *id, uint32_t *mask, bool *last) {
+        int block = (off >> 10) & 7;          // A0 A4 A8 AC B0 B4
+        uint32_t x = off & 0x3fc;
+        *last = false;
+        if (block == 0) {
+            if (x < 0x100 || x > 0x1bc) return false;
+            *id = 0x1000 + (x - 0x100) / 4;
+            *mask = 0xffffffff;
+            return true;
+        }
+        if (block > 5) return false;
+        bool twod = block <= 3;
+        const uint32_t BASE = 0x003ffff8, XY = 0x07ff07ff, STRIDE = 0x0ff80ff8, COLOR = 0x00ffffff;
+        switch (x) {
+            case 0x0d4: *id = twod ? 1 : 2; *mask = BASE; return true;          // SRC_BASE / Z_BASE
+            case 0x0d8: *id = 3; *mask = BASE; return true;                      // DEST_BASE
+            case 0x0dc: *id = 4; *mask = XY; return true;                        // CLIP_L_R
+            case 0x0e0: *id = 5; *mask = XY; return true;                        // CLIP_T_B
+            case 0x0e4: *id = 6; *mask = STRIDE; return true;                    // DEST_SRC_STR
+            case 0x0e8:
+                if (block == 1 || block == 3) { *id = 7; *mask = 0xffffffff; return true; }   // MONO_PAT_0
+                if (!twod) { *id = 8; *mask = 0xff8; return true; }                           // Z_STRIDE
+                return false;
+            case 0x0ec:
+                if (block == 1 || block == 3) { *id = 9; *mask = 0xffffffff; return true; }   // MONO_PAT_1
+                if (block == 5) { *id = 10; *mask = BASE; return true; }                       // TEX_BASE
+                return false;
+            case 0x0f0:
+                if (block == 1 || block == 3) { *id = 11; *mask = COLOR; return true; }       // PAT_BG_CLR
+                if (block == 5) { *id = 12; *mask = COLOR; return true; }                      // TEX_BDR_CLR
+                return false;
+            case 0x0f4: *id = twod ? 13 : 14; *mask = COLOR; return true;        // PAT_FG_CLR / FOG_CLR
+            case 0x0f8:
+                if (block == 1) { *id = 15; *mask = COLOR; return true; }        // SRC_BG_CLR
+                if (block == 5) { *id = 16; *mask = COLOR; return true; }        // COLOR0
+                return false;
+            case 0x0fc:
+                if (block == 1) { *id = 17; *mask = COLOR; return true; }        // SRC_FG_CLR
+                if (block == 5) { *id = 18; *mask = COLOR; return true; }        // COLOR1
+                return false;
+            case 0x100: *id = 19; *mask = 0xffffffff; return true;               // CMD_SET
+        }
+        switch (block) {
+            case 1:
+                if (x == 0x104 || x == 0x108 || x == 0x10c) {
+                    *id = 0x100 + x; *mask = XY; *last = x == 0x10c; return true;
+                }
+                return false;
+            case 2:
+                if (x < 0x16c || x > 0x17c) return false;
+                *id = 0x200 + x;
+                *mask = x == 0x16c ? 0x07ff07ff : x == 0x178 ? 0x7ff : x == 0x17c ? 0x800007ff : 0xffffffff;
+                *last = x == 0x17c;
+                return true;
+            case 3:
+                if (x < 0x168 || x > 0x17c) return false;
+                *id = 0x300 + x;
+                *mask = x == 0x178 ? 0x7ff : x == 0x17c ? 0x300007ff : 0xffffffff;
+                *last = x == 0x17c;
+                return true;
+            case 4:
+                if (x < 0x144 || x > 0x17c || x == 0x154 || x == 0x160 || x == 0x164 || x == 0x168) return false;
+                *id = 0x400 + x;
+                *mask = x == 0x16c ? 0x07ff07ff : x == 0x178 ? 0x7ff : x == 0x17c ? 0x800007ff : 0xffffffff;
+                *last = x == 0x17c;
+                return true;
+            default:
+                if (x < 0x104 || x > 0x17c) return false;
+                *id = 0x500 + x;
+                *mask = x == 0x104 || x == 0x108 ? 0xfffff : x == 0x17c ? 0x87ff07ff : 0xffffffff;
+                *last = x == 0x17c;
+                return true;
+        }
+    }
+
+    void write(uint32_t off, uint8_t sel, uint32_t v) {
+        int id;
+        uint32_t mask;
+        bool last;
+        if (!lookup(off, &id, &mask, &last)) return;
+        uint32_t cmd = regs[19];
+        regs[id] = merge(regs[id], v, sel) & mask;
+        if (id == 19 ? !(regs[19] & 1) : last && (cmd & 1)) launches++;
+    }
+
+    uint32_t read(uint32_t off) {
+        int id;
+        uint32_t mask;
+        bool last;
+        return lookup(off, &id, &mask, &last) ? regs[id] : 0xffffffff;
+    }
+} s3d;
+
+// Wait until the S3d FIFO is empty and the engine idle, as a driver polls
+// MM8504 (bits 13-8 = 110000b).
+void wait_s3d_idle() {
+    uint32_t a = mmio_addr(0x8504);
+    for (int i = 0; i < 1000; i++) {
+        if (((mem_read_core(a, 4) >> 8) & 0x3f) == 0x30) return;
+    }
+    CHECK(false, "S3d engine never idle");
+}
+
+void open_locks() {
+    set_cr(0x38, 0x48);
+    set_cr(0x39, 0xa5);
+    outb(0x3c4, 0x08);
+    outb(0x3c5, 0x06);
+}
+
+// A recognisable pattern in all of video memory, loaded into the DDR3 model
+// and the reference directly; every dword differs.
+void preload_vram() {
+    uint8_t *ref = ref_vram();
+    for (uint32_t a = 0; a < VRAM_BYTES; a += 4) {
+        uint32_t v = 0x01000193u * (a / 4 + 7) ^ a;
+        for (int b = 0; b < 4; b++) tb->ddr.mem[a + b] = ref[a + b] = (uint8_t) (v >> 8 * b);
+    }
+}
+
+uint32_t ddr_dword(uint32_t offset) {
+    uint32_t v = 0;
+    for (int b = 3; b >= 0; b--) v = v << 8 | tb->ddr.mem[offset + b];
+    return v;
+}
+
+// Read one probe address from both sides and compare as far as the
+// reference can be compared.
+void probe(uint32_t a, bool mmio_dev) {
+    Expect e = expect_decode(a);
+    bool hit;
+    uint32_t c = mem_read_core(a, 4, &hit);
+    CHECK(hit == (e.kind != K_NONE), "%08x: core claim %d, expected kind %d", a, hit, e.kind);
+    if (e.kind == K_NONE) {
+        CHECK(c == 0xffffffff, "%08x: unclaimed read %08x", a, c);
+        // PCI 2.1 6.2.5.2: the ROM decodes only with memory space enabled;
+        // 86Box ignores the command register for it.
+        bool rom_off = st.rom_enable && !st.pci_mem && (a >> 16) == st.rom_base;
+        if (!rom_off)
+            CHECK(ref_mem_target(a) != REF_MAPPED, "%08x: the reference maps it (CR53 %02x CR58 %02x CR59 %02x CR5A %02x adv %02x mem %d)",
+                  a, st.cr[0x53], st.cr[0x58], st.cr[0x59], st.cr[0x5a], st.adv, st.pci_mem);
+        return;
+    }
+    uint32_t r;
+    int rt = ref_mem_read(a, 4, &r);
+    switch (e.kind) {
+        case K_LINEAR:
+            if (linear_size() == 0x10000) {
+                // 86Box sends this window through its VGA path; compare
+                // with video memory directly.
+                CHECK(c == ddr_dword(e.offset), "%08x: 64 KiB window (bank %02x, CR31 %02x) core %08x memory[%06x] %08x",
+                      a, st.cr[0x6a], st.cr[0x31], c, e.offset, ddr_dword(e.offset));
+                return;
+            }
+            CHECK(rt == REF_MAPPED, "%08x: linear, the reference does not map it (CR53 %02x CR58 %02x CR59 %02x CR5A %02x adv %02x)",
+                  a, st.cr[0x53], st.cr[0x58], st.cr[0x59], st.cr[0x5a], st.adv);
+            CHECK(c == r, "%08x: linear core %08x reference %08x", a, c, r);
+            return;
+        case K_ROM:
+            if (e.offset < 0x8000) {
+                CHECK(rt == REF_MAPPED, "%08x: ROM, the reference does not map it", a);
+                CHECK(c == r, "%08x: ROM core %08x reference %08x", a, c, r);
+            } else {
+                // The 32 KiB image repeats in the 64 KiB window.
+                uint32_t m;
+                ref_mem_read(a - 0x8000, 4, &m);
+                CHECK(c == m, "%08x: ROM mirror core %08x expected %08x", a, c, m);
+            }
+            return;
+        default:
+            break;
+    }
+    if (!mmio_dev) CHECK(rt == REF_MAPPED, "%08x: MMIO, the reference does not map it", a);
+    switch (classify(e.offset)) {
+        case M_IMAGE:
+        case M_HOLE:
+            CHECK(c == 0xffffffff, "%08x: MMIO %04x reads %08x", a, e.offset, c);
+            break;
+        case M_VGA: {
+            // Phase 1 answers the index registers and the extended registers;
+            // the rest of the VGA belongs to the VGA core (phase 2).
+            uint32_t mask = 0;
+            for (int b = 0; b < 4; b++) {
+                uint32_t port = 0x300 + (e.offset & 0xfc) + b;
+                bool own = port == 0x3c4 || port == 0x3d4 || (port == 0x3c5 && st.sr_index >= 8) ||
+                           (port == 0x3d5 && st.cr_index >= 0x19);
+                if (own) mask |= 0xffu << 8 * b;
+            }
+            if (!mmio_dev) CHECK((c & mask) == (r & mask), "%08x: VGA alias %04x core %08x reference %08x", a, e.offset, c, r);
+            break;
+        }
+        case M_STREAMS:
+            CHECK(c == streams.read(e.offset), "%08x: streams %04x core %08x expected %08x", a, e.offset, c,
+                  streams.read(e.offset));
+            break;
+        case M_PCI: {
+            uint32_t want = tb->access(SPACE_CONFIG, e.offset & 0xfc, 0xf, false, 0);
+            CHECK(c == want, "%08x: PCI mirror %04x core %08x config %08x", a, e.offset, c, want);
+            break;
+        }
+        case M_MPC: {
+            int i = (e.offset & 0xff) / 4;
+            uint32_t want = i < 10 ? mpc.r[i] : 0xffffffff;
+            CHECK(c == want, "%08x: MPC %04x core %08x expected %08x", a, e.offset, c, want);
+            break;
+        }
+        case M_S3D:
+            CHECK(c == s3d.read(e.offset), "%08x: S3d %04x core %08x expected %08x", a, e.offset, c,
+                  s3d.read(e.offset));
+            break;
+        default:
+            break;
+    }
+}
+
+// Random window configurations, probed at their edges and inside.
+void test_mapping(int iterations) {
+    enable_card();
+    open_locks();
+    preload_vram();
+    static const uint8_t bases[] = {0x70, 0x40, 0xe0, 0xf4, 0x08, 0xfc};
+    for (int it = 0; it < iterations; it++) {
+        // Mostly aligned bases; sometimes CR59 bits 1-0 or CR5A, where the
+        // new MMIO window is the databook's BAR0 + 16 MiB and 86Box's is
+        // the unaligned linear base + 16 MiB.
+        uint8_t b59 = bases[rnd(6)];
+        uint8_t b5a = 0;
+        if (chance(0.25)) b59 |= rnd(4);
+        if (chance(0.25)) b5a = rnd(256);
+        if (chance(0.3)) {
+            cfg_write(0x13, b59);             // BAR0 sets CR59 bits 7-2
+            st.cr[0x59] = (b59 & 0xfc) | (st.cr[0x59] & 3);
+        } else
+            set_cr(0x59, b59);
+        set_cr(0x5a, b5a);
+        bool mmio_dev = (st.cr[0x59] & 3) || st.cr[0x5a];
+        // CR58: size, enable, and the bits without a decode effect.
+        set_cr(0x58, (rnd(4)) | (chance(0.7) ? 0x10 : 0) | (rnd(2) << 3) | (rnd(2) << 7));
+        set_cr(0x53, (rnd(4) << 3) | (rnd(2) << 5));
+        set_cr(0x31, rnd(2));
+        set_cr(0x6a, rnd(256));
+        if (chance(0.1)) {
+            bool mem = chance(0.5);
+            cfg_write(4, mem ? 3 : 1);
+            st.pci_mem = mem;
+        } else if (!st.pci_mem) {
+            cfg_write(4, 3);
+            st.pci_mem = true;
+        }
+        if (chance(0.3)) {
+            st.rom_enable = chance(0.7);
+            st.rom_base = chance(0.5) ? 0x000c : 0x00e0 | rnd(16);
+            cfg_write(0x32, st.rom_base & 0xff);
+            cfg_write(0x33, st.rom_base >> 8);
+            cfg_write(0x30, st.rom_enable);
+        }
+        // Only where 86Box sees the same window, so both keep the same bits.
+        if (uint32_t a = mmio_addr(0x850c); a && !mmio_dev && chance(0.3)) {
+            // A dword write, as drivers do: 86Box's byte path ignores MM850C.
+            uint32_t v = (uint32_t) rng() & ~0x20u;   // bit 5: 86Box's old MMIO enable, reserved
+            mem_write(a, 4, v);
+            st.adv = v & 0x13;
+        }
+
+        std::vector<uint32_t> probes;
+        uint32_t size = linear_size();
+        uint32_t base = (((uint32_t) st.cr[0x59] << 24) | ((uint32_t) st.cr[0x5a] << 16)) & ~(size - 1);
+        for (int i = 0; i < 6; i++) probes.push_back(base + (rnd(size) & ~3u));
+        probes.push_back(base);
+        probes.push_back(base + size - 4);
+        probes.push_back(base + size);
+        probes.push_back(base - 4);
+        uint32_t nm = ((uint32_t) (st.cr[0x59] & 0xfc) << 24) + NEW_MMIO;
+        static const uint32_t offsets[] = {0x0000, 0x7ffc, 0x8000, 0x8004, 0x803c, 0x8180, 0x81c8, 0x81fc,
+                                           0x8200, 0x8204, 0x820c, 0x8224, 0x8228, 0x83c4, 0x83d4, 0x83d8,
+                                           0x8504, 0x850c, 0xa4d4, 0xa8f4, 0xad7c, 0xb4ec, 0xb57c, 0xb600,
+                                           0xd000, 0xeffc, 0xf000, 0xff00, 0xff60, 0xfffc, 0x8100, 0x8400};
+        for (uint32_t off : offsets) {
+            if (classify(off) == M_LPB || classify(off) == M_STATUS) continue;
+            probes.push_back(nm + off);
+            probes.push_back(0xa0000 + off);
+            probes.push_back(0xb0000 + off);
+        }
+        probes.push_back(nm - 4);
+        probes.push_back(nm + 0x10000);
+        probes.push_back(((uint32_t) st.rom_base << 16) + (rnd(0x10000) & ~3u));
+        probes.push_back(((uint32_t) st.rom_base << 16) + 0xfffc);
+        for (int i = 0; i < 4; i++) probes.push_back(rng() & ~3u);
+        for (uint32_t a : probes) {
+            probe(a, mmio_dev);
+        }
+    }
+}
+
+uint8_t inb_core(uint16_t port) {
+    return tb->access(SPACE_IO, port & ~3u, lane_mask(port, 1), false, 0) >> (port & 3) * 8;
+}
+
+// A short CRTC frame for the interrupt tests: 5 characters a line, 18 lines,
+// vertical retrace from line 5 to 7, or never (start at line 3FFh).
+void crtc_retrace(bool on) {
+    set_cr(0x00, 0x00);
+    set_cr(0x06, 0x10);
+    set_cr(0x07, on ? 0x00 : 0x84);
+    set_cr(0x10, on ? 0x05 : 0xff);
+}
+
+// MM8504, MM850C, the interrupt, the engine reset and the DMA registers.
+void test_status() {
+    enable_card();
+    open_locks();
+    uint32_t s = mmio_addr(0x8504);
+    auto status = [&] { return mem_read_core(s, 4); };
+    auto expect_irq = [&](bool want, const char *what) {
+        tb->run(4);
+        CHECK(tb->top->irq == want, "irq %d, expected %d: %s", tb->top->irq, want, what);
+    };
+    // One vertical retrace from the CRTC, seen in MM8504 bit 0.
+    auto pulse_vsync = [&] {
+        crtc_retrace(true);
+        int n = 0;
+        while (!(status() & 1) && n++ < 200) tb->run(50);
+        CHECK(status() & 1, "no vertical sync from the CRTC");
+        crtc_retrace(false);
+        tb->run(1000);
+    };
+    crtc_retrace(false);
+    tb->run(1000);
+    mem_write(s, 4, 0x7f, false);                    // clear everything, all disabled
+    tb->run(8);
+    CHECK(status() == 0x3000, "MM8504 after clearing: %08x", status());
+
+    // Command FIFO empty (bit 3): set when a command-path write drains.
+    outb(0x3c4, 0x08);
+    tb->run(8);
+    CHECK((status() & 0xff) == 0x08, "bit 3 after a port write: %08x", status());
+    // S3d FIFO empty (bit 6): set when an S3d write drains.
+    mem_write(mmio_addr(0xa4d4), 4, 0x1238, false);
+    tb->run(8);
+    CHECK((status() & 0xff) == 0x48, "bit 6 after an S3d write: %08x", status());
+    // Vertical sync (bit 0).
+    pulse_vsync();
+    CHECK((status() & 0xff) == 0x49, "bit 0 after vsync: %08x", status());
+    mem_write(s, 4, 0x41, false);                    // clear bits 6 and 0
+    CHECK((status() & 0xff) == 0x08, "after clearing 6 and 0: %08x", status());
+
+    // Interrupt enables at their databook positions; CR32 bit 4 gates INTA#.
+    set_cr(0x32, 0x10);
+    mem_write(s, 4, 0x08, false);                    // clear bit 3 (the CR32 write set it)
+    tb->run(8);
+    CHECK((status() & 0xff) == 0x00, "status before the enables: %08x", status());
+    expect_irq(false, "nothing pending");
+    // Each enable bit against its status bit: VSY 8/0, 3DD 9/1, OVF 10/2,
+    // EMP 11/3, HDD 7/4, CDD 12/5, 3DF 13/6.
+    pulse_vsync();                                   // bit 0, and bit 3 from the CRTC writes
+    mem_write(s, 4, 0x0800 | 0x08, false);           // FIFO EMP enable, clear bit 3
+    expect_irq(false, "EMP enabled but clear, vsync pending but not enabled");
+    mem_write(s, 4, 0x0100, false);                  // VSY enable only
+    expect_irq(true, "vsync pending and enabled");
+    set_cr(0x32, 0x00);
+    expect_irq(false, "CR32 bit 4 clear");
+    set_cr(0x32, 0x10);
+    mem_write(s, 4, 0x0100 | 0x08, false);           // keep VSY enabled, clear bit 3 (CR32 write)
+    expect_irq(true, "CR32 bit 4 set again");
+    mem_write(s, 4, 0x0100 | 0x01, false);
+    expect_irq(false, "vsync cleared");
+    mem_write(s, 4, 0x2000, false);                  // 3DF enable
+    mem_write(mmio_addr(0xa4d8), 4, 0x88, false);
+    expect_irq(true, "S3d FIFO empty enabled");
+    mem_write(s, 4, 0x0080 | 0x40, false);           // HDD enable only, clear 6
+    expect_irq(false, "host DMA done never sets");
+    mem_write(s, 4, 0x1000 | 0x0400 | 0x0200, false);  // CDD, OVF, 3DD
+    expect_irq(false, "command DMA, overflow and engine done never set in phase 1");
+    mem_write(s, 4, 0x0800 | 0x08, false);           // EMP enable, clear 3
+    outb(0x3c4, 0x08);
+    expect_irq(true, "command FIFO empty enabled");
+    mem_write(s, 4, 0x0000 | 0x7f, false);
+    expect_irq(false, "all clear");
+    CHECK(tb->top->irq == 0, "irq after disabling");
+
+    // The VGA vertical retrace interrupt: CR11 bit 4 clear holds it
+    // cleared, bit 5 clear puts it on INTA# (through CR32 bit 4); input
+    // status 0 bit 7 shows it either way.
+    set_cr(0x11, 0x02);
+    crtc_retrace(true);
+    tb->run(3000);
+    CHECK(!(inb_core(0x3c2) & 0x80), "3C2 bit 7 with CR11 bit 4 clear");
+    expect_irq(false, "CR11 bit 4 clear");
+    set_cr(0x11, 0x12);
+    for (int n = 0; n < 200 && !(inb_core(0x3c2) & 0x80); n++) tb->run(50);
+    crtc_retrace(false);
+    CHECK(inb_core(0x3c2) & 0x80, "3C2 bit 7 after a retrace with CR11 bit 4 set");
+    expect_irq(true, "VGA vertical interrupt");
+    set_cr(0x11, 0x32);
+    expect_irq(false, "CR11 bit 5 set");
+    CHECK(inb_core(0x3c2) & 0x80, "3C2 bit 7 with CR11 bit 5 set");
+    set_cr(0x11, 0x12);
+    expect_irq(true, "CR11 bit 5 clear again");
+    set_cr(0x32, 0x00);
+    expect_irq(false, "VGA interrupt with CR32 bit 4 clear");
+    set_cr(0x32, 0x10);
+    set_cr(0x11, 0x02);
+    expect_irq(false, "CR11 bit 4 cleared it");
+    CHECK(!(inb_core(0x3c2) & 0x80), "3C2 bit 7 after clearing");
+    mem_write(s, 4, 0x7f, false);
+
+    // MM850C: bits 4 and 1-0 kept, 9-6 the free command slots.
+    for (int i = 0; i < 16; i++) {
+        uint32_t v = rng() & ~0x20u;
+        mem_write(mmio_addr(0x850c), 4, v, false);
+        uint32_t c = mem_read_core(mmio_addr(0x850c), 4);
+        CHECK(c == ((v & 0x13) | 8u << 6), "MM850C wrote %08x read %08x", v, c);
+    }
+    mem_write(mmio_addr(0x850c), 4, 0, false);
+
+    // DMA registers: storage.
+    uint32_t dma[8];
+    for (int i = 0; i < 8; i++) {
+        dma[i] = rng();
+        mem_write(mmio_addr(0x8580 + 4 * i), 4, dma[i], false);
+    }
+    for (int i = 0; i < 8; i++) {
+        uint8_t sel = 1 << rnd(4);
+        uint32_t v = rng();
+        tb->access(SPACE_MEMORY, mmio_addr(0x8580 + 4 * i), sel, true, v);
+        dma[i] = merge(dma[i], v, sel);
+    }
+    for (int i = 0; i < 8; i++) {
+        uint32_t c = mem_read_core(mmio_addr(0x8580 + 4 * i), 4);
+        CHECK(c == dma[i], "DMA register %x: %08x expected %08x", 0x8580 + 4 * i, c, dma[i]);
+    }
+
+    // MPC registers, then both engine resets restore them.
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 10; i++) {
+            uint32_t v = rng();
+            uint8_t sel = chance(0.5) ? 0xf : 1 + rnd(15);
+            tb->access(SPACE_MEMORY, mmio_addr(0x8200 + 4 * i), sel, true, v);
+            mpc.r[i] = merge(mpc.r[i], v, sel) & MpcModel::mask(i);
+        }
+        for (int i = 0; i < 10; i++) {
+            uint32_t c = mem_read_core(mmio_addr(0x8200 + 4 * i), 4);
+            CHECK(c == mpc.r[i], "MPC %x: %08x expected %08x", 0x8200 + 4 * i, c, mpc.r[i]);
+        }
+        // An S3d write left in the FIFO by the reset is dropped.
+        if (round == 0) {
+            mem_write(s, 4, 0x8000, false);          // MM8504 bits 15-14 = 10b: reset
+            mem_write(s, 4, 0x4000, false);          // 01b: enable
+        } else {
+            set_cr(0x66, 0x02);
+            set_cr(0x66, 0x00);
+        }
+        mpc.reset();
+        for (int i = 0; i < 10; i++) {
+            uint32_t c = mem_read_core(mmio_addr(0x8200 + 4 * i), 4);
+            CHECK(c == mpc.r[i], "MPC %x after reset %d: %08x expected %08x", 0x8200 + 4 * i, round, c, mpc.r[i]);
+        }
+    }
+    // While held in reset, S3d writes are dropped.
+    mem_write(s, 4, 0x8000, false);
+    mem_write(mmio_addr(0xa4d4), 4, 0x5550, false);
+    mem_write(s, 4, 0x4000, false);
+    wait_s3d_idle();
+    CHECK(mem_read_core(mmio_addr(0xa4d4), 4) == 0x1238, "S3d write during engine reset took effect");
+
+    // The PCI configuration mirror writes configuration space.
+    mem_write(mmio_addr(0x803c), 1, 0x5a, false);
+    CHECK(cfg_read_core(0x3c) == 0x5a, "interrupt line through the MMIO mirror");
+}
+
+// S3d register file: shared registers, documented bits, byte enables,
+// launches. Dword writes to the 2D registers are compared with 86Box too.
+void test_s3d(int steps) {
+    enable_card();
+    open_locks();
+    uint64_t launches0 = tb->launches;
+    auto random_offset = [&](bool twod_only) {
+        static const uint32_t blocks[] = {0xa000, 0xa400, 0xa800, 0xac00, 0xb000, 0xb400};
+        uint32_t block = blocks[twod_only ? 1 + rnd(3) : rnd(6)];
+        if (block == 0xa000) return block + 0x100 + 4 * (uint32_t) rnd(48);
+        return block + 0xd4 + 4 * (uint32_t) rnd(43);
+    };
+    // Commands stay NOP (1111b) or keep AE set so nothing draws in 86Box.
+    auto command_value = [&]() {
+        uint32_t v = rng();
+        return (v & ~(0xfu << 27)) | (0xfu << 27);
+    };
+    // Phase A: dword writes to the 2D blocks, compared with 86Box. Colours
+    // are compared on their documented 24 bits, line endpoints on 11.
+    for (int i = 0; i < steps / 2; i++) {
+        uint32_t off = random_offset(true);
+        if (chance(0.6)) {
+            uint32_t v = (off & 0x3fc) == 0x100 ? command_value() : (uint32_t) rng();
+            mem_write(mmio_addr(off), 4, v);
+            s3d.write(off, 0xf, v);
+        } else {
+            wait_s3d_idle();
+            uint32_t c = mem_read_core(mmio_addr(off), 4), want = s3d.read(off);
+            CHECK(c == want, "S3d %04x core %08x expected %08x", off, c, want);
+            int id;
+            uint32_t mask;
+            bool last;
+            if (S3dModel::lookup(off, &id, &mask, &last) && (off & 0xfc00) != 0xa000) {
+                uint32_t r;
+                ref_mem_read(mmio_addr(off), 4, &r);
+                uint32_t x = off & 0x3fc;
+                // Registers 86Box cannot read back give FFFFFFFFh there.
+                bool readable = !((off & 0xfc00) == 0xa800 && (x == 0xe8 || x == 0xec || x == 0xf0)) &&
+                                !((off & 0xfc00) != 0xa400 && (x == 0xf8 || x == 0xfc)) &&
+                                !((off & 0xfc00) != 0xa400 && x >= 0x104 && x <= 0x10c);
+                if (readable) CHECK((c & mask) == (r & mask), "S3d %04x core %08x 86Box %08x", off, c, r & mask);
+            }
+        }
+    }
+    // Phase B: every block, byte enables, model only.
+    for (int i = 0; i < steps / 2; i++) {
+        uint32_t off = chance(0.05) ? 0xa000 + (rnd(0x800) & ~3u) : random_offset(false);
+        if (chance(0.6)) {
+            static const uint8_t sels[] = {0xf, 0xf, 0x1, 0x2, 0x4, 0x8, 0x3, 0xc, 0x6};
+            uint8_t sel = sels[rnd(9)];
+            uint32_t v = rng();
+            tb->access(SPACE_MEMORY, mmio_addr(off), sel, true, v);
+            s3d.write(off, sel, v);
+        } else {
+            wait_s3d_idle();
+            uint32_t c = mem_read_core(mmio_addr(off), 4), want = s3d.read(off);
+            CHECK(c == want, "S3d %04x core %08x expected %08x", off, c, want);
+        }
+    }
+    wait_s3d_idle();
+    CHECK(tb->launches - launches0 == s3d.launches, "launches %llu, expected %llu",
+          (unsigned long long) (tb->launches - launches0), (unsigned long long) s3d.launches);
+    std::printf("  %llu launches\n", (unsigned long long) s3d.launches);
+}
+
+// The CPU's linear path to video memory under random traffic, with S3d and
+// register traffic on the other paths.
+void test_memory(int steps) {
+    enable_card();
+    open_locks();
+    uint32_t base = 0x70000000;
+    set_cr(0x58, 0x13);
+    uint32_t hot = rnd(VRAM_BYTES) & ~0x1fffu;
+    uint64_t dwords = 0;
+    for (int i = 0; i < steps; i++) {
+        int op = (int) rnd(100);
+        uint32_t a = chance(0.5) ? hot + rnd(0x2000) : rnd(VRAM_BYTES);
+        if (op < 45) {
+            int size = 1 << rnd(3);
+            a &= ~(uint32_t) (size - 1);
+            mem_write(base + a, size, size == 4 ? (uint32_t) rng() : rng() & ((1u << size * 8) - 1));
+            dwords++;
+        } else if (op < 55) {
+            // A sequential run, as REP STOSD would write.
+            a &= ~3u;
+            int n = 1 + (int) rnd(24);
+            for (int k = 0; k < n && a + 4 * k < VRAM_BYTES; k++) mem_write(base + a + 4 * k, 4, rng());
+            dwords += n;
+        } else if (op < 85) {
+            int size = 1 << rnd(3);
+            a &= ~(uint32_t) (size - 1);
+            uint32_t c = mem_read_core(base + a, size), r;
+            ref_mem_read(base + a, size, &r);
+            CHECK(c == r, "read %06x size %d core %08x reference %08x", a, size, c, r);
+        } else if (op < 92) {
+            mem_write(mmio_addr(0xa4d4 + 4 * rnd(8)), 4, rng(), false);
+        } else if (op < 96) {
+            set_cr(0x41 + rnd(2), rnd(256));
+        } else if (op < 98) {
+            // Read, modify, write and read again within one line, as XOR
+            // drawing does: the read buffer must see the CPU's own write.
+            a &= ~15u;
+            uint32_t w = a + 4 * (uint32_t) rnd(4), x = a + 4 * (uint32_t) rnd(4);
+            uint32_t v = mem_read_core(base + w, 4) ^ (uint32_t) rng();
+            mem_write(base + w, 4, v);
+            uint32_t c = mem_read_core(base + x, 4), r;
+            ref_mem_read(base + x, 4, &r);
+            CHECK(c == r, "read-modify-write %06x then %06x: core %08x reference %08x", w, x, c, r);
+        } else {
+            // A read right after a write to the same place.
+            a &= ~3u;
+            uint32_t v = rng();
+            mem_write(base + a, 4, v);
+            uint32_t c = mem_read_core(base + a, 4);
+            CHECK(c == v, "read after write %06x: %08x, wrote %08x", a, c, v);
+        }
+    }
+    // A last partial line with nothing after it: only the idle flush
+    // writes it. Then compare all of memory.
+    mem_write(base + (rnd(VRAM_BYTES) & ~15u) + 4, 2, rng() & 0xffff);
+    tb->run(2000);
+    CHECK(tb->ddr.queue.empty(), "memory requests still outstanding");
+    const uint8_t *ref = ref_vram();
+    int shown = 0;
+    for (uint32_t a = 0; a < VRAM_BYTES; a++)
+        if (tb->ddr.mem[a] != ref[a] && shown++ < 8)
+            CHECK(false, "VRAM %06x core %02x reference %02x", a, tb->ddr.mem[a], ref[a]);
+    std::printf("  %llu host writes, %llu bytes in %llu line writes (%llu partial)\n",
+                (unsigned long long) dwords, (unsigned long long) tb->ddr.write_bytes,
+                (unsigned long long) tb->ddr.writes, (unsigned long long) tb->ddr.partial_writes);
+}
+
+// The standard VGA registers and the VGA aperture with the graphics
+// controller, against 86Box.
+//
+// Phase A runs chain 4 and planar settings with every write mode, ALU
+// function, rotation, set/reset, bit mask and read mode, through all four
+// windows and the CPU bank (CR6A with CR31 bit 0), and ends with all of
+// video memory compared. Phase B runs odd/even: the core keeps odd/even
+// planes in consecutive plane groups (the CRTC reads them so in word mode),
+// where 86Box keeps IBM's layout with every other group, so there only CPU
+// reads of what phase B wrote are compared, with write modes that do not
+// use the latches (86Box loads them from another place in odd/even).
+void test_vga(int steps) {
+    enable_card();
+    open_locks();
+    outb(0x3c3, 0x01);          // video subsystem on (86Box ignores 3C3h)
+    set_misc(0x03);             // colour, RAM decode on
+    outb(0x3c6, 0xff);          // the BIOS sets the PEL mask; 86Box starts at 0
+    // Power-on values are the BIOS's business and differ between 86Box and
+    // the core; start from written ones.
+    set_cr(0x11, 0x00);
+    for (int i = 0; i < 0x19; i++) set_cr(i, i == 0x11 ? rnd(128) : rnd(256));
+    for (int i = 0; i < 0x15; i++) {
+        uint8_t r;
+        inb_pair(crtc_port(0xa), &r);
+        outb(0x3c0, i);
+        outb(0x3c0, rnd(256));
+    }
+    outb(0x3c0, 0x20);
+    preload_vram();
+    // What the test wrote, for the messages.
+    uint8_t sr[5] = {0, 0, 0x0f, 0, 0x0e}, gr[9] = {0, 0, 0, 0, 0, 0x40, 0x05, 0, 0xff};
+    auto state = [&]() {
+        static char text[160];
+        std::snprintf(text, sizeof text, "SR2-4 %02x %02x %02x GR0-8 %02x %02x %02x %02x %02x %02x %02x %02x %02x misc %02x CR31 %02x CR6A %02x",
+                      sr[2], sr[3], sr[4], gr[0], gr[1], gr[2], gr[3], gr[4], gr[5], gr[6], gr[7], gr[8],
+                      st.misc, st.cr[0x31], st.cr[0x6a]);
+        return text;
+    };
+    const bool debug = std::getenv("VIRGE_DEBUG") != nullptr;
+    uint8_t attr_index = 0;
+    // 86Box's word and dword accesses take a shortcut while chain 4 runs
+    // with the pass-through settings ("fast"): writes store the CPU data
+    // whatever the write mode and plane mask (SR2), and reads leave the
+    // latches alone. Byte accesses always take the full path.
+    auto fast86 = [&]() {
+        return (sr[4] & 8) && gr[8] == 0xff && !(gr[3] & 0x18) && !gr[1];
+    };
+    bool latches_differ = false;
+    auto read_compare = [&](uint16_t port, uint8_t mask, const char *what) {
+        uint8_t r, c = inb_pair(port, &r);
+        CHECK((c & mask) == (r & mask), "%s: port %03x core %02x reference %02x", what, port, c, r);
+        return c;
+    };
+    auto random_register_write = [&](bool odd_even) {
+        int k = (int) rnd(100);
+        if (k < 15) {
+            uint8_t i = rnd(5), v = rnd(256);
+            if (i == 4) v = odd_even ? (v & ~0x0cu) | 0x02 : v | 0x06;   // odd/even only in phase B
+            outb(0x3c4, i);
+            outb(0x3c5, v);
+            sr[i] = v;
+        } else if (k < 40) {
+            uint8_t i = rnd(9), v = rnd(256);
+            if (i == 5) v = odd_even ? (v & ~0x03u) | 0x10 : v & ~0x10u;
+            if (i == 6) v = odd_even ? (v & ~0x0cu) | 0x0e : v;       // phase B: B8000h, chain odd/even
+            if (i == 6 && !odd_even && (st.cr[0x31] & 0x08)) v &= ~0x08u;  // see CR31 below
+            if (odd_even && i == 3) v &= 0x07;                         // no ALU function
+            if (odd_even && i == 8) v = 0xff;
+            outb(0x3ce, i);
+            outb(0x3cf, v);
+            gr[i] = v;
+        } else if (k < 60) {
+            uint8_t i = rnd(0x19), v = rnd(256);
+            if (i == 0x11 && chance(0.8)) v &= 0x7f;                   // CR00-CR07 mostly writable
+            set_cr(i, v);
+            if (debug) {
+                uint8_t r, c = inb_pair(crtc_port(5), &r);
+                if (c != r) std::printf("CR%02X <- %02x: core %02x reference %02x\n", i, v, c, r);
+            }
+        } else if (k < 72) {
+            uint8_t r;
+            inb_pair(crtc_port(0xa), &r);                              // reset the flip-flop
+            uint8_t i = rnd(0x40);
+            outb(0x3c0, i);
+            outb(0x3c0, rnd(256));
+            attr_index = i & 0x1f;
+        } else if (k < 82) {
+            uint8_t start = rnd(256);
+            outb(0x3c8, start);
+            std::string seq;
+            for (int n = (int) rnd(7); n > 0; n--) {
+                uint8_t v = rnd(64);
+                outb(0x3c9, v);
+                seq += " " + std::to_string(v);
+            }
+            if (chance(0.3)) {
+                // DAC entry 0 summing to around the monitor sense threshold.
+                int sum = 0x4c + (int) rnd(4), red = std::min(63, (int) rnd(sum + 1));
+                int green = std::min(63, (int) rnd(sum - red + 1)), blue = std::min(63, sum - red - green);
+                outb(0x3c8, 0);
+                outb(0x3c9, red);
+                outb(0x3c9, green);
+                outb(0x3c9, blue);
+                read_compare(0x3c2, 0x10, "monitor sense");
+            }
+            if (debug) {
+                uint8_t r, c = inb_pair(0x3c2, &r);
+                if ((c ^ r) & 0x10) {
+                    std::printf("sense differs after 3C8 <- %02x, 3C9 <-%s:", start, seq.c_str());
+                    outb(0x3c7, 0);
+                    for (int n = 0; n < 3; n++) {
+                        uint8_t rr, cc = inb_pair(0x3c9, &rr);
+                        std::printf(" %02x/%02x", cc, rr);
+                    }
+                    uint8_t rr, cc = inb_pair(0x3c7, &rr);
+                    std::printf(" 3C7 %02x/%02x CR33 %02x\n", cc, rr, st.cr[0x33]);
+                }
+            }
+        } else if (k < 86) {
+            outb(0x3c6, rnd(256));
+        } else if (k < 90) {
+            outb(0x3c7, rnd(256));
+            for (int n = (int) rnd(5); n > 0; n--) read_compare(0x3c9, 0xff, "DAC read");
+        } else if (k < 93) {
+            set_misc(chance(0.8) ? (rnd(256) & ~0x20u) | 0x03 : (rnd(256) & ~0x20u) | 0x01);
+        } else if (k < 95) {
+            outb(crtc_port(0xa), rnd(256));                            // feature control
+        } else {
+            int b = (int) rnd(7);
+            if (b == 0) {
+                // CR31: bank enable (bit 0), enhanced mapping (bit 3) and
+                // display start bits 17-16. 86Box keeps decoding by GR6
+                // inside the enhanced window, so phase A sets bit 3 only
+                // with GR6 at A0000h.
+                bool enhanced = chance(0.2) && (odd_even || !(gr[6] & 0x08));
+                set_cr(0x31, (chance(0.7) ? 0x01 : 0x00) | (enhanced ? 0x08 : 0x00) | rnd(4) << 4);
+            } else if (b == 1) {
+                set_cr(0x35, (st.cr[0x35] & 0xf0) | rnd(16));
+            } else if (b == 2) {
+                set_cr(0x51, rnd(0x40));
+            } else if (b == 3) {
+                set_cr(0x6a, chance(0.5) ? rnd(0x40) : 0x00);
+            } else if (b == 4) {
+                // The locks: CR33 bits 1 (CR07 with CR11), 4 (DAC) and 6
+                // (palette), CR35 bits 4 and 5 (vertical, horizontal timing).
+                set_cr(0x33, (chance(0.5) ? 0x02 : 0x00) | (chance(0.3) ? 0x10 : 0x00) | (chance(0.3) ? 0x40 : 0x00));
+            } else if (b == 5) {
+                set_cr(0x35, (st.cr[0x35] & 0x0f) | (chance(0.3) ? 0x10 : 0x00) | (chance(0.3) ? 0x20 : 0x00));
+            } else {
+                // 3C3h bit 0 off: the VGA aperture is not decoded (86Box
+                // ignores 3C3h, so this is checked on the core only).
+                outb(0x3c3, 0x00);
+                uint8_t r;
+                CHECK(inb_pair(0x3c3, &r) == 0x00, "3C3h does not read back 0");
+                for (int n = 0; n < 4; n++) {
+                    bool hit = true;
+                    uint32_t a = 0xa0000 + (uint32_t) rnd(0x20000) & ~3u;
+                    tb->access(SPACE_MEMORY, a, 0xf, chance(0.5), rng(), &hit);
+                    CHECK(!hit, "VGA aperture %05x decoded with 3C3h bit 0 clear", a);
+                }
+                outb(0x3c3, 0x01);
+                CHECK(inb_pair(0x3c3, &r) == 0x01, "3C3h does not read back 1");
+            }
+        }
+    };
+    auto random_register_read = [&]() {
+        static const uint16_t ports[] = {0x3c0, 0x3c1, 0x3c2, 0x3c4, 0x3c5, 0x3c6, 0x3c7, 0x3c8,
+                                         0x3c9, 0x3ca, 0x3cc, 0x3ce, 0x3cf, 0x3d4, 0x3d5, 0x3da};
+        uint16_t port = ports[rnd(16)];
+        uint8_t index = 0;
+        if (port == 0x3c5) { index = rnd(5); outb(0x3c4, index); }
+        if (port == 0x3cf) {
+            index = chance(0.2) && !latches_differ ? 0xf8 + rnd(4) : rnd(16);
+            outb(0x3ce, index);
+        }
+        if (port == 0x3d5) { index = rnd(0x19); outb(crtc_port(4), index); st.cr_index = index; }
+        if (port == 0x3d4 || port == 0x3d5 || port == 0x3da) port = crtc_port(port & 0xf);
+        // Input status 0 bit 7 and input status 1 bits 3 and 0 follow the
+        // CRTC's own timing.
+        // Input status 1 is compared for its side effect only: 86Box makes
+        // bits 5-4 up (they toggle on every read).
+        uint8_t mask = port == 0x3c2 ? 0x7f : (port & 0xf) == 0xa && port != 0x3ca ? 0x00 : 0xff;
+        char what[32];
+        std::snprintf(what, sizeof what, "VGA register (index %02x)", index);
+        read_compare(port, mask, what);
+    };
+    auto random_access = [&](bool odd_even, uint32_t lo, uint32_t hi) {
+        uint32_t a = lo + (uint32_t) rnd(hi - lo);
+        int size = 1 << rnd(3);
+        a &= ~(uint32_t) (size - 1);
+        bool write = chance(0.5);
+        if (fast86() && size > 1 && write && ((gr[5] & 3) || (sr[2] & 15) != 15)) size = 1;
+        if (latches_differ && write) {
+            // A decoded byte read loads the same latches on both sides.
+            bool hit;
+            uint32_t r;
+            mem_read_core(a & ~3u, 1, &hit);
+            ref_mem_read(a & ~3u, 1, &r);
+            if (hit) latches_differ = false;
+        }
+        a &= ~(uint32_t) (size - 1);
+        if (write) {
+            mem_write(a, size, size == 4 ? (uint32_t) rng() : rng() & ((1u << size * 8) - 1));
+            if (debug && !odd_even) {
+                tb->run(300);
+                const uint8_t *ref = ref_vram();
+                for (uint32_t x = 0; x < VRAM_BYTES; x++)
+                    if (tb->ddr.mem[x] != ref[x]) {
+                        CHECK(false, "after writing %05x size %d: VRAM %06x core %02x reference %02x (%s)",
+                              a, size, x, tb->ddr.mem[x], ref[x], state());
+                        tb->ddr.mem[x] = ref[x];
+                    }
+            }
+        } else {
+            bool hit;
+            uint32_t c = mem_read_core(a, size, &hit), r;
+            ref_mem_read(a, size, &r);
+            // 86Box returns the byte in chain 4 whatever the read mode.
+            if (!((sr[4] & 8) && (gr[5] & 8)))
+                CHECK(c == r, "%s read %05x size %d core %08x reference %08x (%s)", odd_even ? "odd/even" : "VGA",
+                      a, size, c, r, state());
+            // Only a decoded read loads the latches.
+            if (hit) latches_differ = fast86() && size > 1;
+            if (!odd_even && !latches_differ && chance(0.3))
+                for (int i = 0; i < 4; i++) {
+                    outb(0x3ce, 0xf8 + i);
+                    read_compare(0x3cf, 0xff, "latch");
+                }
+        }
+    };
+
+    for (int i = 0; i < steps; i++) {
+        int k = (int) rnd(100);
+        if (k < 30) random_register_write(false);
+        else if (k < 45) random_register_read();
+        else random_access(false, 0xa0000, 0xc0000);
+    }
+    tb->run(2000);
+    CHECK(tb->ddr.queue.empty(), "memory requests still outstanding");
+    const uint8_t *ref = ref_vram();
+    int shown = 0;
+    for (uint32_t a = 0; a < VRAM_BYTES; a++)
+        if (tb->ddr.mem[a] != ref[a] && shown++ < 8)
+            CHECK(false, "VRAM %06x core %02x reference %02x", a, tb->ddr.mem[a], ref[a]);
+
+    // Phase B: odd/even at B8000h-B8FFFh, as text modes use it.
+    set_cr(0x31, 0x00);
+    set_cr(0x6a, 0x00);
+    static const uint8_t setup[][3] = {{0, 2, 0x0f}, {0, 4, 0x02}, {1, 5, 0x10}, {1, 6, 0x0e},
+                                       {1, 3, 0x00}, {1, 8, 0xff}, {1, 1, 0x00}};
+    for (const auto &s : setup) {
+        outb(s[0] ? 0x3ce : 0x3c4, s[1]);
+        outb(s[0] ? 0x3cf : 0x3c5, s[2]);
+        (s[0] ? gr : sr)[s[1]] = s[2];
+    }
+    set_misc(0x23);
+    for (uint32_t a = 0xb8000; a < 0xb9000; a += 4) mem_write(a, 4, rng());
+    for (int i = 0; i < steps / 4; i++) {
+        int k = (int) rnd(100);
+        if (k < 10) {
+            // Settings that keep odd/even and leave the latches out.
+            static const uint8_t odd_even_regs[] = {0, 1, 4, 5};
+            uint8_t g = odd_even_regs[rnd(4)], v = rnd(256);
+            if (g == 5) v = (v & 0x60) | 0x10 | (chance(0.5) ? 2 : 0);
+            outb(0x3ce, g);
+            outb(0x3cf, v);
+            gr[g] = v;
+        } else if (k < 15) {
+            outb(0x3c4, 0x02);
+            outb(0x3c5, sr[2] = rnd(16));
+        } else
+            random_access(true, 0xb8000, 0xb9000);
+    }
+    std::printf("  %llu line reads, %llu line writes\n", (unsigned long long) tb->ddr.reads,
+                (unsigned long long) tb->ddr.writes);
+}
+
+// ------------------------------------------------------------ display
+// Standard VGA register sets (IBM VGA BIOS mode tables).
+struct VgaMode {
+    uint8_t misc, seq[5], crtc[25], gc[9], ac[21];
+};
+const VgaMode MODE_03 = {0x67, {0x03, 0x00, 0x03, 0x00, 0x02},
+    {0x5f, 0x4f, 0x50, 0x82, 0x55, 0x81, 0xbf, 0x1f, 0x00, 0x4f, 0x0d, 0x0e, 0x00, 0x00, 0x00, 0x00,
+     0x9c, 0x8e, 0x8f, 0x28, 0x1f, 0x96, 0xb9, 0xa3, 0xff},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x0e, 0x00, 0xff},
+    {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
+     0x0c, 0x00, 0x0f, 0x08, 0x00}};
+const VgaMode MODE_12 = {0xe3, {0x03, 0x01, 0x0f, 0x00, 0x06},
+    {0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0x0b, 0x3e, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     0xea, 0x8c, 0xdf, 0x28, 0x00, 0xe7, 0x04, 0xe3, 0xff},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x0f, 0xff},
+    {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
+     0x01, 0x00, 0x0f, 0x00, 0x00}};
+const VgaMode MODE_13 = {0x63, {0x03, 0x01, 0x0f, 0x00, 0x0e},
+    {0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0xbf, 0x1f, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     0x9c, 0x8e, 0x8f, 0x28, 0x40, 0x96, 0xb9, 0xa3, 0xff},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x0f, 0xff},
+    {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+     0x41, 0x00, 0x0f, 0x00, 0x00}};
+const VgaMode MODE_0D = {0x63, {0x03, 0x09, 0x0f, 0x00, 0x06},
+    {0x2d, 0x27, 0x28, 0x90, 0x2b, 0x80, 0xbf, 0x1f, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     0x9c, 0x8e, 0x8f, 0x14, 0x00, 0x96, 0xb9, 0xe3, 0xff},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x0f, 0xff},
+    {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+     0x01, 0x00, 0x0f, 0x00, 0x00}};
+const VgaMode MODE_04 = {0x63, {0x03, 0x09, 0x03, 0x00, 0x02},
+    {0x2d, 0x27, 0x28, 0x90, 0x2b, 0x80, 0xbf, 0x1f, 0x00, 0xc1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     0x9c, 0x8e, 0x8f, 0x14, 0x00, 0x96, 0xb9, 0xa2, 0xff},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x0f, 0x00, 0xff},
+    {0x00, 0x13, 0x15, 0x17, 0x02, 0x04, 0x06, 0x07, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+     0x01, 0x00, 0x03, 0x00, 0x00}};
+
+void load_mode(const VgaMode &m) {
+    set_misc(m.misc);
+    for (int i = 0; i < 5; i++) { outb(0x3c4, i); outb(0x3c5, m.seq[i]); }
+    set_cr(0x11, 0x00);
+    for (int i = 0; i < 25; i++) set_cr(i, m.crtc[i]);
+    for (int i = 0; i < 9; i++) { outb(0x3ce, i); outb(0x3cf, m.gc[i]); }
+    uint8_t r;
+    inb_pair(0x3da, &r);
+    for (int i = 0; i < 21; i++) { outb(0x3c0, i); outb(0x3c0, m.ac[i]); }
+    outb(0x3c0, 0x20);
+    for (int i : {0x31, 0x32, 0x3a, 0x43, 0x51, 0x5d, 0x5e, 0x67, 0x69, 0x6a}) set_cr(i, 0x00);
+}
+
+// CRTC timing for hchars character clocks (even) by lines scan lines, with
+// blanking and sync after the display, including CR5D/CR5E. cr9 gives the
+// maximum scan line and double scan.
+void set_timing(int hchars, int lines, uint8_t cr9) {
+    int ht = hchars + 40, hbs = hchars, hbe = hchars + 30, hss = hchars + 8, hse = hchars + 20;
+    int vt = lines + 30 - 2, vde = lines - 1, vbs = lines, vbe = lines + 25, vrs = lines + 5, vre = lines + 7;
+    int lc = 0x7ff;
+    auto bit = [](int v, int b) { return (v >> b) & 1; };
+    set_cr(0x11, 0x00);
+    set_cr(0x00, (ht - 5) & 0xff);
+    set_cr(0x01, (hchars - 1) & 0xff);
+    set_cr(0x02, hbs & 0xff);
+    set_cr(0x03, 0x80 | (hbe & 0x1f));
+    set_cr(0x04, hss & 0xff);
+    set_cr(0x05, (bit(hbe, 5) << 7) | (hse & 0x1f));
+    set_cr(0x06, vt & 0xff);
+    set_cr(0x07, bit(vt, 8) | bit(vde, 8) << 1 | bit(vrs, 8) << 2 | bit(vbs, 8) << 3 | bit(lc, 8) << 4 |
+                 bit(vt, 9) << 5 | bit(vde, 9) << 6 | bit(vrs, 9) << 7);
+    set_cr(0x09, cr9 | bit(vbs, 9) << 5 | bit(lc, 9) << 6);
+    set_cr(0x10, vrs & 0xff);
+    set_cr(0x11, 0x20 | (vre & 0x0f));
+    set_cr(0x12, vde & 0xff);
+    set_cr(0x15, vbs & 0xff);
+    set_cr(0x16, vbe & 0xff);
+    set_cr(0x18, lc & 0xff);
+    set_cr(0x5d, bit(ht - 5, 8) | bit(hchars - 1, 8) << 1 | bit(hbs, 8) << 2 | bit(hss, 8) << 4);
+    set_cr(0x5e, bit(vt, 10) | bit(vde, 10) << 1 | bit(vbs, 10) << 2 | bit(vrs, 10) << 4 | bit(lc, 10) << 6);
+}
+
+// The CRTC offset: CR13, with bits 9-8 in CR51 bits 5-4.
+void set_offset(int offset) {
+    set_cr(0x13, offset & 0xff);
+    set_cr(0x51, (st.cr[0x51] & ~0x30) | ((offset >> 8 & 3) << 4));
+}
+
+// An enhanced mode: chain 4, GR5 bit 6 and CR3A bit 4, CR67 colour mode.
+void enhanced_mode(int hchars, int lines, int offset, uint8_t cr67) {
+    load_mode(MODE_13);
+    set_timing(hchars, lines, 0x00);
+    set_cr(0x14, 0x00);
+    set_cr(0x17, 0xe3);
+    set_offset(offset);
+    set_cr(0x31, 0x08);
+    set_cr(0x3a, 0x10);
+    set_cr(0x67, cr67);
+}
+
+// Video memory written behind both sides' backs, for modes the core and
+// 86Box lay out alike (chain 4, planar, packed).
+// Posted writes still on their way to memory are waited for first, or they
+// would land on top.
+void backdoor_fill(uint32_t start, uint32_t bytes) {
+    int quiet = 0;
+    auto writing = [] {
+        for (const Ddr3::Req &r : tb->ddr.queue)
+            if (r.we) return true;
+        return tb->top->mem_stb && tb->top->mem_we;
+    };
+    for (uint64_t limit = tb->cycle + 1000000; quiet < 256 && tb->cycle < limit; tb->tick())
+        quiet = writing() ? 0 : quiet + 1;
+    CHECK(quiet == 256, "memory never went quiet before a backdoor fill");
+    uint8_t *ref = ref_vram();
+    for (uint32_t a = start; a < start + bytes && a < VRAM_BYTES; a++)
+        tb->ddr.mem[a] = ref[a] = (uint8_t) rng();
+}
+
+uint8_t dac[256][3];
+void random_dac() {
+    outb(0x3c6, 0xff);
+    outb(0x3c8, 0x00);
+    for (int i = 0; i < 256 * 3; i++) outb(0x3c9, dac[i / 3][i % 3] = rnd(64));
+}
+uint32_t dac_rgb(int i) {
+    auto level = [](int v) { return (uint32_t) (v * 255 / 63); };
+    return level(dac[i][0]) << 16 | level(dac[i][1]) << 8 | level(dac[i][2]);
+}
+
+// The text cursor as the IBM VGA draws it: its scan lines in the
+// foreground colour. 86Box swaps foreground and background there instead.
+struct TextCursor {
+    bool on = false;
+    int column, row, start, end, dots, height;
+    uint32_t foreground;
+};
+
+// A font in plane 2 through planar CPU writes, as the BIOS loads it.
+void load_font(int chars_high) {
+    outb(0x3c4, 0x02); outb(0x3c5, 0x04);
+    outb(0x3c4, 0x04); outb(0x3c5, 0x06);
+    outb(0x3ce, 0x04); outb(0x3cf, 0x02);
+    outb(0x3ce, 0x05); outb(0x3cf, 0x00);
+    outb(0x3ce, 0x06); outb(0x3cf, 0x04);
+    for (int c = 0; c < 256; c++)
+        for (int s = 0; s < chars_high; s += 4)
+            mem_write(0xa0000 + c * 32 + s, 4, rng());
+    if (std::getenv("VIRGE_DEBUG")) {
+        tb->run(500);
+        const uint8_t *r = ref_vram();
+        int shown = 0;
+        for (uint32_t a = 0; a < 0x10000 * 4; a++)
+            if (tb->ddr.mem[a] != r[a] && shown++ < 5) std::printf("font load: %05x core %02x 86Box %02x\n", a, tb->ddr.mem[a], r[a]);
+    }
+}
+
+// Run until the display has taken the current settings, then capture one
+// whole frame and compare it with 86Box's picture, scaled the way the
+// core's viewport scales: the source is width x height (the CRTC's pixels
+// and scan lines), 86Box draws it kx times as wide; output pixel x of the
+// view shows source pixel floor(x * width / view), line y source line
+// floor(y * height / 720).
+// blink >= 0 sets the core's blink counter for the captured frame.
+// retrace waits for the CRTC's vertical retrace first, where a new start
+// address takes effect.
+void compare_frame(const char *name, int width, int height, int kx, bool packed,
+                   TextCursor cursor = TextCursor(), int blink = -1, bool retrace = false) {
+    // VIRGE_ONLY=<text> checks only the pictures whose names contain it.
+    if (const char *only = std::getenv("VIRGE_ONLY"))
+        if (!std::strstr(name, only)) return;
+    tb->start_pixels();
+    if (retrace) {
+        uint64_t start = tb->cycle;
+        while (!tb->top->rootp->virge__DOT__vga_regs__DOT__vsync_event && tb->cycle - start < 20000000) tb->tick();
+        CHECK(tb->cycle - start < 20000000, "%s: no vertical retrace", name);
+    }
+    while (tb->py != 749) tb->tick();
+    tb->next_frame();
+    if (blink >= 0) tb->top->rootp->virge__DOT__scanout__DOT__blink_frames = (blink - 1) & 31;
+    tb->next_frame();
+    int f = tb->top->rootp->virge__DOT__scanout__DOT__blink_frames;
+    // 86Box's blink counter for the same picture: bit 4 for characters,
+    // the cursor from bit 4 of the frame before; the core blinks the cursor
+    // with bit 3.
+    bool chars_on = f & 16, cursor_on = !(f & 8);
+    int phase = -1;
+    for (int p = 0; p < 128 && phase < 0; p++)
+        if (((p & 16) != 0) == chars_on && (((p - 1) & 16) != 0) == cursor_on) phase = p;
+    ref_set_blink_phase(phase);
+    cursor.on = cursor.on && cursor_on;
+    static std::vector<uint32_t> ref(2048 * 1536);
+    int rw = 0, rh = 0;
+    int rc = ref_render_frame(ref.data(), 2048, 1536, &rw, &rh);
+    CHECK(rc == 0, "%s: reference renders nothing (%d)", name, rc);
+    if (rc) return;
+    CHECK(rw == width * kx && rh == height, "%s: reference picture %dx%d, expected %dx%d", name, rw, rh,
+          width * kx, height);
+    int view = packed && width == 1280 ? 1280 : 960, left = (VIEW_W - view) / 2;
+    int bad = 0;
+    for (int y = 0; y < VIEW_H; y++)
+        for (int x = 0; x < VIEW_W; x++) {
+            uint32_t want = 0;
+            if (x >= left && x < left + view) {
+                int sx = (int) ((int64_t) (x - left) * width / view), sy = (int) ((int64_t) y * height / VIEW_H);
+                if (sx * kx < rw && sy < rh) want = ref[sy * rw + sx * kx] & 0xffffff;
+                if (cursor.on && sx / cursor.dots == cursor.column && sy / cursor.height == cursor.row &&
+                    sy % cursor.height >= cursor.start && sy % cursor.height <= cursor.end)
+                    want = cursor.foreground;
+            }
+            uint32_t got = tb->picture[y * VIEW_W + x];
+            if (got != want && bad++ < 6)
+                CHECK(false, "%s: pixel %d,%d core %06x reference %06x", name, x, y, got, want);
+            if (got != want && getenv("VIRGE_DEBUG") && x == left)
+                std::printf("    differs from line %d (source %d)\n", y, (int) ((int64_t) y * height / VIEW_H));
+        }
+    if (bad && getenv("VIRGE_DUMP")) {
+        // Both pictures as PPM: the core's view, then the reference.
+        FILE *f = fopen(getenv("VIRGE_DUMP"), "wb");
+        std::fprintf(f, "P6 %d %d 255\n", VIEW_W, VIEW_H * 2);
+        for (int y = 0; y < VIEW_H * 2; y++)
+            for (int x = 0; x < VIEW_W; x++) {
+                uint32_t c = 0;
+                if (y < VIEW_H) c = tb->picture[y * VIEW_W + x];
+                else if (x >= left && x < left + view) {
+                    int sx = (int) ((int64_t) (x - left) * width / view), sy = (int) ((int64_t) (y - VIEW_H) * height / VIEW_H);
+                    if (sx * kx < rw && sy < rh) c = ref[sy * rw + sx * kx];
+                }
+                std::fputc(c >> 16 & 255, f); std::fputc(c >> 8 & 255, f); std::fputc(c & 255, f);
+            }
+        fclose(f);
+    }
+    CHECK(!tb->top->underrun, "%s: the display ran out of data", name);
+    std::printf("  %s: %dx%d %s\n", name, width, height, bad ? "differs" : "matches");
+}
+
+// Display formats against 86Box's renderer.
+void test_display() {
+    enable_card();
+    open_locks();
+    outb(0x3c3, 0x01);
+    // The linear window stays off: with it on, 86Box treats the VGA
+    // aperture as a plain frame buffer in every mode.
+    set_cr(0x58, 0x00);
+    random_dac();
+
+    // Text, 80x25 with 9-dot characters, blink and line graphics.
+    load_mode(MODE_03);
+    load_font(16);
+    outb(0x3c4, 0x02); outb(0x3c5, 0x03);
+    outb(0x3c4, 0x04); outb(0x3c5, 0x02);
+    outb(0x3ce, 0x04); outb(0x3cf, 0x00);
+    outb(0x3ce, 0x05); outb(0x3cf, 0x10);
+    outb(0x3ce, 0x06); outb(0x3cf, 0x0e);
+    for (uint32_t a = 0xb8000; a < 0xb8000 + 80 * 25 * 2; a += 4) mem_write(a, 4, rng());
+    set_cr(0x0a, 0x0d);
+    set_cr(0x0b, 0x0e);
+    set_cr(0x0e, 0x01);
+    set_cr(0x0f, 0x23);
+    TextCursor cursor;
+    cursor.on = true;
+    cursor.column = 0x123 % 80;
+    cursor.row = 0x123 / 80;
+    cursor.start = 0x0d;
+    cursor.end = 0x0e;
+    cursor.dots = 9;
+    cursor.height = 16;
+    tb->run(500);
+    // MODE_03's attribute palette and colour select: AR(n) bits 5-0, AR14 0.
+    cursor.foreground = dac_rgb(MODE_03.ac[tb->ddr.mem[0x123 * 4 + 1] & 15] & 0x3f);
+    compare_frame("text 80x25, cursor and blinking characters shown", 720, 400, 1, false, cursor, 0);
+    compare_frame("text 80x25, both hidden", 720, 400, 1, false, cursor, 24);
+    if (std::getenv("VIRGE_DEBUG")) {
+        const uint8_t *r = ref_vram();
+        std::printf("core cell 0: %02x %02x, cell 1: %02x %02x; 86Box vram: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                    tb->ddr.mem[0], tb->ddr.mem[1], tb->ddr.mem[4], tb->ddr.mem[5], r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        int c = tb->ddr.mem[0];
+        std::printf("core font %02x row 0: %02x, 86Box %02x\n", c, tb->ddr.mem[c * 128 + 2], r[c * 128 + 2]);
+    }
+
+    // 640x480x16 planar, data in all four planes.
+    load_mode(MODE_12);
+    backdoor_fill(0, 80 * 480 * 4);
+    compare_frame("planar 640x480", 640, 480, 1, false);
+
+    // Split screen at line 100, a start address, byte and pixel panning.
+    set_cr(0x18, 100);
+    set_cr(0x07, (st.cr[0x07] & ~0x10));
+    set_cr(0x09, (st.cr[0x09] & ~0x40));
+    set_cr(0x0c, 0x01);
+    set_cr(0x0d, 0x40);
+    set_cr(0x08, 0x20);
+    {
+        uint8_t r;
+        inb_pair(0x3da, &r);
+        outb(0x3c0, 0x33);
+        outb(0x3c0, 0x03);
+        outb(0x3c0, 0x20);
+    }
+    compare_frame("planar 640x480, split, start, panning", 640, 480, 1, false, TextCursor(), -1, true);
+
+    // CR32 bit 6: rows wrap inside 256 KiB, here from a start address
+    // 1 KiB below its end.
+    load_mode(MODE_12);
+    backdoor_fill(0, 0x40000);
+    set_cr(0x32, 0x40);
+    set_cr(0x0c, 0xff);
+    set_cr(0x0d, 0x00);
+    compare_frame("planar 640x480, rows wrap at 256 KiB", 640, 480, 1, false, TextCursor(), -1, true);
+    set_cr(0x32, 0x00);
+
+    // 320x200x16 planar, pixels doubled.
+    load_mode(MODE_0D);
+    compare_frame("planar 320x200", 320, 400, 2, false);
+
+    // 320x200x4 CGA, through the CPU (odd/even).
+    load_mode(MODE_04);
+    for (uint32_t a = 0xb8000; a < 0xbc000; a += 4) mem_write(a, 4, rng());
+    compare_frame("CGA 320x200", 320, 400, 2, false);
+
+    // 320x200x256.
+    load_mode(MODE_13);
+    backdoor_fill(0, 0x10000);
+    outb(0x3c6, 0x3c);
+    compare_frame("VGA 320x200x256, DAC mask 3Ch", 320, 400, 2, true);
+    outb(0x3c6, 0xff);
+
+    // Enhanced modes, with the DCLK PLL at 14.318 MHz * 21/3 = 100 MHz so
+    // the CRTC's frames stay short.
+    backdoor_fill(0, 0x400000);
+    outb(0x3c4, 0x12); outb(0x3c5, 0x01);
+    outb(0x3c4, 0x13); outb(0x3c5, 0x13);
+    enhanced_mode(80, 480, 80, 0x00);
+    compare_frame("640x480x8", 640, 480, 1, true);
+    enhanced_mode(128, 768, 128, 0x00);
+    compare_frame("1024x768x8", 1024, 768, 1, true);
+    enhanced_mode(160, 1024, 160, 0x00);
+    compare_frame("1280x1024x8", 1280, 1024, 1, true);
+    enhanced_mode(200, 600, 200, 0x50);
+    compare_frame("800x600x16", 800, 600, 1, true);
+    enhanced_mode(160, 480, 160, 0x30);
+    compare_frame("640x480x15", 640, 480, 1, true);
+    enhanced_mode(80, 480, 240, 0x70);
+    compare_frame("640x480x24", 640, 480, 1, true);
+    enhanced_mode(80, 480, 320, 0xd0);
+    compare_frame("640x480x32", 640, 480, 1, true);
+    enhanced_mode(200, 1200, 200, 0x00);
+    compare_frame("1600x1200x8", 1600, 1200, 1, true);
+    // Double scan, and the start address bits 19-16 from CR69.
+    enhanced_mode(80, 400, 96, 0x00);
+    set_cr(0x09, st.cr[0x09] | 0x80);
+    set_cr(0x69, 0x02);
+    set_cr(0x0c, 0x12);
+    set_cr(0x0d, 0x34);
+    compare_frame("640x200x8 double scan, start 21234h", 640, 400, 1, true, TextCursor(), -1, true);
+    // Start address bits 19-16 from CR51 bits 1-0 and CR31 bits 5-4: 6h.
+    enhanced_mode(80, 480, 80, 0x00);
+    set_cr(0x31, st.cr[0x31] | 0x20);
+    set_cr(0x51, (st.cr[0x51] & ~0x03) | 0x01);
+    compare_frame("640x480x8, start 60000h from CR31 and CR51", 640, 480, 1, true, TextCursor(), -1, true);
+    // CR43 bit 7: the horizontal counter doubled.
+    enhanced_mode(40, 480, 80, 0x00);
+    set_cr(0x43, 0x80);
+    compare_frame("640x480x8 with CR43 bit 7", 640, 480, 1, true, TextCursor(), -1, true);
+
+    // The primary stream (CR67 bits 3-2 = 11b). The secondary stream stays
+    // off in 86Box: its window starts left of the primary's.
+    auto stream = [&](const char *name, int format, int width, int height, uint32_t fb, int stride, bool fb1) {
+        enhanced_mode((width / 8 + 1) & ~1, height, 80, 0x0c);
+        mem_write(mmio_addr(0x81a0), 4, 0x01000000);
+        mem_write(mmio_addr(0x81f0), 4, 0x00010001);
+        mem_write(mmio_addr(0x81f8), 4, 0x00000000);
+        mem_write(mmio_addr(0x8180), 4, (uint32_t) format << 24);
+        mem_write(mmio_addr(0x81c0), 4, fb1 ? 0x3c0000 : fb);
+        mem_write(mmio_addr(0x81c4), 4, fb1 ? fb : 0x3c0000);
+        mem_write(mmio_addr(0x81c8), 4, stride);
+        mem_write(mmio_addr(0x81cc), 4, fb1 ? 1 : 0);
+        mem_write(mmio_addr(0x81f4), 4, (uint32_t) (width - 1) << 16 | height);
+        compare_frame(name, width, height, 1, true);
+    };
+    stream("stream 640x480x8", 0, 640, 480, 0x010000, 704, false);
+    stream("stream 640x480x15", 3, 640, 480, 0x020000, 1280, false);
+    stream("stream 800x600x16", 5, 800, 600, 0x040000, 1600, true);
+    stream("stream 640x480x24", 6, 640, 480, 0x080000, 1920, false);
+    stream("stream 640x480x32", 7, 640, 480, 0x100000, 2560, true);
+    stream("stream 1024x768x16", 5, 1024, 768, 0x000000, 2048, false);
+    set_cr(0x67, 0x00);
+}
+
+// The expansion ROM through the PCI ROM BAR.
+void test_rom() {
+    enable_card();
+    cfg_write(0x32, 0x0c);
+    cfg_write(0x33, 0x00);
+    cfg_write(0x30, 0x01);
+    st.rom_enable = true;
+    st.rom_base = 0x000c;
+    if (tb->rom.empty()) {
+        std::printf("  no BIOS image, ROM contents not compared\n");
+    }
+    for (uint32_t a = 0xc0000; a < 0xd0000; a += 4) probe(a, false);
+    cfg_write(0x30, 0x00);
+    st.rom_enable = false;
+    for (uint32_t a = 0xc0000; a < 0xc0100; a += 4) probe(a, false);
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    Verilated::commandArgs(argc, argv);
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: %s TEST SEED [fast|typical|slow]\n", argv[0]);
+        return 2;
+    }
+    std::string test = argv[1];
+    uint64_t seed = std::strtoull(argv[2], nullptr, 0);
+    std::string latency = argc > 3 ? argv[3] : "typical";
+    rng.seed(seed);
+    mem_rng.seed(seed * 0x9e3779b97f4a7c15ull + 1);
+    const char *bios_dir = std::getenv("VIRGE_BIOS_DIR");
+    ref_set_rom_dir(bios_dir ? bios_dir : "bios");
+    ref_init();
+    tb = new Tb(latency);
+    if (FILE *f = std::fopen((std::string(bios_dir ? bios_dir : "bios") + "/86c375_1.bin").c_str(), "rb")) {
+        tb->rom.resize(0x8000);
+        if (std::fread(tb->rom.data(), 1, tb->rom.size(), f) != tb->rom.size()) tb->rom.clear();
+        std::fclose(f);
+    }
+
+    if (test == "regs") test_regs(20000);
+    else if (test == "mapping") test_mapping(150);
+    else if (test == "status") test_status();
+    else if (test == "s3d") test_s3d(6000);
+    else if (test == "memory") test_memory(30000);
+    else if (test == "rom") test_rom();
+    else if (test == "vga") test_vga(20000);
+    else if (test == "display") test_display();
+    else { std::fprintf(stderr, "unknown test %s\n", test.c_str()); return 2; }
+
+    std::printf("%s %s seed %llu: %s (%llu clocks, %llu line reads, %llu line writes)\n",
+                failures ? "FAIL" : "PASS", test.c_str(), (unsigned long long) seed, latency.c_str(),
+                (unsigned long long) tb->cycle, (unsigned long long) tb->ddr.reads,
+                (unsigned long long) tb->ddr.writes);
+    return failures ? 1 : 0;
+}

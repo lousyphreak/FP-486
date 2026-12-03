@@ -1,0 +1,6 @@
+# Copyrighted S3 and board-vendor video BIOS images, kept locally
+/bios/
+# Test and synthesis output
+/build/
+# Python bytecode
+__pycache__/
