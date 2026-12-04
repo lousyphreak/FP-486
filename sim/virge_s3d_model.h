@@ -22,6 +22,7 @@ void s3d_model_draw(uint8_t *vram, const struct s3d_model_regs *regs);
 // Pixels the commands have reached so far (inside the clipping rectangle
 // and line masks, drawn or not), for throughput figures.
 extern uint64_t s3d_model_pixels;
+extern uint32_t s3d_model_trace;
 
 #ifdef __cplusplus
 }

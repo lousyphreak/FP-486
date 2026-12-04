@@ -672,16 +672,27 @@ module virge_s3d (
         end
     end
 
-    // Fill reads, the older span's first; replies in order of the runs.
+    // The texture unit's fill reads.
+    wire t_run_valid, t_run_bank, t_run_pop;
+    line_t t_run_line;
+    wire [4:0] t_run_count;
+    wire t_fill_valid;
+
+    // Fill reads, the older span's first, taking turns with the texture
+    // unit's; replies in order of the runs. Destinations: 0 Z, 1 colour,
+    // 2 and 3 the texture caches.
     wire pick_d = d_run_valid && (!z_run_valid || $signed(d_run_seq - z_run_seq) < 0);
+    logic t_turn;
+    wire pick_t = t_run_valid && (!(z_run_valid || d_run_valid) || t_turn);
+    wire line_t read_line = pick_t ? t_run_line : pick_d ? d_run_line : z_run_line;
     typedef struct packed {
-        logic dest;
+        logic [1:0] dest;
         logic [9:0] set;
         logic [4:0] count;
     } route_t;
     route_t route_head;
-    wire route_t route_in = '{dest: pick_d, set: s3d_set(pick_d ? d_run_line : z_run_line),
-                              count: pick_d ? d_run_count : z_run_count};
+    wire route_t route_in = '{dest: pick_t ? {1'b1, t_run_bank} : {1'b0, pick_d}, set: s3d_set(read_line),
+                              count: pick_t ? t_run_count : pick_d ? d_run_count : z_run_count};
     wire route_full, route_empty;
     logic read_accept;
     logic [4:0] route_got;
@@ -691,8 +702,12 @@ module virge_s3d (
         .clk, .reset(clear), .push(read_accept), .push_data(route_in),
         .full(route_full), .pop(route_pop), .pop_data(route_head), .empty(route_empty), .count()
     );
-    assign z_run_pop = read_accept && !pick_d;
-    assign d_run_pop = read_accept && pick_d;
+    assign z_run_pop = read_accept && !pick_t && !pick_d;
+    assign d_run_pop = read_accept && !pick_t && pick_d;
+    assign t_run_pop = read_accept && pick_t;
+    always_ff @(posedge clk)
+        if (clear) t_turn <= 1'b0;
+        else if (read_accept) t_turn <= !pick_t;
 
     logic [11:0] reads_out;
     logic [9:0] writes_out;
@@ -702,7 +717,7 @@ module virge_s3d (
     // the combiners' lines take first; the combiners hold their lines back
     // while it fills.
     typedef struct packed {
-        logic dest;
+        logic [1:0] dest;
         logic [9:0] set;
         logic [127:0] data;
     } fill_t;
@@ -714,7 +729,8 @@ module virge_s3d (
     line_t z_line_line, c_line_line;
     wire [15:0] z_line_sel, c_line_sel;
     wire [127:0] z_line_data, c_line_data;
-    wire fill_go = !fill_empty && (fill_head.dest ? !c_line_valid : !z_line_valid);
+    wire fill_go = !fill_empty && (fill_head.dest[1] || (fill_head.dest[0] ? !c_line_valid : !z_line_valid));
+    assign t_fill_valid = fill_go && fill_head.dest[1];
     wire line_ok = fill_count < 4'd4;
     virge_fifo #(.WIDTH($bits(fill_t)), .DEPTH(8)) fills (
         .clk, .reset(clear), .push(rsp_take),
@@ -728,8 +744,8 @@ module virge_s3d (
             d_fill_total <= '0;
         end else begin
             if (rsp_take) route_got <= route_pop ? 5'd0 : route_got + 5'd1;
-            if (fill_go && !fill_head.dest) z_fill_total <= z_fill_total + 16'd1;
-            if (fill_go && fill_head.dest) d_fill_total <= d_fill_total + 16'd1;
+            if (fill_go && fill_head.dest == 2'd0) z_fill_total <= z_fill_total + 16'd1;
+            if (fill_go && fill_head.dest == 2'd1) d_fill_total <= d_fill_total + 16'd1;
         end
 
     // The data.
@@ -737,10 +753,10 @@ module virge_s3d (
     (* ram_style = "block" *) logic [127:0] d_even [512];
     (* ram_style = "block" *) logic [127:0] d_odd [512];
     wire [9:0] zw_set = z_line_valid ? s3d_set(z_line_line) : fill_head.set;
-    wire [15:0] zw_sel = z_line_valid ? z_line_sel : {16{fill_go && !fill_head.dest}};
+    wire [15:0] zw_sel = z_line_valid ? z_line_sel : {16{fill_go && fill_head.dest == 2'd0}};
     wire [127:0] zw_data = z_line_valid ? z_line_data : fill_head.data;
     wire [9:0] dw_set = c_line_valid ? s3d_set(c_line_line) : fill_head.set;
-    wire [15:0] dw_sel = c_line_valid ? c_line_sel : {16{fill_go && fill_head.dest}};
+    wire [15:0] dw_sel = c_line_valid ? c_line_sel : {16{fill_go && fill_head.dest == 2'd1}};
     wire [127:0] dw_data = c_line_valid ? c_line_data : fill_head.data;
     always_ff @(posedge clk)
         for (int b = 0; b < 16; b++) begin
@@ -798,11 +814,11 @@ module virge_s3d (
         logic [1:0] bpp;
         logic blend;
     } pixel_t;
-    localparam int PF_DEPTH = 16;
+    localparam int PF_DEPTH = 32;
     pixel_t pf_in, pf_head;
-    logic pf_push;
+    wire pf_push;
     wire pf_empty, pf_pop;
-    wire [4:0] pf_count;
+    wire [5:0] pf_count;
     virge_fifo #(.WIDTH($bits(pixel_t)), .DEPTH(PF_DEPTH)) pixels (
         .clk, .reset(clear), .push(pf_push), .push_data(pf_in), .full(),
         .pop(pf_pop), .pop_data(pf_head), .empty(pf_empty), .count(pf_count)
@@ -822,8 +838,10 @@ module virge_s3d (
     logic p_yin;
 
     wire z_ready;                  // the Z combiner takes P2's pixel
-    // The FIFO keeps room for the pixels in P1 and P2.
-    wire adv_f = z_ready && pf_count <= 5'(PF_DEPTH - 3);
+    wire t_room;                   // the texture unit takes P2's pixel
+    // The FIFO keeps room for the pixels in P2 and the texture unit's
+    // input and output, which skip the unit while it is empty.
+    wire adv_f = z_ready && t_room && pf_count <= 6'(PF_DEPTH - 3);
     wire last_pixel = pi + 13'd1 == ps.n;
     wire [15:0] z_ready_diff = z_fill_total - z_done_head;
     wire [15:0] d_ready_diff = d_fill_total - d_done_head;
@@ -839,6 +857,7 @@ module virge_s3d (
     logic [15:0] p1_zs, p2_zs;
     logic [7:0] p1_r, p1_g, p1_b, p1_a;
     logic [21:0] p1_daddr, p1_zaddr;
+    logic [31:0] p1_u, p1_v, p1_w, p1_d, p2_u, p2_v, p2_w, p2_d;
     logic p1_last;
     slot_t p1_slot, p2_slot;
     wire ctx_t p1x = ctx[p1_slot];
@@ -924,8 +943,24 @@ module virge_s3d (
         end
     end
 
+    // The pixel into the texture unit, which hands it to the FIFO.
+    typedef struct packed {
+        logic draw;
+        logic [21:0] daddr;
+        logic last;
+        logic [17:0] pair;
+        slot_t slot;
+        logic [1:0] bpp;
+        logic blend;
+    } tpay_t;
+    logic t_in_valid;
+    tpay_t t_in;
+    wire t_out_valid, t_idle;
+    wire [31:0] t_out_rgba;
+    tpay_t t_out;
+    logic [31:0] t_in_rgba, t_in_u, t_in_v, t_in_w, t_in_d;
     always_ff @(posedge clk) begin
-        pf_push <= 1'b0;
+        t_in_valid <= 1'b0;
         if (clear) begin
             nx_valid <= 1'b0;
             p_act <= 1'b0;
@@ -982,6 +1017,14 @@ module virge_s3d (
                 p1_zaddr <= zaddr;
                 p1_last <= last_pixel;
                 p1_slot <= ps.slot;
+                p1_u <= cur.u;
+                p1_v <= cur.v;
+                p1_w <= cur.w;
+                p1_d <= cur.d;
+                p2_u <= p1_u;
+                p2_v <= p1_v;
+                p2_w <= p1_w;
+                p2_d <= p1_d;
                 // P1 -> P2
                 p2_valid <= p1_valid;
                 p2_mask <= p1_mask;
@@ -992,14 +1035,16 @@ module virge_s3d (
                 p2_last <= p1_last;
                 p2_px <= '{draw: 1'b1, daddr: p1_daddr, r: p1_r, g: p1_g, b: p1_b, a: p1_a,
                            last: p1_last, pair: '0, slot: p1_slot, bpp: 2'd0, blend: 1'b0};
-                // P2 -> FIFO
+                // P2 -> texture unit
                 if (p2_valid) begin
-                    pf_push <= 1'b1;
-                    pf_in <= p2_px;
-                    pf_in.draw <= p2_draw && zx.color_write;
-                    pf_in.bpp <= zx.bpp;
-                    pf_in.blend <= zx.blend;
-                    pf_in.pair <= pair_addr(p2_px.daddr[21:4]);
+                    t_in_valid <= 1'b1;
+                    t_in <= '{draw: p2_draw && zx.color_write, daddr: p2_px.daddr, last: p2_px.last,
+                              pair: pair_addr(p2_px.daddr[21:4]), slot: p2_px.slot, bpp: zx.bpp, blend: zx.blend};
+                    t_in_rgba <= {p2_px.r, p2_px.g, p2_px.b, p2_px.a};
+                    t_in_u <= p2_u;
+                    t_in_v <= p2_v;
+                    t_in_w <= p2_w;
+                    t_in_d <= p2_d;
                 end
             end
         end
@@ -1160,7 +1205,7 @@ module virge_s3d (
     wire [15:0] cq_sel;
     wire [127:0] cq_data;
     logic cq_pop;
-    wire back_dry = front_dry && pf_empty && !pf_push && !b1_valid && !bx_valid && !b2_valid && !b3_valid;
+    wire back_dry = front_dry && !t_in_valid && t_idle && pf_empty && !pf_push && !b1_valid && !bx_valid && !b2_valid && !b3_valid;
     virge_s3d_comb c_comb (
         .clk, .clear,
         .in_valid(b3_valid), .in_take(adv_b), .in_write(b3_draw), .in_line(b3_daddr[21:4]), .in_byte(b3_daddr[3:0]),
@@ -1191,7 +1236,7 @@ module virge_s3d (
     // waiting or once a write queue fills (Z before colour). A read never
     // needs a queued write: a fill waits until its set has none, and a span
     // reading across the caches until no such write is held or queued.
-    wire want_read = (z_run_valid || d_run_valid) && !route_full;
+    wire want_read = (z_run_valid || d_run_valid || t_run_valid) && !route_full;
     wire write_urgent = z_queued_count >= 5'd8 || c_queued_count >= 5'd8;
     wire want_write = (zq_valid || cq_valid) && (!want_read || write_urgent);
     assign req_valid = want_write || want_read;
@@ -1201,7 +1246,7 @@ module virge_s3d (
         else if (want_write)
             req = '{we: 1'b1, line: cq_line, count: 5'd1, sel: cq_sel, data: cq_data};
         else
-            req = '{we: 1'b0, line: pick_d ? d_run_line : z_run_line, count: route_in.count, sel: '0, data: '0};
+            req = '{we: 1'b0, line: read_line, count: route_in.count, sel: '0, data: '0};
     end
     assign zq_pop = want_write && zq_valid && req_ready;
     assign cq_pop = want_write && !zq_valid && cq_valid && req_ready;
@@ -1259,5 +1304,20 @@ module virge_s3d (
         d_flush <= drained || ext_write ||
                    (zq_pop && d_cov_valid && zq_line >= d_cov_lo && zq_line <= d_cov_hi);
     end
+    // ============================================================ texture
+    virge_s3d_tex #(.PW($bits(tpay_t)), .OUT_DEPTH(PF_DEPTH)) tex (
+        .clk, .clear, .flush(drained || ext_write), .launch, .launch_slot(wslot + 1'b1), .regs,
+        .in_valid(t_in_valid), .in_slot(t_in.slot), .in_draw(t_in.draw), .in_rgba(t_in_rgba),
+        .in_u(t_in_u), .in_v(t_in_v), .in_w(t_in_w), .in_d(t_in_d), .in_pay(t_in), .in_room(t_room),
+        .out_valid(t_out_valid), .out_rgba(t_out_rgba), .out_pay(t_out), .out_count(pf_count),
+        .run_valid(t_run_valid), .run_bank(t_run_bank), .run_line(t_run_line), .run_count(t_run_count),
+        .run_pop(t_run_pop), .fill_valid(t_fill_valid), .fill_bank(fill_head.dest[0]), .fill_set(fill_head.set),
+        .fill_data(fill_head.data), .idle(t_idle)
+    );
+    assign pf_push = t_out_valid;
+    assign pf_in = '{draw: t_out.draw, daddr: t_out.daddr, r: t_out_rgba[31:24], g: t_out_rgba[23:16],
+                     b: t_out_rgba[15:8], a: t_out_rgba[7:0], last: t_out.last, pair: t_out.pair, slot: t_out.slot,
+                     bpp: t_out.bpp, blend: t_out.blend};
+
     wire unused = &{1'b0, s2_valid};
 endmodule

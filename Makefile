@@ -17,7 +17,7 @@ VERILATOR ?= verilator
 VIVADO ?= $(firstword $(wildcard $(HOME)/AMD/*/Vivado/bin/vivado) vivado)
 BUILD := build
 RTL := virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_miu.sv virge_cpu_port.sv virge_regs.sv virge_status.sv \
-       virge_s3d_regs.sv virge_s2d.sv virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d.sv virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv
+       virge_s3d_regs.sv virge_s2d.sv virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d_tex.sv virge_s3d.sv virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv
 
 REF_COMMIT := ac8929f0f8e26900dc648be4c6ad8660130931d2
 REF_URL := https://raw.githubusercontent.com/86Box/86Box/$(REF_COMMIT)

@@ -19,7 +19,13 @@
 // Lookups finish in order, so a later span's hit never runs ahead of the
 // fill an earlier one started; the unit counts fills per cache. The valid
 // bits clear at once (flush); the data of sets still in use stays.
-module virge_s3d_tags (
+//
+// With SET_BITS 9 the cache holds lines of one parity only (the texture
+// caches): its 512 sets are the 1024-set hash without its lowest bit,
+// which is the line's.
+module virge_s3d_tags #(
+    parameter int SET_BITS = 10
+) (
     input  wire clk, clear,
     input  wire flush,
     // The line to look up.
@@ -56,8 +62,14 @@ module virge_s3d_tags (
         logic data;
         logic [15:0] seq;
     } entry_t;
-    (* ram_style = "block" *) entry_t tags [1024];
-    logic [1023:0] valid;
+    localparam int SETS = 1 << SET_BITS;
+    (* ram_style = "block" *) entry_t tags [SETS];
+    logic [SETS-1:0] valid;
+    function automatic logic [SET_BITS-1:0] set_of(input line_t l);
+        logic [9:0] s;
+        s = s3d_set(l);
+        return s[9:10-SET_BITS];
+    endfunction
 
     // Lines wait in a short queue, so taking them depends on no decision.
     typedef struct packed {
@@ -92,9 +104,13 @@ module virge_s3d_tags (
     assign blocked = b_valid && !hit && (in_use || (b_fill && (probe_hit || run_used >= 5'd14)));
     wire go = b_valid && !blocked;
     wire entry_t w_ent = '{tag: b_line[17:10], data: hit ? ent.data : b_fill, seq: b_seq};
-    logic [9:0] b_set;
-    wire [9:0] in_set = s3d_set(q_head.line);
-    assign probe_set = b_set;
+    logic [SET_BITS-1:0] b_set;
+    wire [SET_BITS-1:0] in_set = set_of(q_head.line);
+    if (SET_BITS == 10) begin : g_probe
+        assign probe_set = 10'(b_set);
+    end else begin : g_probe_half
+        assign probe_set = {b_set, b_line[0]};
+    end
 
     assign dec_valid = go;
     assign dec_fill = go && !hit && b_fill;

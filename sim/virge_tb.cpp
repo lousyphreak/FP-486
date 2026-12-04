@@ -882,12 +882,26 @@ struct S3dModel {
         r.cmd = regs[19];
         for (int i = 1; i < 16; i++) r.l3d[i] = regs[0x400 + 0x140 + 4 * i];
         for (int i = 1; i < 32; i++) r.tri[i] = regs[0x500 + 0x100 + 4 * i];
+        if (std::getenv("VIRGE_TEXDBG")) {
+            s3d_model_trace = (uint32_t) std::strtoul(std::getenv("VIRGE_TEXDBG"), nullptr, 16);
+            std::fprintf(stderr, "regs: z %08x dest %08x clip %08x %08x stride %08x zs %08x tex %08x bdr %08x fog %08x "
+                         "c0 %08x c1 %08x cmd %08x\n  tri", r.z_base, r.dest_base, r.clip_lr, r.clip_tb, r.stride,
+                         r.z_stride, r.tex_base, r.tex_bdr, r.fog, r.color0, r.color1, r.cmd);
+            for (int i = 1; i < 32; i++) std::fprintf(stderr, " %08x", r.tri[i]);
+            std::fprintf(stderr, "\n");
+        }
         uint8_t *v = ref_vram();
         static std::vector<uint8_t> before;
         before.assign(v, v + VRAM_BYTES);
         s3d_model_draw(v, &r);
         uint64_t n = 0;
         for (uint32_t a = 0; a < VRAM_BYTES; a++) n += v[a] != before[a];
+        if (const char *e = std::getenv("VIRGE_TEXPROBE")) {
+            uint32_t pa = (uint32_t) std::strtoul(e, nullptr, 16);
+            if (std::memcmp(v + pa, before.data() + pa, 4))
+                std::fprintf(stderr, "probe: 3D command %08x at %llu wrote %06x: %08x -> %08x\n", r.cmd,
+                             (unsigned long long) tb->cycle, pa, *(uint32_t *) (before.data() + pa), *(uint32_t *) (v + pa));
+        }
         changed3d += n;
         if (n) drew3d++;
     }
@@ -1361,12 +1375,21 @@ void s3d_reg(uint32_t off, uint32_t v) {
 
 // Wait for the engine as a driver does, polling back to back, however long
 // the command runs.
-void wait_engine() {
+// cpu_writes: the CPU wrote memory meanwhile, so requests may still be
+// out that are not the engine's; wait for memory to go quiet instead.
+void wait_engine(bool cpu_writes = false) {
     uint32_t a = mmio_addr(0x8504);
     for (uint64_t limit = tb->cycle + 20'000'000; tb->cycle < limit;)
         if (((mem_read_core(a, 4) >> 8) & 0x3f) == 0x30) {
             // Idle means memory holds the result and nothing is still due
             // (the display is off in these tests).
+            if (cpu_writes) {
+                int quiet = 0;
+                for (uint64_t end = tb->cycle + 1000000; quiet < 256 && tb->cycle < end; tb->tick())
+                    quiet = tb->top->mem_cyc || !tb->ddr.queue.empty() ? 0 : quiet + 1;
+                CHECK(quiet == 256, "memory never went quiet after the S3d engine");
+                return;
+            }
             CHECK(!tb->top->mem_cyc && tb->ddr.queue.empty(), "S3d engine idle with memory requests outstanding");
             return;
         }
@@ -1822,6 +1845,77 @@ bool rows_fit(uint32_t base, uint32_t stride, int y_lo, int y_hi, int bytes, uin
     return y_lo >= 0 && first >= lo && last < hi;
 }
 
+// Textures live in the top 512 KiB, which the 3D unit never draws into
+// (its texture cache does not see the unit's own writes in order).
+constexpr uint32_t TEX_LO = 0x380000;
+struct TexSetup {
+    int fmt, filter, s, wrap, bmode, fog;
+    uint32_t base, fstride, bdr, c0, c1, tbu, tbv;
+};
+int tex_bytes(int fmt) { static const int b[8] = {4, 2, 2, 1, 1, 1, 1, 2}; return b[fmt]; }
+TexSetup random_tex() {
+    TexSetup t = {};
+    t.fmt = (int) rnd(8);
+    t.filter = (int) rnd(8);
+    int bytes = tex_bytes(t.fmt);
+    uint32_t extent;
+    for (;;) {
+        t.s = (int) rnd(chance(0.3) ? 4 : 10);
+        t.fstride = 8 * (1 + (uint32_t) rnd(chance(0.5) ? 32 : 511));
+        if (t.filter & 4)
+            extent = ((1u << t.s) - 1) * t.fstride + (bytes << t.s);
+        else
+            extent = (uint32_t) bytes * ((1u << (2 * t.s + 2)) - 1) / 3;
+        if (extent <= VRAM_BYTES - TEX_LO) break;
+    }
+    t.base = TEX_LO + 8 * (uint32_t) rnd((VRAM_BYTES - TEX_LO - extent) / 8 + 1);
+    t.wrap = chance(0.6);
+    t.bmode = (int) rnd(4);
+    t.fog = chance(0.3);
+    t.bdr = rng() & 0xffffff;
+    t.c0 = rng() & 0xffffff;
+    t.c1 = rng() & 0xffffff;
+    t.tbu = chance(0.5) ? 0 : rng() & 0xfffff;
+    t.tbv = chance(0.5) ? 0 : rng() & 0xfffff;
+    return t;
+}
+uint32_t tex_cmd(const TexSetup &t) {
+    return (uint32_t) t.wrap << 26 | (uint32_t) t.fog << 17 | (uint32_t) t.bmode << 15 | (uint32_t) t.filter << 12 |
+           (uint32_t) t.s << 8 | (uint32_t) t.fmt << 5;
+}
+void write_tex(uint32_t blk, const TexSetup &t, uint32_t dstr) {
+    s3d_reg(blk + 0xe4, dstr << 16 | t.fstride);
+    s3d_reg(blk + 0xec, t.base);
+    s3d_reg(blk + 0xf0, t.bdr);
+    s3d_reg(blk + 0xf8, t.c0);
+    s3d_reg(blk + 0xfc, t.c1);
+    s3d_reg(0xb504, t.tbv);
+    s3d_reg(0xb508, t.tbu);
+}
+// A textured triangle's U, V, W and D registers (B50Ch-B538h) from per
+// vertex texture coordinates (1.0 = the whole texture), W and D. With
+// perspective the hardware divides U and V by W (U * 2^46 / W >> (8 + s)),
+// so they are given premultiplied.
+std::vector<std::pair<uint32_t, uint32_t>> texture_planes(const double *x, const double *y, const double *tu,
+                                                          const double *tv, const double *w, const double *d,
+                                                          bool persp, int s) {
+    double x02_at_1 = x[0] + (x[2] - x[0]) * (y[0] - y[1]) / (y[0] - y[2]);
+    bool ltr = x02_at_1 < x[1];
+    double u[3], v[3];
+    for (int i = 0; i < 3; i++) {
+        double k = persp ? (w[i] > 0 ? w[i] : 1 << 20) / std::ldexp(1.0, 38 - s) : 1.0;
+        u[i] = std::ldexp(tu[i], 27) * k;
+        v[i] = std::ldexp(tv[i], 27) * k;
+    }
+    Plane pu = plane3(x, y, u, ltr), pv = plane3(x, y, v, ltr), pw = plane3(x, y, w, ltr), pd = plane3(x, y, d, ltr);
+    return {
+        {0x50c, fixed(pw.dx, 0)}, {0x510, fixed(pw.dy, 0)}, {0x514, fixed(pw.a, 0)},
+        {0x518, fixed(pd.dx, 0)}, {0x51c, fixed(pv.dx, 0)}, {0x520, fixed(pu.dx, 0)},
+        {0x524, fixed(pd.dy, 0)}, {0x528, fixed(pv.dy, 0)}, {0x52c, fixed(pu.dy, 0)},
+        {0x530, fixed(pd.a, 0)}, {0x534, fixed(pv.a, 0)}, {0x538, fixed(pu.a, 0)},
+    };
+}
+
 // Every Z word and destination pixel the 3D unit reads must hold what the
 // pixels before it, in drawing order, wrote there: the caches, forwarding
 // and interlocks are checked at each read, not only by what memory ends up
@@ -2088,16 +2182,148 @@ struct Cover3d {
     }
 };
 
+// What the texture unit went through.
+struct CoverTex {
+    uint64_t fetch = 0, border = 0, q_zero = 0, q_max = 0, second_level = 0, split = 0, lookups[2] = {},
+             hits[2] = {}, set_waits[2] = {}, runs = 0, run_lines = 0, long_runs = 0, flushes = 0, read_waits = 0;
+    // A texture cache must not hit on a line taken before another client
+    // last wrote it (allowing the few clocks a write takes to reach the
+    // caches). Lines taken lately, for the test to write.
+    std::unordered_map<uint32_t, uint64_t> taken[4], written;
+    uint32_t recent[64] = {};
+    uint64_t n_recent = 0, ext_writes = 0, stale = 0, stale_checked = 0;
+    void track(int k, bool go, bool hit, uint32_t line) {
+        if (!go) return;
+        if (!hit) {
+            taken[k][line] = tb->cycle;
+            recent[n_recent++ % 64] = line;
+            return;
+        }
+        auto w = written.find(line);
+        auto t = taken[k].find(line);
+        if (w == written.end() || t == taken[k].end()) return;
+        stale_checked++;
+        if (t->second < w->second && tb->cycle > w->second + 8 && ++stale <= 5)
+            std::fprintf(stderr, "texture cache %d hit at %llu on line %05x taken at %llu, written at %llu\n", k,
+                         (unsigned long long) tb->cycle, line, (unsigned long long) t->second,
+                         (unsigned long long) w->second);
+    }
+    template <class R> void sample(R *r) {
+        if (r->virge__DOT__s3d_ext_write) {
+            written[r->virge__DOT__snoop_line] = tb->cycle;
+            ext_writes++;
+        }
+#define X(x) r->virge__DOT__s3d_unit__DOT__tex__DOT__##x
+        if ((X(a_v) >> 21) & 1) {
+            fetch += (X(l_out)[5] >> 1) & 1;    // bit 161
+            border += X(l_out)[5] & 1;          // bit 160
+        }
+        if ((X(a_v) >> 15) & 1) {
+            q_zero += X(dv_zero)[15];
+            q_max += !X(dv_zero)[15] && X(dv_q)[15] == 0x7fffffff;
+        }
+        second_level += X(pg_issue) && X(pg_p);
+        split += X(r_go) && X(rk);
+        read_waits += !X(r_go) && X(rq__DOT__count) != 0;
+#define B(k, x) X(g_bank__BRA__##k##__KET____DOT__tag__DOT__##x)
+#define C(k)                                                                                                         \
+    lookups[k >> 1] += B(k, dec_valid);                                                                              \
+    hits[k >> 1] += B(k, dec_valid) && B(k, dec_hit);                                                                \
+    set_waits[k >> 1] += B(k, blocked);                                                                              \
+    track(k, B(k, dec_valid), B(k, dec_hit), B(k, b_line));
+        C(0) C(1) C(2) C(3)
+#undef C
+#undef B
+        flushes += X(t_flush);
+#undef X
+        if (r->virge__DOT__s3d_unit__DOT__t_run_pop) {
+            runs++;
+            run_lines += r->virge__DOT__s3d_unit__DOT__t_run_count;
+            long_runs += r->virge__DOT__s3d_unit__DOT__t_run_count > 1;
+        }
+    }
+    void print() const {
+        std::printf("  texture: %llu pixels read texels, %llu took the border; Q 0 %llu, Q clamped %llu; second "
+                    "levels %llu, second groups %llu; lookups %llu/%llu, hits %llu/%llu, set waits %llu/%llu; fill runs "
+                    "%llu (%llu lines, %llu longer than one), flushes %llu, read waits %llu\n",
+                    (unsigned long long) fetch, (unsigned long long) border, (unsigned long long) q_zero,
+                    (unsigned long long) q_max, (unsigned long long) second_level, (unsigned long long) split,
+                    (unsigned long long) lookups[0], (unsigned long long) lookups[1], (unsigned long long) hits[0],
+                    (unsigned long long) hits[1], (unsigned long long) set_waits[0], (unsigned long long) set_waits[1],
+                    (unsigned long long) runs, (unsigned long long) run_lines, (unsigned long long) long_runs,
+                    (unsigned long long) flushes, (unsigned long long) read_waits);
+        std::printf("  texture caches: %llu writes by other clients, %llu hits on lines written since\n",
+                    (unsigned long long) ext_writes, (unsigned long long) stale_checked);
+    }
+};
+
+// VIRGE_TEXDBG=<destination byte address>: what the texture unit takes
+// and gives for that pixel, and every 3D command's registers.
+struct TexDbg {
+    int window = 0;
+    long addr = std::getenv("VIRGE_TEXDBG") ? std::strtol(std::getenv("VIRGE_TEXDBG"), nullptr, 16) : -1;
+    template <class R> void sample(R *r) {
+        if (addr < 0) return;
+#define T(x) r->virge__DOT__s3d_unit__DOT__##x
+#define X0(x) r->virge__DOT__s3d_unit__DOT__tex__DOT__##x
+        if (T(t_in_valid) && (long) ((T(t_in) >> 24) & 0x3fffff) == addr)
+            std::fprintf(stderr, "texdbg %llu in: u %08x v %08x w %08x d %08x rgba %08x pay %012llx\n",
+                         (unsigned long long) tb->cycle, T(t_in_u), T(t_in_v), T(t_in_w), T(t_in_d), T(t_in_rgba),
+                         (unsigned long long) T(t_in));
+        if (T(t_in_valid) && (long) ((T(t_in) >> 24) & 0x3fffff) == addr) window = 70;
+        if (window > 0) {
+            window--;
+#define X(x) r->virge__DOT__s3d_unit__DOT__tex__DOT__##x
+            std::fprintf(stderr, "  %llu: s %08x %08x | g1 %d ui %x vi %x lv %d taps %d | g3 %d %06x %06x %06x %06x | "
+                         "pq_go %d r1 %d k %d last %d | f0 %d | f4 %08x | out %d %08x\n",
+                         (unsigned long long) tb->cycle, X(s_u), X(s_v), X(g1_valid), X(g1_ui), X(g1_vi), X(g1_lv),
+                         X(g1_taps), X(g3_valid), X(g3_a)[0], X(g3_a)[1], X(g3_a)[2], X(g3_a)[3], X(pq_go),
+                         X(r1_valid), X(r1_k), X(r1_last), X(f0_v), X(f4_o), X(out_valid), X(out_rgba));
+#undef X
+        }
+        if (T(t_in_valid) && (long) ((T(t_in) >> 24) & 0x3fffff) == addr)
+            for (int k = 0; k < 4; k++) {
+                auto &c = r->virge__DOT__s3d_unit__DOT__tex__DOT__ctx[k];
+                std::fprintf(stderr, "  ctx %d: top %08x tbu %08x tbv %08x\n", k, c[6], c[4], c[3]);
+            }
+        if (X0(f0_v)) {
+            auto &fi = X0(f0_i);
+            long da = (long) ((fi[0] >> 24) | (fi[1] & 0x3fff) << 8);
+            if (da == addr)
+                std::fprintf(stderr, "texdbg %llu f0: taps %09llx %09llx %09llx %09llx; memory at %06lx %08x (reference "
+                             "%08x)\n", (unsigned long long) tb->cycle, (unsigned long long) X0(f0_t)[0],
+                             (unsigned long long) X0(f0_t)[1], (unsigned long long) X0(f0_t)[2],
+                             (unsigned long long) X0(f0_t)[3], tex_probe, ddr_dword((uint32_t) tex_probe),
+                             *(uint32_t *) (ref_vram() + tex_probe));
+        }
+        if (T(launch))
+            std::fprintf(stderr, "  %llu launch slot %d cmd %08x tri1 %08x tri2 %08x\n", (unsigned long long) tb->cycle,
+                         (T(wslot) + 1) & 3, r->virge__DOT__s3d_unit__DOT__regs[0], 0, 0);
+        if (T(t_out_valid) && (long) ((T(t_out) >> 24) & 0x3fffff) == addr)
+            std::fprintf(stderr, "texdbg %llu out: rgba %08x\n", (unsigned long long) tb->cycle, T(t_out_rgba));
+#undef T
+#undef X0
+    }
+    long tex_probe = std::getenv("VIRGE_TEXPROBE") ? std::strtol(std::getenv("VIRGE_TEXPROBE"), nullptr, 16) : 0;
+};
+
 void test_tri(int commands) {
     enable_card();
     open_locks();
+    // The linear window, for the CPU's writes into textures.
+    const uint32_t lfb = 0x70000000;
+    set_cr(0x58, 0x13);
     preload_vram();
     s3d_reg(0xb500, 0xf8000000);
     wait_engine();
     Cover3d cover;
     Reads3d reads;
     Rules3d rules;
+    TexDbg texdbg;
+    CoverTex ctex;
     tb->probe = [&] {
+        texdbg.sample(tb->top->rootp);
+        ctex.sample(tb->top->rootp);
         cover.sample(tb->top->rootp);
         reads.sample(tb->top->rootp);
         rules.sample(tb->top->rootp);
@@ -2130,10 +2356,16 @@ void test_tri(int commands) {
         int zmode;                     // the burst's state
         uint32_t zcomp, abc;
         bool zup;
+        bool tex;                      // textured, all with one texture
+        int command;
+        TexSetup tx;
     } burst = {};
+    int textured = 0;
     int fills = 0;
-    uint32_t last_blk = 0;
-    bool regs_dirty = true;
+    uint32_t last_blk = 0, last_bufs[4] = {};
+    bool regs_dirty = true, last_tex = false, tex_filled = false, cpu_wrote = false;
+    int rewrites = 0;
+    TexSetup last_tx = {};
     uint32_t status = mmio_addr(0x8504);
     for (int c = 0; c < commands; c++) {
         int kind = (int) rnd(100);
@@ -2166,11 +2398,21 @@ void test_tri(int commands) {
             zcomp = 1 + (uint32_t) rnd(7);
             zup = chance(0.9);
         }
-        int command = line ? 8 : 0;
-        // Texture fields are left random: Gouraud shading and lines ignore them.
+        static const int tex_commands[4] = {1, 2, 5, 6};
+        bool tex = !line && chance(0.4);
+        TexSetup tx = random_tex();
+        int command = line ? 8 : tex ? tex_commands[rnd(4)] : 0;
+        if (burst.on && !line) {
+            tex = burst.tex;
+            tx = burst.tx;
+            command = tex ? (chance(0.9) ? burst.command : tex_commands[rnd(4)]) : 0;
+        }
+        bool persp = command == 5 || command == 6;
+        // Texture fields of untextured commands are left random: Gouraud
+        // shading and lines ignore them.
         uint32_t cmd = 0x80000000u | (uint32_t) command << 27 | (uint32_t) zmode << 24 | (zup ? 1u << 23 : 0) |
                        zcomp << 20 | abc << 18 | (uint32_t) (fmt & 7) << 2 | (hc ? 2u : 0) | (ae ? 1u : 0) |
-                       (uint32_t) (rng() & 0x0402ffe0u);
+                       (tex ? tex_cmd(tx) : (uint32_t) (rng() & 0x0402ffe0u));
         if (prev_ae && !ae) s3d_reg(0xb500, 0xf8000000);
         prev_ae = ae;
 
@@ -2282,6 +2524,29 @@ void test_tri(int commands) {
                 z[i] = burst.on && burst.flat ? burst.z : (double) rnd(70000) - 2000;
             }
             set = vertex_triangle(x, y, col, z);
+            if (tex) {
+                // Texture coordinates over a few repeats (or the border),
+                // W from far to near (now and then none or tiny), D across
+                // the levels (now and then below the largest).
+                double tu[3], tv[3], w[3], d[3];
+                double span = chance(0.3) ? 4.0 : chance(0.5) ? 1.0 : 0.2;
+                double ou = (double) rnd(1000) / 500.0 - 1.0, ov = (double) rnd(1000) / 500.0 - 1.0;
+                for (int i = 0; i < 3; i++) {
+                    tu[i] = ou + span * (double) rnd(1000) / 1000.0;
+                    tv[i] = ov + span * (double) rnd(1000) / 1000.0;
+                    w[i] = std::ldexp(1.0 + (double) rnd(1000) / 1000.0, 16 + (int) rnd(14));
+                    if (chance(0.06)) w[i] = (double) rnd(44000) - 4000;   // none, or Q clamped
+                    d[i] = std::ldexp((double) rnd(1000) / 1000.0, 27) * (1 + (int) rnd(tx.s + 2));
+                    if (chance(0.05)) d[i] = -(double) rnd(1 << 20);
+                }
+                // Now and then one W all over: 0 (Q is 0) or at most 2^15
+                // (Q is clamped).
+                if (persp && chance(0.1)) {
+                    double c = chance(0.5) ? 0.0 : (double) (1 + rnd(32768));
+                    for (double &wi : w) wi = c;
+                }
+                for (auto r : texture_planes(x, y, tu, tv, w, d, persp, tx.s)) set.push_back(r);
+            }
             y_top = (int) y[2] + 1;
             y_bottom = (int) y[0];
             counts[0]++;
@@ -2298,19 +2563,19 @@ void test_tri(int commands) {
             zstr = burst.zstr;
         }
         bool fit = rows_fit(dbase, dstr, y_top, y_bottom, bytes, 0, 0x200000) &&
-                   rows_fit(zbase, zstr, y_top, y_bottom, 2, 0x200000, VRAM_BYTES);
+                   rows_fit(zbase, zstr, y_top, y_bottom, 2, 0x200000, TEX_LO);
         for (int k = 0; k < 20 && !fit && !burst.on; k++) {
             dstr = 8 * (1 + (uint32_t) rnd(std::max<uint32_t>(1, 0x1f0000 / 8 / (uint32_t) (y_bottom + 1))));
             zstr = 8 * (1 + (uint32_t) rnd(std::max<uint32_t>(1, 0x1f0000 / 8 / (uint32_t) (y_bottom + 1))));
             dstr = std::min<uint32_t>(dstr, 4088);
             zstr = std::min<uint32_t>(zstr, 4088);
             int64_t droom = 0x200000 - 2 * 2049 * bytes - (int64_t) y_bottom * dstr;
-            int64_t zroom = 0x200000 - 2 * 2049 * 2 - (int64_t) y_bottom * zstr;
+            int64_t zroom = TEX_LO - 0x200000 - 2 * 2049 * 2 - (int64_t) y_bottom * zstr;
             if (droom <= 0 || zroom <= 0) continue;
             dbase = 2049 * 3 + 8 * (uint32_t) rnd((uint64_t) droom / 8);
             zbase = 0x200000 + 2049 * 2 + 8 * (uint32_t) rnd((uint64_t) zroom / 8);
             fit = rows_fit(dbase, dstr, y_top, y_bottom, bytes, 0, 0x200000) &&
-                  rows_fit(zbase, zstr, y_top, y_bottom, 2, 0x200000, VRAM_BYTES);
+                  rows_fit(zbase, zstr, y_top, y_bottom, 2, 0x200000, TEX_LO);
         }
         if (!fit) {
             counts[line ? 2 : raw ? 1 : 0]--;
@@ -2337,6 +2602,9 @@ void test_tri(int commands) {
             burst.abc = burst.mux && chance(0.7) ? 2 + (uint32_t) rnd(2) : abc;   // MUX: mostly blending
             burst.px = (int) burst.cx + 20;
             burst.py = (int) burst.cy + 20;
+            burst.tex = tex;
+            burst.tx = tx;
+            burst.command = command;
         }
         uint32_t cl = rnd(2048), cr = rnd(2048), ct = rnd(2048), cb = rnd(2048);
         if (chance(0.8)) {
@@ -2358,14 +2626,23 @@ void test_tri(int commands) {
         // the commands follow each other closely (the 2D and 3D blocks
         // share these registers, so a 2D fill makes the next one write
         // them all).
-        bool lean = burst.on && blk == last_blk && !regs_dirty;
+        // (Lean only once the registers hold this command's buffers and
+        // texture: the first command of a burst writes them.)
+        uint32_t bufs[4] = {dbase, zbase, dstr, zstr};
+        bool lean = burst.on && blk == last_blk && !regs_dirty && !std::memcmp(bufs, last_bufs, sizeof bufs) &&
+                    (!tex || (last_tex && !std::memcmp(&tx, &last_tx, sizeof tx)));
         if (!lean) {
             s3d_reg(blk + 0xd4, zbase);
             s3d_reg(blk + 0xd8, dbase);
             s3d_reg(blk + 0xe4, dstr << 16 | (uint32_t) (8 * rnd(512)));
             s3d_reg(blk + 0xe8, zstr);
             s3d_reg(blk + 0xf4, rng() & 0xffffff);
+            if (tex) write_tex(blk, tx, dstr);
+            std::memcpy(last_bufs, bufs, sizeof bufs);
+            last_tex = tex;
+            last_tx = tx;
         }
+        if (tex) textured++;
         if (!lean || chance(0.3)) {
             s3d_reg(blk + 0xdc, cl << 16 | cr);
             s3d_reg(blk + 0xe0, ct << 16 | cb);
@@ -2375,9 +2652,9 @@ void test_tri(int commands) {
         // The last register of the set launches with AE.
         if (blit_trace)
             std::fprintf(stderr,
-                         "command %d at %llu: %s, zmode %d zcomp %u zup %d abc %u fmt %d%s%s%s%s, rows %d-%d, "
+                         "command %d at %llu: %s %d, zmode %d zcomp %u zup %d abc %u fmt %d%s%s%s%s, rows %d-%d, "
                          "destination %06x/%u, Z %06x/%u\n",
-                         c, (unsigned long long) tb->cycle, line ? "line" : raw ? "raw triangle" : "triangle", zmode,
+                         c, (unsigned long long) tb->cycle, line ? "line" : raw ? "raw triangle" : "triangle", command, zmode,
                          zcomp, zup, abc, fmt, burst.on ? ", burst" : "", burst.on && burst.tiny ? " tiny" : "",
                          burst.on && burst.poly ? " polyline" : "", burst.on && burst.mux ? " MUX" : "", y_top,
                          y_bottom, dbase, dstr, zbase, zstr);
@@ -2387,13 +2664,26 @@ void test_tri(int commands) {
 
         if (burst.on && chance(0.12)) {
             // A 2D rectangle fill (PATCOPY) over the burst, in the Z buffer
-            // (16 bpp) or the destination.
-            bool zfill = !burst.mux && chance(0.5);
+            // (16 bpp) or the destination, or into the burst's texture
+            // (its cached lines must go).
+            bool zfill = !burst.mux && chance(0.5), tfill = burst.tex && chance(0.4);
             uint32_t base = zfill ? burst.zbase : burst.dbase, str = zfill ? burst.zstr : burst.dstr;
             int fbytes = zfill ? 2 : burst.fmt + 1, top = (int) burst.cy - 24 + (int) rnd(24);
             int w = 1 + (int) rnd(64), h = 1 + (int) rnd(40);
             int x = std::max(0, (int) burst.cx - 8 + (int) rnd(48));
-            if (rows_fit(base, str, top, top + h - 1, fbytes, zfill ? 0x200000 : 0, zfill ? VRAM_BYTES : 0x200000)) {
+            uint32_t lo = zfill ? 0x200000 : 0, hi = zfill ? TEX_LO : 0x200000, ffmt = zfill ? 1 : (uint32_t) burst.fmt;
+            if (tfill) {
+                zfill = false;
+                ffmt = (uint32_t) rnd(3);
+                fbytes = (int) ffmt + 1;
+                str = 8 * (1 + (uint32_t) rnd(64));
+                top = (int) rnd(16);
+                x = (int) rnd(32);
+                base = burst.tx.base + 8 * (uint32_t) rnd(64);
+                lo = TEX_LO;
+                hi = VRAM_BYTES;
+            }
+            if (rows_fit(base, str, top, top + h - 1, fbytes, lo, hi)) {
                 s3d_reg(0xa4e8, chance(0.5) ? 0xffffffffu : (uint32_t) rng());
                 s3d_reg(0xa4ec, chance(0.5) ? 0xffffffffu : (uint32_t) rng());
                 s3d_reg(0xa4f0, rng() & 0xffffff);
@@ -2402,17 +2692,33 @@ void test_tri(int commands) {
                 s3d_reg(0xa4e4, str << 16 | 8);
                 s3d_reg(0xa504, (uint32_t) (w - 1) << 16 | (uint32_t) h);
                 s3d_reg(0xa50c, (uint32_t) x << 16 | (uint32_t) top);
-                uint32_t ffmt = zfill ? 1 : (uint32_t) burst.fmt;
                 s3d_reg(0xa500, 0x20 | ffmt << 2 | 0x100 | 0xf0u << 17 | 2u << 27 | 3u << 25);
                 fills++;
                 regs_dirty = true;
+                tex_filled = tex_filled || tfill;
+            }
+        }
+        if (burst.on && burst.tex && !tex_filled && ctex.n_recent && chance(0.15)) {
+            // The CPU writes a texture line the caches took lately, with
+            // what memory holds there (so no command can see a difference,
+            // whenever it samples): the caches must let the line go.
+            uint32_t line = ctex.recent[rnd(std::min<uint64_t>(ctex.n_recent, 64))];
+            uint32_t a = line * 16 + 4 * (uint32_t) rnd(4);
+            if (a >= TEX_LO) {
+                const uint8_t *ref = ref_vram();
+                mem_write(lfb + a, 4, (uint32_t) ref[a] | (uint32_t) ref[a + 1] << 8 | (uint32_t) ref[a + 2] << 16 |
+                                          (uint32_t) ref[a + 3] << 24);
+                rewrites++;
+                cpu_wrote = true;
             }
         }
 
         if (++batch >= batch_size || c == commands - 1) {
             batch = 0;
             batch_size = burst.on ? 4 + (int) rnd(20) : 1 + (int) rnd(4);
-            wait_engine();
+            wait_engine(cpu_wrote);
+            tex_filled = false;
+            cpu_wrote = false;
             uint32_t st = mem_read_core(status, 4);
             CHECK(st & 0x02, "MM8504 %08x: S3d done not set after command %d", st, c);
             tb->access(SPACE_MEMORY, status, 0x1, true, 0x02);
@@ -2429,9 +2735,13 @@ void test_tri(int commands) {
           (unsigned long long) reads.checked);
     std::printf("  reads checked: %llu\n", (unsigned long long) reads.checked);
     CHECK(rules.broken == 0, "the 3D unit broke its cache rules %llu times", (unsigned long long) rules.broken);
-    std::printf("  %d triangles from vertices, %d from raw registers, %d lines, %d 2D fills; %llu changed memory, "
-                "%llu bytes\n",
-                counts[0], counts[1], counts[2], fills, (unsigned long long) s3d.drew3d, (unsigned long long) s3d.changed3d);
+    std::printf("  %d triangles from vertices, %d from raw registers (%d textured), %d lines, %d 2D fills; %llu changed "
+                "memory, %llu bytes\n",
+                counts[0], counts[1], textured, counts[2], fills, (unsigned long long) s3d.drew3d, (unsigned long long) s3d.changed3d);
+    ctex.print();
+    CHECK(ctex.stale == 0, "texture caches hit %llu times on lines written since they took them",
+          (unsigned long long) ctex.stale);
+    std::printf("  %d texture dwords written by the CPU during bursts\n", rewrites);
     std::printf("  caches: Z waits %llu, colour waits %llu, Z forwarded %llu, colour forwarded %llu, set in use %llu, "
                 "write pending %llu, write-only line read %llu, cleared by the other cache %llu, Z reads waiting for "
                 "colour %llu, blends waiting for Z %llu; tag forwarded %llu, Z reads held by a held line %llu, by "
@@ -2454,9 +2764,9 @@ struct Probe3d {
     // set or a span for a write it must read across the caches, other
     // fetch waits, the walker setting up or walking, and the unit idle or
     // only draining (the host still writing registers).
-    uint64_t draw = 0, back = 0, latency = 0, blocked = 0, raw = 0, fetch = 0, walker = 0, idle = 0;
-    // Cache lookups and hits, Z and destination.
-    uint64_t look[2] = {}, hit[2] = {};
+    uint64_t draw = 0, texture = 0, back = 0, latency = 0, blocked = 0, raw = 0, fetch = 0, walker = 0, idle = 0;
+    // Cache lookups and hits, Z, destination and texture.
+    uint64_t look[3] = {}, hit[3] = {};
     void sample(Vvirge___024root *r) {
         auto *u = r;
         if (u->virge__DOT__s3d_unit__DOT__z_tags__DOT__go) {
@@ -2467,7 +2777,13 @@ struct Probe3d {
             look[1]++;
             hit[1] += u->virge__DOT__s3d_unit__DOT__d_tags__DOT__hit;
         }
+#define B(k, x) r->virge__DOT__s3d_unit__DOT__tex__DOT__g_bank__BRA__##k##__KET____DOT__tag__DOT__##x
+        look[2] += B(0, dec_valid) + B(1, dec_valid) + B(2, dec_valid) + B(3, dec_valid);
+        hit[2] += (B(0, dec_valid) && B(0, dec_hit)) + (B(1, dec_valid) && B(1, dec_hit)) +
+                  (B(2, dec_valid) && B(2, dec_hit)) + (B(3, dec_valid) && B(3, dec_hit));
+#undef B
         if (r->virge__DOT__s3d_unit__DOT__issue) draw++;
+        else if (r->virge__DOT__s3d_unit__DOT__p_act && !r->virge__DOT__s3d_unit__DOT__t_room) texture++;
         else if (r->virge__DOT__s3d_unit__DOT__p_act) back++;
         else if (!r->virge__DOT__s3d_unit__DOT__flight_empty && !r->virge__DOT__s3d_unit__DOT__head_ready) latency++;
         else if (r->virge__DOT__s3d_unit__DOT__z_blocked || r->virge__DOT__s3d_unit__DOT__d_blocked) blocked++;
@@ -2499,18 +2815,21 @@ void test_perf3d() {
                     (double) t / tris, 100.0 * tris / t, (unsigned long long) (tb->ddr.reads - r0),
                     (unsigned long long) (tb->ddr.writes - w0));
         auto pct = [&](uint64_t v) { return 100.0 * v / t; };
-        std::printf("  %38s clocks: draw %4.1f%%  held back %4.1f%%  read latency %4.1f%%  set wait %4.1f%%  "
-                    "read after write %4.1f%%  fetch %4.1f%%  walker %4.1f%%  idle %4.1f%%\n", "", pct(probe.draw),
-                    pct(probe.back), pct(probe.latency), pct(probe.blocked), pct(probe.raw), pct(probe.fetch),
+        std::printf("  %38s clocks: draw %4.1f%%  texture %4.1f%%  held back %4.1f%%  read latency %4.1f%%  set wait "
+                    "%4.1f%%  read after write %4.1f%%  fetch %4.1f%%  walker %4.1f%%  idle %4.1f%%\n", "",
+                    pct(probe.draw), pct(probe.texture), pct(probe.back), pct(probe.latency), pct(probe.blocked), pct(probe.raw), pct(probe.fetch),
                     pct(probe.walker), pct(probe.idle));
-        std::printf("  %38s cache lookups: Z %llu, %.1f%% hits; destination %llu, %.1f%% hits\n", "",
+        std::printf("  %38s cache lookups: Z %llu, %.1f%% hits; destination %llu, %.1f%% hits; texture %llu, %.1f%% "
+                    "hits\n", "",
                     (unsigned long long) probe.look[0], probe.look[0] ? 100.0 * probe.hit[0] / probe.look[0] : 0.0,
-                    (unsigned long long) probe.look[1], probe.look[1] ? 100.0 * probe.hit[1] / probe.look[1] : 0.0);
+                    (unsigned long long) probe.look[1], probe.look[1] ? 100.0 * probe.hit[1] / probe.look[1] : 0.0,
+                    (unsigned long long) probe.look[2], probe.look[2] ? 100.0 * probe.hit[2] / probe.look[2] : 0.0);
         int bad = vram_mismatches(what);
         CHECK(bad == 0, "%s: %d bytes differ", what, bad);
     };
     // Colours: 0 blue, 1 green, 2 red, 3 alpha.
     const double col[4][3] = {{10, 250, 128}, {200, 30, 90}, {60, 120, 240}, {255, 40, 160}};
+    char name_buf[96];
     auto triangle = [&](const double *x, const double *y, const double *z) {
         for (auto [off, v] : vertex_triangle(x, y, col, z)) s3d_reg(0xb000 + off, v);
     };
@@ -2672,6 +2991,80 @@ void test_perf3d() {
                 }
             });
         }
+    }
+
+    // Textured, 16 bpp: a 256x256 texture of 16-bit texels (ARGB1555) at
+    // about a texel per pixel, flat (row stride 512) or mipmapped.
+    {
+        uint32_t stride = 2048, fmt = 1u << 2;
+        s3d_reg(0xb4d4, zbase);
+        s3d_reg(0xb4d8, dbase);
+        s3d_reg(0xb4dc, 0u << 16 | 1023u);
+        s3d_reg(0xb4e0, 0u << 16 | 1023u);
+        s3d_reg(0xb4e4, stride << 16 | 512u);
+        s3d_reg(0xb4e8, zstride);
+        s3d_reg(0xb4ec, TEX_LO);
+        s3d_reg(0xb4f4, 0x406080);
+        s3d_reg(0xb4f8, 0x102030);
+        s3d_reg(0xb4fc, 0xe0d0c0);
+        s3d_reg(0xb504, 0);
+        s3d_reg(0xb508, 0);
+        const uint32_t S8 = 8u << 8, TFMT = 2u << 5, WRAP = 1u << 26;
+        // U and V follow X and Y (a texel a pixel, times scale); D picks
+        // level s - lod with frac 0x80.
+        auto textri = [&](const double *x, const double *y, const double *z, bool persp, double scale, int lod) {
+            double tu[3], tv[3], w[3], d[3];
+            for (int i = 0; i < 3; i++) {
+                tu[i] = x[i] * scale / 256.0;
+                tv[i] = y[i] * scale / 256.0;
+                w[i] = std::ldexp(1.0 + (persp ? 0.25 * i : 0.0), 24);
+                d[i] = std::ldexp((double) lod, 27) + std::ldexp(128.0, 19);
+            }
+            for (auto [off, v] : vertex_triangle(x, y, col, z)) s3d_reg(0xb000 + off, v);
+            for (auto [off, v] : texture_planes(x, y, tu, tv, w, d, persp, 8)) s3d_reg(0xb000 + off, v);
+        };
+        const double bx[3] = {100, 500, 300.5}, by[3] = {600, 600, 300}, bz[3] = {1000, 30000, 60000};
+        struct { const char *n; uint32_t cmd; bool persp; double scale; int lod; } big[] = {
+            {"400x300 textured, nearest", 2u << 27 | 4u << 12, false, 1.0, 0},
+            {"400x300 textured, bilinear", 2u << 27 | 6u << 12, false, 1.0, 0},
+            {"400x300 textured, bilinear, lit, persp.", 5u << 27 | 2u << 12 | 1u << 15, true, 1.0, 0},
+            {"400x300 textured, trilinear, lit, persp.", 5u << 27 | 3u << 12 | 1u << 15, true, 2.0, 1},
+            {"400x300 textured, bilinear, fog, Z, blend", 2u << 27 | 2u << 12 | 1u << 17 | ZLESS | BLEND, false, 1.0, 0},
+        };
+        for (auto &m : big) {
+            clear_z(290, 610);
+            uint32_t cmd = 0x80000000u | m.cmd | (m.cmd & ZLESS ? 0 : NOZ) | fmt | TFMT | S8 | WRAP;
+            std::snprintf(name_buf, sizeof name_buf, "%s 16 bpp", m.n);
+            timed(name_buf, 1, [&] {
+                textri(bx, by, bz, m.persp, m.scale, m.lod);
+                s3d_reg(0xb500, cmd);
+            });
+        }
+        // Small triangles and a mesh, bilinear from the mipmap.
+        uint32_t cmd = 0x80000000u | 2u << 27 | 2u << 12 | ZLESS | fmt | TFMT | S8 | WRAP;
+        clear_z(640, 760);
+        timed("8x8 Z textured 16 bpp", 256, [&] {
+            for (int k = 0; k < 256; k++) {
+                double ox = 100 + 9 * (k % 32), oy = 650 + 9 * (k / 32);
+                const double x[3] = {ox, ox + 8, ox}, y[3] = {oy + 8, oy + 8, oy}, z[3] = {100, 200, 300};
+                textri(x, y, z, false, 1.0, 0);
+                s3d_reg(0xb500, cmd);
+            }
+        });
+        clear_z(90, 400);
+        timed("mesh 24x16 quads of 16x16, Z, textured", 768, [&] {
+            for (int j = 0; j < 16; j++)
+                for (int i = 0; i < 24; i++) {
+                    double x0 = 100 + i * 16, x1 = x0 + 16, y0 = 100 + j * 16, y1 = y0 + 16;
+                    double za = 1000 + 50 * i + 70 * j;
+                    const double ax[3] = {x0, x1, x0}, ay[3] = {y1, y1, y0}, az[3] = {za + 120, za + 170, za + 50};
+                    const double cx[3] = {x1, x1, x0}, cy[3] = {y1, y0, y0}, cz[3] = {za + 170, za + 100, za + 50};
+                    textri(ax, ay, az, false, 1.0, 0);
+                    s3d_reg(0xb500, cmd);
+                    textri(cx, cy, cz, false, 1.0, 0);
+                    s3d_reg(0xb500, cmd);
+                }
+        });
     }
 }
 

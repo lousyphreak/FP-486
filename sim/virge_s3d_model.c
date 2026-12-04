@@ -76,6 +76,7 @@
 // Memory wraps at 4 MiB, byte by byte. Scan lines go up from TYS: rows
 // are dest_base + y * stride for y counting down past 0.
 #include "virge_s3d_model.h"
+#include <stdio.h>
 
 #define VRAM_MASK 0x3fffffu
 
@@ -284,12 +285,17 @@ static rgba_t sample(const ctx_t *c, const attr_t *at) {
 // One pixel at column x of the rows row_d (destination) and row_z (Z
 // words), already clipped.
 uint64_t s3d_model_pixels;
+uint32_t s3d_model_trace = 0xffffffffu;    // a destination address to trace
 
 static void pixel(const ctx_t *c, int x, uint32_t row_d, uint32_t row_z, const attr_t *at) {
     s3d_model_pixels++;
     uint32_t dest = row_d + (uint32_t) x * (uint32_t) c->bytes;
     uint32_t zaddr = row_z + (uint32_t) x * 2u;
     uint32_t zs = z16(at->z);
+    if (dest == s3d_model_trace)
+        fprintf(stderr, "model %06x: x %d u %08x v %08x w %08x d %08x r %08x g %08x b %08x a %08x z %08x\n", dest, x,
+                (uint32_t) at->u, (uint32_t) at->v, (uint32_t) at->w, (uint32_t) at->d, (uint32_t) at->r,
+                (uint32_t) at->g, (uint32_t) at->b, (uint32_t) at->a, (uint32_t) at->z);
     if (c->zmode == 0 && c->ztest) {
         if (!zpass(c->zcomp, zs, rd(c, zaddr, 2))) return;
         if (c->zup) wr(c, zaddr, 2, zs);
