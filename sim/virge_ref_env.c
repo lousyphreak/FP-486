@@ -110,6 +110,9 @@ int device_get_config_int(const char *name)
         return 4;
     if (!strcmp(name, "render_threads"))
         return 1;
+    // 86Box's bilinear filtering, for the 3D cross-check.
+    if (!strcmp(name, "bilinear"))
+        return 1;
     return 0;
 }
 

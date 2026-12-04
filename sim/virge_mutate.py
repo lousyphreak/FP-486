@@ -19,14 +19,110 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 RTL = ["virge_pkg.sv", "virge_cdc.sv", "virge_fifo.sv", "virge_miu.sv", "virge_cpu_port.sv", "virge_regs.sv",
-       "virge_status.sv", "virge_s3d_regs.sv", "virge_s2d.sv", "virge_vga_regs.sv", "virge_vga_mem.sv", "virge_display.sv", "virge.sv"]
+       "virge_status.sv", "virge_s3d_regs.sv", "virge_s2d.sv", "virge_s3d_comb.sv", "virge_s3d_tags.sv", "virge_s3d.sv", "virge_vga_regs.sv", "virge_vga_mem.sv", "virge_display.sv", "virge.sv"]
 # The display test takes minutes, so it runs last and once.
-RUNS = [["blit", "1", "typical"], ["perf", "1", "typical"], ["blit", "3", "fast"]] + \
+RUNS = [["blit", "1", "typical"], ["perf", "1", "typical"], ["tri", "1", "typical"], ["blit", "3", "fast"],
+        ["tri", "2", "slow"], ["tri", "3", "fast"], ["tri", "4", "slow"], ["tri", "5", "typical"],
+        ["tri", "6", "fast"]] + \
        [[t, "1", "typical"] for t in ("regs", "mapping", "status", "s3d", "memory", "rom", "vga")] + \
        [[t, "2", "slow"] for t in ("blit", "regs", "mapping", "memory", "vga")] + [["display", "1", "fast"]]
 
 # (name, file, original text, mutated text)
 MUTATIONS = [
+    # S3d 3D unit (databook 15.4.5-15.4.8, sim/virge_s3d_model.c).
+    ("3D: Z greater as greater or equal", "virge_s3d.sv", "3'd1: return zs > zb;", "3'd1: return zs >= zb;"),
+    ("3D: Z less as less or equal", "virge_s3d.sv", "3'd4: return zs < zb;", "3'd4: return zs <= zb;"),
+    ("3D: ZUP ignored", "virge_s3d.sv", "p2_zw = p2_draw && zx.zup;", "p2_zw = p2_draw;"),
+    ("3D: negative Z not clamped", "virge_s3d.sv", "p1_zs <= cur.z[31] ? 16'd0 : cur.z[30:15];", "p1_zs <= cur.z[30:15];"),
+    ("3D: MUX Z pass only over Z words", "virge_s3d.sv", "p2_zw = zx.zup && (!zb_word[15] ||", "p2_zw = zx.zup && (1'b0 ||"),
+    ("3D: MUX draw pass ignores the Z mark", "virge_s3d.sv", "2'd2: p2_draw = zb_word[15] &&", "2'd2: p2_draw = 1'b1 &&"),
+    ("3D: colour saturates late", "virge_s3d.sv", "if (v[30:15] != '0) return 8'hFF;", "if (v[30:16] != '0) return 8'hFF;"),
+    ("3D: blend weight off by one", "virge_s3d.sv", "16'(bx_dr) * 16'(8'd255 - bx.a)", "16'(bx_dr) * 16'(8'd254 - bx.a)"),
+    ("3D: div255 not rounded", "virge_s3d.sv", "s = 17'(x) + 17'd1 + 17'(x[15:8]);", "s = 17'(x) + 17'(x[15:8]);"),
+    ("3D: 16 bpp top bit set", "virge_s3d.sv", "{8'h00, 1'b0, r[7:3], g[7:3], b[7:3]}", "{8'h00, 1'b1, r[7:3], g[7:3], b[7:3]}"),
+    ("3D: 16 bpp destination not replicated", "virge_s3d.sv", "db = {dpix[4:0], dpix[4:2]};", "db = {dpix[4:0], 3'b000};"),
+    ("3D: 8 bpp blends against 0", "virge_s3d.sv", "dg = 8'd0; db = dpix[7:0]; end", "dg = 8'd0; db = 8'd0; end"),
+    ("3D: prestep a 32nd short", "virge_s3d.sv", "6'd32 - {1'b0, x1m[19:15]}", "6'd31 - {1'b0, x1m[19:15]}"),
+    ("3D: prestep product misaligned", "virge_s3d.sv", "s3.attr.r <= s2_base.r + s2_prod[0][36:5];",
+     "s3.attr.r <= s2_base.r + s2_prod[0][35:4];"),
+    ("3D: right to left not shifted", "virge_s3d.sv",
+     "wire signed [12:0] xa = $signed({x1r[31], x1r[31:20]}) - (ltr ? 13'sd0 : 13'sd1);",
+     "wire signed [12:0] xa = $signed({x1r[31], x1r[31:20]});"),
+    ("3D: edge deltas swapped", "virge_s3d.sv", "x2 <= x2 + (half ? t[24] : t[26]);", "x2 <= x2 + (half ? t[26] : t[24]);"),
+    ("3D: attributes step by X along edges", "virge_s3d.sv", "base <= attr_add(base, tri_dy);", "base <= attr_add(base, tri_dx);"),
+    ("3D: HC right edge inclusive", "virge_s3d.sv", "xb > clip_rx ? clip_rx + 13'sd1 : xb", "xb > clip_rx ? clip_rx : xb"),
+    ("3D: HC ignores Y", "virge_s3d.sv", "wire y_out = yd < clip_ty || yd > clip_by;", "wire y_out = 1'b0;"),
+    ("3D: line clip left exclusive", "virge_s3d.sv", "px >= pc.clip_lx && px <= pc.clip_rx", "px > pc.clip_lx && px <= pc.clip_rx"),
+    ("3D: line ends on END1", "virge_s3d.sv", "end1_past = line_dir ? end1 + 13'sd1 : end1 - 13'sd1;", "end1_past = end1;"),
+    ("3D: line steps by the triangle delta", "virge_s3d.sv", "pixel_d = is_line ? line_d : tri_dx;",
+     "pixel_d = is_line ? tri_dx : tri_dx;"),
+    ("3D: line attributes restart each scan line", "virge_s3d.sv", "walk_span.load = lfirst;", "walk_span.load = 1'b1;"),
+    # Reads across the caches (Z words drawn as colour and back).
+    ("3D: reads across the caches ignore pending writes", "virge_s3d.sv",
+     "wire hazard = (look_z != 10'd0 && hazard_z) || (hd_blend && hazard_d);", "wire hazard = 1'b0;"),
+    ("3D: Z reads ignore colour writes of taken spans", "virge_s3d.sv",
+     "if (pd_valid[k]) hazard_z |= meets(", "if (1'b0) hazard_z |= meets("),
+    ("3D: blend reads ignore Z writes of taken spans", "virge_s3d.sv",
+     "if (pz_valid[k]) hazard_d |= meets(", "if (1'b0) hazard_d |= meets("),
+    ("3D: Z reads ignore colour lines held in the combiner", "virge_s3d.sv",
+     "if (c_held_valid[k]) hazard_z |= meets(", "if (1'b0) hazard_z |= meets("),
+    ("3D: blend reads ignore queued Z writes", "virge_s3d.sv",
+     "if (z_queued_valid) hazard_d |= meets(", "if (1'b0) hazard_d |= meets("),
+    ("3D: slot range dropped while spans remain", "virge_s3d.sv", "end else if (zn == '0)\n                    pz_valid[k] <= 1'b0;",
+     "end else if (zn != '1)\n                    pz_valid[k] <= 1'b0;"),
+    ("3D: queue range dropped early", "virge_s3d_comb.sv", "end else if (wq_empty && !wq_push)", "end else if (!wq_push)"),
+    ("3D: context from the live registers", "virge_s3d.sv", "wire ctx_t zx = ctx[p2_slot];", "wire ctx_t zx = ctx[wslot];"),
+    ("3D: slot reused while in use", "virge_s3d.sv", "assign regs_busy = launch || walk != W_IDLE || use_count[wslot + 1'b1] != '0;",
+     "assign regs_busy = launch || walk != W_IDLE;"),
+    ("3D: Z buffer stride from the destination", "virge_s3d.sv",
+     "wire [11:0] zb_stride = mux ? dest_stride : regs.z_stride[11:0];", "wire [11:0] zb_stride = dest_stride;"),
+    ("3D: combiner drops a line on conflict", "virge_s3d_comb.sv", "wire conflict = in_valid &&", "wire conflict = 1'b0 &&"),
+    ("3D: combiner keeps a stale line's bytes", "virge_s3d_comb.sv", "keep = acc_used[k] && acc_line[k] == l;",
+     "keep = acc_line[k] == l;"),
+    # The 3D unit's caches.
+    ("3D: cache hit ignores the tag", "virge_s3d_tags.sv", "wire match = b_vbit && ent.tag == b_line[17:10];",
+     "wire match = b_vbit;"),
+    ("3D: line taken without data reads as cached", "virge_s3d_tags.sv", "wire hit = match && (ent.data || !b_fill);",
+     "wire hit = match;"),
+    ("3D: set taken while in use", "virge_s3d_tags.sv", "assign blocked = b_valid && !hit && (in_use ||",
+     "assign blocked = b_valid && !hit && (1'b0 ||"),
+    ("3D: fill ignores writes still in the combiner", "virge_s3d_tags.sv", "(b_fill && (probe_hit ||", "(b_fill && (1'b0 ||"),
+    ("3D: queued lines not probed", "virge_s3d_comb.sv", "probe_hit |= q_used[k] && q_set[k] == probe_set;",
+     "probe_hit |= 1'b0;"),
+    ("3D: held lines not probed", "virge_s3d_comb.sv", "probe_hit |= held_valid[k] && acc_set[k] == probe_set;",
+     "probe_hit |= 1'b0;"),
+    ("3D: back-to-back lookups of a set miss the write", "virge_s3d_tags.sv",
+     "wire entry_t ent = b_fwd ? b_fwd_ent : b_read;", "wire entry_t ent = b_read;"),
+    ("3D: cache range misses lower lines", "virge_s3d_tags.sv",
+     "cov_lo <= !cov_valid || b_line < cov_lo ? b_line : cov_lo;", "cov_lo <= !cov_valid ? b_line : cov_lo;"),
+    ("3D: colour writes leave the Z cache", "virge_s3d.sv", "(cq_pop && z_cov_valid", "(1'b0 && z_cov_valid"),
+    ("3D: Z writes leave the destination cache", "virge_s3d.sv", "(zq_pop && d_cov_valid", "(1'b0 && d_cov_valid"),
+    ("3D: caches kept while idle", "virge_s3d.sv", "z_flush <= drained || ext_write ||", "z_flush <= ext_write ||"),
+    ("3D: no forwarding from the accumulators", "virge_s3d.sv", "if (al == ln && as[b]) r[b*8 +: 8] = ad[b*8 +: 8];", ""),
+    ("3D: no forwarding of the line being written", "virge_s3d.sv", "if (lv && ll == ln && ls[b]) r[b*8 +: 8] = ld[b*8 +: 8];", ""),
+    ("3D: no forwarding of the line written last clock", "virge_s3d.sv",
+     "if (pv && pl == ln && ps[b]) r[b*8 +: 8] = pd[b*8 +: 8];", ""),
+    ("3D: Z read not refreshed while waiting", "virge_s3d.sv", "z_data[s3d_set(adv_f ? zaddr[21:4] : p1_zaddr[21:4])]",
+     "z_data[s3d_set(zaddr[21:4])]"),
+    ("3D: destination read not refreshed while waiting", "virge_s3d.sv",
+     "wire [17:0] b_pair = adv_b ? pf_head.pair : b1.pair;", "wire [17:0] b_pair = pf_head.pair;"),
+    ("3D: Z read ignores the pixel before", "virge_s3d.sv", "wire issue = p_act && adv_f && !z_lock;",
+     "wire issue = p_act && adv_f;"),
+    ("3D: blend ignores the pixels before", "virge_s3d.sv", "d_lock = !pf_empty && pf_head.blend &&",
+     "d_lock = 1'b0 && pf_head.blend &&"),
+    ("3D: blend ignores the pixel in B2", "virge_s3d.sv", "(b2_valid && b2_draw && overlap(", "(1'b0 && b2_draw && overlap("),
+    ("3D: fill and line written in one clock", "virge_s3d.sv",
+     "wire fill_go = !fill_empty && (fill_head.dest ? !c_line_valid : !z_line_valid);", "wire fill_go = !fill_empty;"),
+    ("3D: combiner writes lines while the cache is busy", "virge_s3d_comb.sv",
+     "assign ready = room && !conflict && (push_ok || !finishes);", "assign ready = room && !conflict;"),
+    ("3D: drawing before the destination fills", "virge_s3d.sv",
+     "(!flight_head.d_look || (!d_done_empty && !d_ready_diff[15]));", "1'b1;"),
+    ("3D: destination sets free at the Z combiner", "virge_s3d.sv", "if (c_retire) d_ret_seq <= d_ret_seq + 1'b1;",
+     "if (z_retire) d_ret_seq <= d_ret_seq + 1'b1;"),
+    ("3D: fill run crosses a DDR3 row", "virge_s3d_tags.sv", "r_count != 5'd16 &&\n                  b_line[6:0] != 7'd0;",
+     "r_count != 5'd16;"),
+    ("3D: line pair across a 16 KiB block", "virge_s3d.sv", "n = s + (ln[9:0] == 10'h3FF ? 10'd109 : 10'd1);",
+     "n = s + 10'd1;"),
     # S3d 2D unit (databook 19.3, Appendix A).
     ("2D: ROP operands P and S swapped", "virge_s2d.sv", "o[b] = r[{p[b], s[b], d[b]}];", "o[b] = r[{s[b], p[b], d[b]}];"),
     ("2D: destination use misread", "virge_s2d.sv", "((rop ^ (rop >> 1)) & 8'h55)", "((rop ^ (rop >> 1)) & 8'h05)"),
@@ -286,10 +382,12 @@ def run(args, index, mutation):
     for case in RUNS:
         try:
             result = subprocess.run([str(work / "obj" / "Vvirge_tb"), *case], capture_output=True, text=True,
-                                    timeout=600, env=env)
+                                    timeout=3600, env=env)
         except subprocess.TimeoutExpired:
+            # The testbench's own watchdogs catch a hung engine or host
+            # port; running out of wall time only means a loaded machine.
             shutil.rmtree(work, ignore_errors=True)
-            return f"{name}: caught by {' '.join(case)}: timed out", True
+            return f"{name}: MISSED ({' '.join(case)} timed out)", False
         if result.returncode != 0:
             fails = [line for line in result.stdout.splitlines() if line.startswith("FAIL")]
             shutil.rmtree(work, ignore_errors=True)
@@ -303,9 +401,10 @@ def main():
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--verilator", default="verilator")
     parser.add_argument("--only", help="run the mutations whose name contains this text")
+    parser.add_argument("--jobs", type=int, default=24, help="mutations built and run at once")
     args = parser.parse_args()
     chosen = [(i, m) for i, m in enumerate(MUTATIONS) if not args.only or args.only in m[0]]
-    with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 4) // 4)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         results = list(pool.map(lambda im: run(args, *im), chosen))
     missed = 0
     for line, ok in results:

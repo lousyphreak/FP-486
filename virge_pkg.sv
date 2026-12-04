@@ -138,4 +138,13 @@ package virge_pkg;
             if (sel[lane]) old[lane*8 +: 8] = data[lane*8 +: 8];
         return old;
     endfunction
+
+    // The set of a line in the S3d 3D unit's caches (1024 sets): the line
+    // within its 16 KiB block, shifted by 108 sets per block, so the rows
+    // of a buffer whose stride is a power of two spread over the sets. Up
+    // to 769 consecutive lines (the most a span reads) still take distinct
+    // sets, and a line's set keeps its parity.
+    function automatic logic [9:0] s3d_set(input line_t l);
+        return l[9:0] + 10'(l[17:10] * 10'd108);
+    endfunction
 endpackage

@@ -351,21 +351,40 @@ module virge #(
         .clk, .reset,
         .fifo_empty(s3d_empty), .fifo_head(s3d_head), .fifo_pop(s3d_pop),
         .rd_addr(host_addr[12:2]), .rd_data(s3d_rdata),
-        .engine_busy, .engine_data_ready, .launch, .data_valid, .data(engine_data),
+        .engine_busy, .regs_hold(busy_2d || regs_busy_3d), .engine_data_ready, .launch, .data_valid, .data(engine_data),
         .data_sel(engine_data_sel), .regs(s3d_regs), .pattern,
         .engine_update, .engine_regs
     );
 
-    // 2D unit (phase 4 adds the 3D unit beside it).
+    // The 2D and 3D units. CMD_SET bit 31 picks the one a launch starts.
+    // The 3D unit takes the next command's registers while earlier ones
+    // still draw; a 2D command launches only once both are idle, so they
+    // share the S3d memory client: replies go to the 3D unit while it is
+    // busy.
+    wire busy_2d, busy_3d, regs_busy_3d, done_2d, done_3d;
+    wire s3d_ext_write;            // another client wrote memory (the 3D unit's caches)
+    wire req_valid_2d, req_valid_3d;
+    mem_request_t req_2d, req_3d;
     virge_s2d s2d (
-        .clk, .reset, .engine_reset, .launch, .regs(s3d_regs), .pattern,
-        .busy(engine_busy), .done_event(s3d_done_event),
+        .clk, .reset, .engine_reset, .launch(launch && !s3d_regs.cmd[31]), .regs(s3d_regs), .pattern,
+        .busy(busy_2d), .done_event(done_2d),
         .regs_update(engine_update), .regs_out(engine_regs),
         .data_valid, .data(engine_data), .data_sel(engine_data_sel), .data_ready(engine_data_ready),
-        .req_valid(miu_req_valid[CLIENT_S3D]), .req_ready(miu_req_ready[CLIENT_S3D]),
-        .req(miu_req[CLIENT_S3D]), .rsp_valid(miu_rsp_valid[CLIENT_S3D]), .rsp_data(miu_rsp_data),
-        .write_done(miu_write_done[CLIENT_S3D])
+        .req_valid(req_valid_2d), .req_ready(miu_req_ready[CLIENT_S3D] && !busy_3d),
+        .req(req_2d), .rsp_valid(miu_rsp_valid[CLIENT_S3D] && !busy_3d), .rsp_data(miu_rsp_data),
+        .write_done(miu_write_done[CLIENT_S3D] && !busy_3d)
     );
+    virge_s3d s3d_unit (
+        .clk, .reset, .engine_reset, .launch(launch && s3d_regs.cmd[31]), .regs(s3d_regs),
+        .busy(busy_3d), .regs_busy(regs_busy_3d), .done_event(done_3d),
+        .req_valid(req_valid_3d), .req_ready(miu_req_ready[CLIENT_S3D] && busy_3d), .req(req_3d),
+        .rsp_valid(miu_rsp_valid[CLIENT_S3D] && busy_3d), .rsp_data(miu_rsp_data),
+        .write_done(miu_write_done[CLIENT_S3D] && busy_3d), .ext_write(s3d_ext_write)
+    );
+    assign engine_busy = busy_2d || busy_3d;
+    assign s3d_done_event = done_2d || done_3d;
+    assign miu_req_valid[CLIENT_S3D] = busy_3d ? req_valid_3d : req_valid_2d;
+    assign miu_req[CLIENT_S3D] = busy_3d ? req_3d : req_2d;
 
     // ---------------------------------------------------------------- status
     wire engine_hold;
@@ -390,6 +409,7 @@ module virge #(
     wire snoop_valid;
     client_t snoop_client;
     line_t snoop_line;
+    assign s3d_ext_write = snoop_valid && snoop_client != CLIENT_S3D;
     wire [7:0] timeouts [CLIENTS];
     assign timeouts[CLIENT_CPU] = cfg.misc_timeout[7:0];
     assign timeouts[CLIENT_S3D] = cfg.misc_timeout[15:8];

@@ -111,6 +111,7 @@
 #include "Vvirge.h"
 #include "Vvirge___024root.h"
 #include "virge_ref.h"
+#include "virge_s3d_model.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -118,9 +119,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -152,6 +155,8 @@ int failures;
 // ------------------------------------------------------------- DDR3 model
 // In-order controller: requests are accepted unless stalled and answered in
 // order after a random latency. Writes take effect when acknowledged.
+[[noreturn]] void dump_engine();
+
 struct Ddr3 {
     std::vector<uint8_t> mem = std::vector<uint8_t>(VRAM_BYTES, 0);
     struct Req {
@@ -196,6 +201,8 @@ struct Tb {
     uint64_t launches = 0;
     bool host_accepted = false, host_rvalid = false, host_hit = false;
     uint32_t host_rdata = 0;
+    // Called every clock before the edge, and for every memory request.
+    std::function<void()> probe;
 
     explicit Tb(const std::string &latency) {
         top = new Vvirge;
@@ -280,6 +287,7 @@ struct Tb {
         drive_memory();
         top->clk = 0;
         top->eval();
+        if (probe) probe();
         observe_memory();
         if (top->host_valid && top->host_ready) host_accepted = true;
         if (top->host_valid) host_hit = top->host_hit;
@@ -335,7 +343,7 @@ struct Tb {
             tick();
             if (cycle - start > 4000000) {
                 std::fprintf(stderr, "host access %x not accepted\n", addr);
-                std::exit(1);
+                dump_engine();
             }
         }
         top->host_valid = 0;
@@ -836,7 +844,8 @@ struct S3dModel {
             default:
                 if (x < 0x104 || x > 0x17c) return false;
                 *id = 0x500 + x;
-                *mask = x == 0x104 || x == 0x108 ? 0xfffff : x == 0x17c ? 0x87ff07ff : 0xffffffff;
+                *mask = x == 0x104 || x == 0x108 ? 0xfffff : x == 0x178 ? 0x7ff : x == 0x17c ? 0x87ff07ff
+                                                                                          : 0xffffffff;
                 *last = x == 0x17c;
                 return true;
         }
@@ -849,8 +858,40 @@ struct S3dModel {
         if (!lookup(off, &id, &mask, &last)) return;
         uint32_t cmd = regs[19];
         regs[id] = merge(regs[id], v, sel) & mask;
-        if (id == 19 ? !(regs[19] & 1) : last && (cmd & 1)) launches++;
+        if (id == 19 ? !(regs[19] & 1) : last && (cmd & 1)) {
+            launches++;
+            // 3D commands: the databook model draws into the reference's
+            // video memory (86Box's own renderer is switched off).
+            if (regs[19] >> 31) draw3d();
+        }
     }
+
+    void draw3d() {
+        s3d_model_regs r = {};
+        r.z_base = regs[2];
+        r.dest_base = regs[3];
+        r.clip_lr = regs[4];
+        r.clip_tb = regs[5];
+        r.stride = regs[6];
+        r.z_stride = regs[8];
+        r.tex_base = regs[10];
+        r.tex_bdr = regs[12];
+        r.fog = regs[14];
+        r.color0 = regs[16];
+        r.color1 = regs[18];
+        r.cmd = regs[19];
+        for (int i = 1; i < 16; i++) r.l3d[i] = regs[0x400 + 0x140 + 4 * i];
+        for (int i = 1; i < 32; i++) r.tri[i] = regs[0x500 + 0x100 + 4 * i];
+        uint8_t *v = ref_vram();
+        static std::vector<uint8_t> before;
+        before.assign(v, v + VRAM_BYTES);
+        s3d_model_draw(v, &r);
+        uint64_t n = 0;
+        for (uint32_t a = 0; a < VRAM_BYTES; a++) n += v[a] != before[a];
+        changed3d += n;
+        if (n) drew3d++;
+    }
+    uint64_t changed3d = 0, drew3d = 0;
 
     uint32_t read(uint32_t off) {
         int id;
@@ -1329,12 +1370,44 @@ void wait_engine() {
             CHECK(!tb->top->mem_cyc && tb->ddr.queue.empty(), "S3d engine idle with memory requests outstanding");
             return;
         }
+    std::fprintf(stderr, "S3d engine never went idle\n");
+    dump_engine();
+}
+
+[[noreturn]] void dump_engine() {
     auto *r = tb->top->rootp;
-    std::fprintf(stderr, "S3d engine never went idle: CMD_SET %08x, walker %d, span drawn %d, next %d, "
+    std::fprintf(stderr, "S3d engine: CMD_SET %08x, walker %d, span drawn %d, next %d, "
                  "image data active %d, %d reads and %d writes outstanding\n",
                  r->virge__DOT__s2d__DOT__cmd, r->virge__DOT__s2d__DOT__walk, r->virge__DOT__s2d__DOT__p_act,
                  r->virge__DOT__s2d__DOT__nx_valid, r->virge__DOT__s2d__DOT__img_active,
                  r->virge__DOT__s2d__DOT__reads_out, r->virge__DOT__s2d__DOT__writes_out);
+    std::fprintf(stderr, "  3D unit: walker %d, spans %d, span drawn %d, next %d, pixels queued %d, "
+                 "%d reads and %d writes outstanding\n",
+                 r->virge__DOT__s3d_unit__DOT__walk, r->virge__DOT__s3d_unit__DOT__span_count,
+                 r->virge__DOT__s3d_unit__DOT__p_act, r->virge__DOT__s3d_unit__DOT__nx_valid,
+                 r->virge__DOT__s3d_unit__DOT__pf_count, r->virge__DOT__s3d_unit__DOT__reads_out,
+                 r->virge__DOT__s3d_unit__DOT__writes_out);
+    std::fprintf(stderr, "  3D unit: busy %d, registers busy %d, slot %d, slot use %d %d %d %d, looking up %d "
+                 "(blocked %d %d), flights empty %d, back dry %d, combiners empty %d %d\n",
+                 r->virge__DOT__s3d_unit__DOT__busy, r->virge__DOT__s3d_unit__DOT__regs_busy,
+                 r->virge__DOT__s3d_unit__DOT__wslot, r->virge__DOT__s3d_unit__DOT__use_count[0],
+                 r->virge__DOT__s3d_unit__DOT__use_count[1], r->virge__DOT__s3d_unit__DOT__use_count[2],
+                 r->virge__DOT__s3d_unit__DOT__use_count[3], r->virge__DOT__s3d_unit__DOT__cs_valid, r->virge__DOT__s3d_unit__DOT__z_blocked,
+                 r->virge__DOT__s3d_unit__DOT__d_blocked,
+                 r->virge__DOT__s3d_unit__DOT__flight_empty, r->virge__DOT__s3d_unit__DOT__back_dry,
+                 r->virge__DOT__s3d_unit__DOT__z_empty, r->virge__DOT__s3d_unit__DOT__c_empty);
+#define U(x) (unsigned) r->virge__DOT__s3d_unit__DOT__##x
+    std::fprintf(stderr, "  3D fetch: head %d (hazard %d), lines left Z %u D %u, fills Z %u/%u D %u/%u (done empty %d %d), "
+                 "head ready %d, Z and D waiting to decide %d %d\n",
+                 U(hd_valid), U(hazard), U(cs_z_left), U(cs_d_left), U(z_fill_total), U(z_done_head), U(d_fill_total),
+                 U(d_done_head), U(z_done_empty), U(d_done_empty), U(head_ready), U(z_tags__DOT__b_valid),
+                 U(d_tags__DOT__b_valid));
+    std::fprintf(stderr, "  3D lookups: Z queue empty %u, D queue empty %u, D line %05x set %03x seq %u (in use %u, pending %u), "
+                 "retired Z %u D %u, next seq %u, cs seq %u, z done count %u d done count %u\n",
+                 U(z_tags__DOT__q_empty), U(d_tags__DOT__q_empty), U(d_tags__DOT__b_line), U(d_tags__DOT__b_set),
+                 U(d_tags__DOT__b_seq), U(d_tags__DOT__in_use), U(d_probe_hit), U(z_ret_seq), U(d_ret_seq), U(seq_next),
+                 U(cs_seq), U(z_done__DOT__count), U(d_done__DOT__count));
+#undef U
     std::exit(1);
 }
 
@@ -1683,6 +1756,925 @@ void test_blit(int commands) {
 
 // The CPU's linear path to video memory under random traffic, with S3d and
 // register traffic on the other paths.
+// ------------------------------------------------------------ 3D engine
+// Random 3D commands against the databook model (virge_s3d_model.c), all
+// of video memory compared whenever the engine has gone idle. Triangles
+// come set up from vertices as a driver does, or as raw register values;
+// lines as the 2D test draws them, with colour and Z.
+//
+// Destination rows stay in the low 2 MiB and Z rows in the high 2 MiB, so
+// a scan line's Z words never share bytes with its own pixels (MUX
+// buffering keeps Z in the destination, at 16 bpp as 15.4.7 requires).
+// Rows do not wrap at the end of memory.
+
+// A plane through three vertices as registers: the start at vertex 0, the
+// X delta in the drawing direction, the Y delta along edge 02 one scan
+// line up.
+struct Plane { double a, dx, dy; };
+Plane plane3(const double *x, const double *y, const double *a, bool ltr) {
+    double det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    double ddx = ((a[1] - a[0]) * (y[2] - y[0]) - (a[2] - a[0]) * (y[1] - y[0])) / det;
+    double ddy = ((x[1] - x[0]) * (a[2] - a[0]) - (x[2] - x[0]) * (a[1] - a[0])) / det;
+    double slope02 = (x[2] - x[0]) / (y[0] - y[2]);
+    return {a[0], ltr ? ddx : -ddx, ddx * slope02 - ddy};
+}
+uint32_t fixed(double v, int frac) {
+    double f = std::ldexp(v, frac);
+    return std::isfinite(f) && std::fabs(f) < 9e18 ? (uint32_t) (int64_t) std::llround(f) : 0;
+}
+
+// A Gouraud triangle's registers (B53Ch-B57Ch) from three vertices,
+// vertex 0 at the bottom (y[0] >= y[1] > y[2]); colours 0 blue, 1 green,
+// 2 red, 3 alpha.
+std::vector<std::pair<uint32_t, uint32_t>> vertex_triangle(const double *x, const double *y, const double col[4][3],
+                                                         const double *z) {
+    double x02_at_1 = x[0] + (x[2] - x[0]) * (y[0] - y[1]) / (y[0] - y[2]);
+    bool ltr = x02_at_1 < x[1];
+    Plane pc[4], pz = plane3(x, y, z, ltr);
+    for (int k = 0; k < 4; k++) pc[k] = plane3(x, y, col[k], ltr);
+    auto pair = [&](double hi, double lo) { return fixed(hi, 7) << 16 | (fixed(lo, 7) & 0xffff); };
+    return {
+        {0x53c, pair(pc[1].dx, pc[0].dx)},
+        {0x540, pair(pc[3].dx, pc[2].dx)},
+        {0x544, pair(pc[1].dy, pc[0].dy)},
+        {0x548, pair(pc[3].dy, pc[2].dy)},
+        {0x54c, pair(pc[1].a, pc[0].a)},
+        {0x550, pair(pc[3].a, pc[2].a)},
+        {0x554, fixed(pz.dx, 15)},
+        {0x558, fixed(pz.dy, 15)},
+        {0x55c, fixed(pz.a, 15)},
+        {0x560, y[1] > y[2] ? fixed((x[2] - x[1]) / (y[1] - y[2]), 20) : 0u},
+        {0x564, fixed(x[1], 20)},
+        {0x568, y[0] > y[1] ? fixed((x[1] - x[0]) / (y[0] - y[1]), 20) : 0u},
+        {0x56c, fixed(x[0], 20)},
+        {0x570, fixed((x[2] - x[0]) / (y[0] - y[2]), 20)},
+        {0x574, fixed(x[0], 20)},
+        {0x578, (uint32_t) y[0]},
+        {0x57c, (ltr ? 0x80000000u : 0) | (uint32_t) (y[0] - y[1]) << 16 | (uint32_t) (y[1] - y[2])},
+    };
+}
+
+// Rows base + y * stride for y in [y_lo, y_hi], X anywhere in 12 bits
+// signed, inside [lo, hi).
+bool rows_fit(uint32_t base, uint32_t stride, int y_lo, int y_hi, int bytes, uint32_t lo, uint32_t hi) {
+    int64_t first = (int64_t) base + (int64_t) y_lo * stride - 2049 * bytes;
+    int64_t last = (int64_t) base + (int64_t) y_hi * stride + 2049 * bytes;
+    return y_lo >= 0 && first >= lo && last < hi;
+}
+
+// Every Z word and destination pixel the 3D unit reads must hold what the
+// pixels before it, in drawing order, wrote there: the caches, forwarding
+// and interlocks are checked at each read, not only by what memory ends up
+// holding. Pixels are numbered as they pass P1 (Z) and B1 (destination),
+// which take them in the same order; each written byte keeps its writes by
+// pixel number, and a read sees the newest write by an earlier pixel, or
+// memory as it was before the first. The history clears whenever the unit
+// is idle (nothing else writes memory while it is busy).
+struct Reads3d {
+    struct Byte {
+        uint8_t base;
+        std::vector<std::pair<uint64_t, uint8_t>> w;
+    };
+    std::unordered_map<uint32_t, Byte> hist;
+    uint64_t front = 0, back = 0, out = 0, p2 = 0;   // pixel numbers
+    uint64_t checked = 0, stale = 0;
+    template <typename W> static uint32_t bits(const W &w, int lsb, int n) {
+        uint32_t v = 0;
+        for (int i = 0; i < n; i++) v |= ((w[(lsb + i) / 32] >> ((lsb + i) % 32)) & 1u) << i;
+        return v;
+    }
+    void write(uint32_t a, uint8_t v, uint64_t n) {
+        a &= VRAM_BYTES - 1;
+        auto it = hist.find(a);
+        if (it == hist.end()) it = hist.emplace(a, Byte{tb->ddr.mem[a], {}}).first;
+        it->second.w.push_back({n, v});
+    }
+    uint8_t expect(uint32_t a, uint64_t n) {
+        a &= VRAM_BYTES - 1;
+        auto it = hist.find(a);
+        if (it == hist.end()) return tb->ddr.mem[a];
+        uint8_t v = it->second.base;
+        uint64_t best = 0;
+        bool any = false;
+        for (auto [k, b] : it->second.w)
+            if (k < n && (!any || k >= best)) { best = k; v = b; any = true; }
+        return v;
+    }
+    void check(const char *what, uint32_t a, int bytes, uint32_t got, uint64_t n) {
+        checked++;
+        for (int k = 0; k < bytes; k++) {
+            uint8_t e = expect(a + k, n), g = (uint8_t) (got >> 8 * k);
+            if (e != g) {
+                if (++stale <= 5)
+                    std::fprintf(stderr, "stale %s read at %06x+%d by pixel %llu at %llu: %02x, not %02x\n", what, a, k,
+                                 (unsigned long long) n, (unsigned long long) tb->cycle, g, e);
+                return;
+            }
+        }
+    }
+    void sample(Vvirge___024root *u) {
+#define S3D(x) u->virge__DOT__s3d_unit__DOT__##x
+        if (!S3D(busy)) {
+            hist.clear();
+            return;
+        }
+        // Writes first: a pixel's read must already see a write made in
+        // the same clock by an earlier pixel.
+        if (S3D(adv_f) && S3D(p2_valid) && S3D(p2_zw)) {
+            uint32_t a = S3D(p2_zaddr) & ~1u;
+            write(a, (uint8_t) S3D(p2_zdata), p2);
+            write(a + 1, (uint8_t) (S3D(p2_zdata) >> 8), p2);
+        }
+        if (S3D(adv_b) && S3D(b3_valid)) {
+            if (S3D(b3_draw))
+                for (int k = 0; k < (int) S3D(b3_bpp); k++)
+                    write(S3D(b3_daddr) + k, (uint8_t) (S3D(b3_data) >> 8 * k), out);
+            out++;
+        }
+        // ctx_t from its least significant bit: pixel_d (288 bits), six
+        // 13-bit clip and end values, line_dir, hc, is_line, blend,
+        // color_write, z_write, z_read.
+        if (S3D(adv_f) && S3D(p1_valid)) {
+            if (!S3D(p1_mask) && bits(S3D(p1x), 372, 1)) {
+                uint32_t a = S3D(p1_zaddr) & ~1u;
+                int w = (a >> 1) & 7;
+                check("Z", a, 2, (S3D(z_now)[w / 2] >> 16 * (w & 1)) & 0xffff, front);
+            }
+            p2 = front++;
+        }
+        // pixel_t from its least significant bit: blend, bpp (2), slot (2),
+        // pair (18), last, a, b, g, r, daddr (22), draw.
+        if (S3D(adv_b) && S3D(b1_valid)) {
+            const auto &b1 = S3D(b1);
+            if (bits(b1, 0, 1) && bits(b1, 78, 1))
+                check("destination", bits(b1, 56, 22), (int) bits(b1, 1, 2), S3D(dpix), back);
+            back++;
+        }
+#undef S3D
+    }
+};
+
+// Two of the 3D unit's rules checked where they are decided, since the
+// races they guard against seldom change what memory ends up holding:
+//   - a cache lookup decides on the set's current entry (the one an
+//     earlier lookup in the clock before may just have written);
+//   - a span is taken only when its Z reads meet no colour write still on
+//     its way, and its blend reads no Z write: from a span taken earlier
+//     whose last pixel has not reached the combiner, or held or queued in
+//     the combiner. Lines are tracked exactly here; the unit uses ranges.
+struct Rules3d {
+    struct Span {
+        uint32_t z, zn, d, dn;
+        bool z_write, color_write;
+    };
+    std::deque<Span> spans;              // taken, until both ends retire
+    uint64_t base = 0, z_done = 0, c_done = 0;   // span numbers
+    // Lines with bytes in a combiner (held or queued): entry clock per
+    // write, and the lines entering the queue with their clock.
+    std::multimap<uint32_t, uint64_t> pend[2];
+    std::deque<std::pair<uint32_t, uint64_t>> queue[2];
+    uint64_t broken = 0;
+    void fail(const char *fmt, uint32_t a, uint32_t b) {
+        if (++broken <= 5) {
+            std::fprintf(stderr, "3D rule broken at %llu: ", (unsigned long long) tb->cycle);
+            std::fprintf(stderr, fmt, a, b);
+            std::fprintf(stderr, "\n");
+        }
+    }
+    static bool meets(uint32_t a, uint32_t an, uint32_t l) {
+        return ((l - a) & 0x3ffff) < an;
+    }
+    // Whether a line has a write of kind k (0 Z, 1 colour) on its way.
+    bool pending(int k, uint32_t l) {
+        for (uint64_t i = std::max(base, k ? c_done : z_done); i < base + spans.size(); i++) {
+            const Span &sp = spans[i - base];
+            if (k ? sp.color_write && meets(sp.d, sp.dn, l) : sp.z_write && meets(sp.z, sp.zn, l)) return true;
+        }
+        return pend[k].count(l) != 0;
+    }
+    template <typename T> void tags(const char *which, T &go, T &vbit, uint32_t ent, uint32_t set,
+                                    const VlUnpacked<IData, 1024> &arr, const VlWide<32> &valid) {
+        if (!go) return;
+        if (ent != arr[set]) fail("%s lookup decided on an old entry of set %03x", which[0], set);
+        if (vbit != ((valid[set / 32] >> (set % 32)) & 1)) fail("%s lookup decided on an old valid bit of set %03x", which[0], set);
+    }
+    void sample(Vvirge___024root *u) {
+#define S3D(x) u->virge__DOT__s3d_unit__DOT__##x
+        if (!S3D(busy)) {
+            spans.clear();
+            base = z_done = c_done = 0;
+            for (int k = 0; k < 2; k++) { pend[k].clear(); queue[k].clear(); }
+            return;
+        }
+        tags("Z", S3D(z_tags__DOT__go), S3D(z_tags__DOT__b_vbit), S3D(z_tags__DOT__ent), S3D(z_tags__DOT__b_set),
+             S3D(z_tags__DOT__tags), S3D(z_tags__DOT__valid));
+        tags("D", S3D(d_tags__DOT__go), S3D(d_tags__DOT__b_vbit), S3D(d_tags__DOT__ent), S3D(d_tags__DOT__b_set),
+             S3D(d_tags__DOT__tags), S3D(d_tags__DOT__valid));
+        bool take = S3D(take_span) && S3D(hd_valid);
+        if (take) {
+            for (uint32_t i = 0; i < S3D(look_z); i++)
+                if (pending(1, (S3D(head_z_line) + i) & 0x3ffff))
+                    fail("Z read of line %05x taken before a colour write to it (+%u)", S3D(head_z_line) + i, i);
+            if (S3D(hd_blend))
+                for (uint32_t i = 0; i < S3D(look_d); i++)
+                    if (pending(0, (S3D(head_d_line) + i) & 0x3ffff))
+                        fail("blend read of line %05x taken before a Z write to it (+%u)", S3D(head_d_line) + i, i);
+        }
+        // This clock's events.
+        uint64_t now = tb->cycle;
+        if (S3D(adv_f) && S3D(p2_valid)) {
+            if (S3D(p2_zw)) pend[0].insert({(S3D(p2_zaddr) >> 4) & 0x3ffff, now});
+            if (S3D(p2_last)) z_done++;
+        }
+        if (S3D(adv_b) && S3D(b3_valid)) {
+            if (S3D(b3_draw)) {
+                uint32_t a = S3D(b3_daddr);
+                pend[1].insert({(a >> 4) & 0x3ffff, now});
+                if (((a + S3D(b3_bpp) - 1) >> 4) != (a >> 4)) pend[1].insert({((a >> 4) + 1) & 0x3ffff, now});
+            }
+            if (S3D(b3_last)) c_done++;
+        }
+        if (S3D(z_line_valid)) queue[0].push_back({S3D(z_line_line), now});
+        if (S3D(c_line_valid)) queue[1].push_back({S3D(c_line_line), now});
+        for (int k = 0; k < 2; k++)
+            if (k ? S3D(cq_pop) : S3D(zq_pop)) {
+                if (queue[k].empty()) {
+                    fail("%c queue popped empty%c", k ? 'C' : 'Z', ' ');
+                    continue;
+                }
+                auto [l, t] = queue[k].front();
+                queue[k].pop_front();
+                auto r = pend[k].equal_range(l);
+                for (auto it = r.first; it != r.second;)
+                    it = it->second <= t ? pend[k].erase(it) : std::next(it);
+            }
+        if (take)
+            spans.push_back({S3D(head_z_line), S3D(look_z), S3D(head_d_line), S3D(look_d), (bool) S3D(hd_z_write),
+                             (bool) S3D(hd_color_write)});
+        while (!spans.empty() && base < z_done && base < c_done) {
+            spans.pop_front();
+            base++;
+        }
+#undef S3D
+    }
+};
+
+// Cases the 3D unit's caches must get right, counted while the test runs:
+// a pixel waiting for the one before to write its Z word or destination
+// pixel, a read that takes bytes from the combiner instead of the cache,
+// lookups waiting for a set in use or for a write to it, a line taken
+// without data that a later span reads, and a cache cleared by a write of
+// the other kind.
+struct Cover3d {
+    uint64_t z_lock = 0, d_lock = 0, z_fwd = 0, d_fwd = 0, in_use = 0, pending = 0, nodata = 0, flush = 0;
+    uint64_t cross[2] = {};
+    bool was_cross[2] = {};
+    uint64_t tag_fwd = 0, held_only = 0, queued_only = 0;
+    void sample(Vvirge___024root *r) {
+        auto *u = r;
+#define S3D(x) u->virge__DOT__s3d_unit__DOT__##x
+        bool cz = S3D(hd_valid) && S3D(look_z) && S3D(hazard_z), cd = S3D(hd_valid) && S3D(hd_blend) && S3D(hazard_d);
+        {
+            auto *zt = &u->virge__DOT__s3d_unit__DOT__z_tags__DOT__b_fwd, *dt = &u->virge__DOT__s3d_unit__DOT__d_tags__DOT__b_fwd;
+            tag_fwd += (*zt && u->virge__DOT__s3d_unit__DOT__z_tags__DOT__go) +
+                       (*dt && u->virge__DOT__s3d_unit__DOT__d_tags__DOT__go);
+        }
+        if (S3D(hd_valid) && S3D(look_z)) {
+            // Z reads stopped only by a held or a queued colour line.
+            bool pd = false, held = false, queued = false;
+            for (int k = 0; k < 4; k++)
+                if ((S3D(pd_valid) >> k) & 1)
+                    pd |= S3D(head_z_line) <= S3D(pd_hi)[k] && S3D(pd_lo)[k] <= (S3D(head_z_hi) & 0x3ffff);
+            for (int k = 0; k < 2; k++)
+                if ((S3D(c_held_valid) >> k) & 1)
+                    held |= S3D(head_z_line) <= S3D(c_held)[k] && S3D(c_held)[k] <= (S3D(head_z_hi) & 0x3ffff);
+            if (S3D(c_queued_valid))
+                queued = S3D(head_z_line) <= S3D(c_queued_hi) && S3D(c_queued_lo) <= (S3D(head_z_hi) & 0x3ffff);
+            held_only += held && !pd;
+            queued_only += queued && !pd && !held;
+        }
+        cross[0] += cz && !was_cross[0];
+        cross[1] += cd && !was_cross[1];
+        was_cross[0] = cz;
+        was_cross[1] = cd;
+        z_lock += S3D(p_act) && S3D(adv_f) && S3D(z_lock);
+        d_lock += S3D(adv_b) && S3D(d_lock);
+        if (S3D(adv_f) && S3D(p1_valid)) {
+            int w = (S3D(p1_zaddr) >> 1) & 7;
+            z_fwd += S3D(z_now)[w / 2] != S3D(z_q)[w / 2];
+        }
+        if (S3D(adv_b) && S3D(b1_valid) && (S3D(b1)[0] & 1)) {
+            for (int k = 0; k < 4; k++)
+                if (S3D(d_even_now)[k] != S3D(d_even_q)[k] || S3D(d_odd_now)[k] != S3D(d_odd_q)[k]) {
+                    d_fwd++;
+                    break;
+                }
+        }
+        for (int c = 0; c < 2; c++) {
+            bool blocked = c ? u->virge__DOT__s3d_unit__DOT__d_tags__DOT__blocked
+                             : u->virge__DOT__s3d_unit__DOT__z_tags__DOT__blocked;
+            bool used = c ? u->virge__DOT__s3d_unit__DOT__d_tags__DOT__in_use
+                          : u->virge__DOT__s3d_unit__DOT__z_tags__DOT__in_use;
+            bool go = c ? u->virge__DOT__s3d_unit__DOT__d_tags__DOT__go : u->virge__DOT__s3d_unit__DOT__z_tags__DOT__go;
+            bool match = c ? u->virge__DOT__s3d_unit__DOT__d_tags__DOT__match
+                           : u->virge__DOT__s3d_unit__DOT__z_tags__DOT__match;
+            bool hit = c ? u->virge__DOT__s3d_unit__DOT__d_tags__DOT__hit : u->virge__DOT__s3d_unit__DOT__z_tags__DOT__hit;
+            if (blocked && used) in_use++;
+            else if (blocked) pending++;
+            if (go && match && !hit) nodata++;
+        }
+        flush += (S3D(z_flush) || S3D(d_flush)) && !S3D(drained) && !S3D(ext_write);
+#undef S3D
+    }
+};
+
+void test_tri(int commands) {
+    enable_card();
+    open_locks();
+    preload_vram();
+    s3d_reg(0xb500, 0xf8000000);
+    wait_engine();
+    Cover3d cover;
+    Reads3d reads;
+    Rules3d rules;
+    tb->probe = [&] {
+        cover.sample(tb->top->rootp);
+        reads.sample(tb->top->rootp);
+        rules.sample(tb->top->rootp);
+    };
+    int counts[3] = {};
+    int batch = 0, batch_size = 1;
+    bool prev_ae = false;
+    // Bursts: runs of small triangles drawn over each other in the same
+    // buffers, launched back to back, so a command reads what the ones
+    // just before it write.
+    // Some bursts are of triangles a few pixels wide on one spot, so a
+    // pixel follows one of the command before on the same pixel; some are
+    // polylines, 3D lines each starting where the one before ended; some
+    // at 16 bpp alternate MUX buffering's Z and draw passes, so Z words and
+    // colour (or blending) take turns on the same pixels, mostly all at one
+    // Z, so a draw pass colours what a Z pass marked and a second draw pass
+    // finds colour there. Some other bursts are at one Z too (decals), so
+    // Z compares meet equal values. Within a burst a
+    // 2D rectangle fill now and then clears part of the Z buffer or the
+    // destination, as drivers do, queued behind the 3D commands.
+    struct {
+        bool on;
+        int left, fmt;
+        uint32_t dbase, zbase, dstr, zstr;
+        double cx, cy;
+        bool tiny, poly, mux;
+        int px, py;                    // the polyline's end
+        int z;                         // the burst's Z (when flat: coplanar, decals)
+        bool flat;
+        int zmode;                     // the burst's state
+        uint32_t zcomp, abc;
+        bool zup;
+    } burst = {};
+    int fills = 0;
+    uint32_t last_blk = 0;
+    bool regs_dirty = true;
+    uint32_t status = mmio_addr(0x8504);
+    for (int c = 0; c < commands; c++) {
+        int kind = (int) rnd(100);
+        if (burst.on && --burst.left < 0) burst.on = false;
+        if (burst.on) kind = burst.poly ? 99 : 0;
+        bool line = kind >= 70, raw = kind >= 45 && kind < 70;
+        uint32_t blk = line ? 0xb000 : 0xb400;
+        int fmt = (int) rnd(3);
+        if (chance(0.04)) fmt = 3 + (int) rnd(5);     // reserved: nothing drawn
+        if (burst.on) fmt = burst.fmt;
+        int bytes = fmt + 1 > 3 ? 3 : fmt + 1;
+        int zmode = chance(0.5) ? 0 : chance(0.5) ? 3 : fmt == 1 ? 1 + (int) rnd(2) : 0;
+        if (burst.on && burst.mux) zmode = chance(0.1) ? 0 : 1 + (int) rnd(2);
+        uint32_t zcomp = (uint32_t) rnd(8);
+        if (zmode == 0 && chance(0.4)) zcomp = 6;
+        bool zup = chance(0.75), hc = chance(0.3), ae = chance(0.2);
+        uint32_t abc = (uint32_t) rnd(4);
+        if (burst.on && chance(0.8)) {
+            // Mostly the burst's own state, as a driver draws a mesh.
+            if (!burst.mux) zmode = burst.zmode;
+            zcomp = burst.zcomp;
+            zup = burst.zup;
+            // (Outside MUX bursts blending comes and goes more often, so
+            // lines drawn without reading them are read by a blend.)
+            if (burst.mux || chance(0.6)) abc = burst.abc;
+        }
+        if (burst.on && burst.flat && !burst.mux) {
+            // Decals: equal Z meets every compare.
+            zmode = 0;
+            zcomp = 1 + (uint32_t) rnd(7);
+            zup = chance(0.9);
+        }
+        int command = line ? 8 : 0;
+        // Texture fields are left random: Gouraud shading and lines ignore them.
+        uint32_t cmd = 0x80000000u | (uint32_t) command << 27 | (uint32_t) zmode << 24 | (zup ? 1u << 23 : 0) |
+                       zcomp << 20 | abc << 18 | (uint32_t) (fmt & 7) << 2 | (hc ? 2u : 0) | (ae ? 1u : 0) |
+                       (uint32_t) (rng() & 0x0402ffe0u);
+        if (prev_ae && !ae) s3d_reg(0xb500, 0xf8000000);
+        prev_ae = ae;
+
+        // Scan lines and buffers.
+        int line_x[2] = {-1, -1};      // a line's leftmost and rightmost X
+        int y_top, y_bottom;           // the topmost and bottommost scan line
+        std::vector<std::pair<uint32_t, uint32_t>> set;   // registers of the command's own block
+        if (line) {
+            int cnt = 1 + (int) rnd(chance(0.2) ? 400 : 48);
+            int y0 = cnt - 1 + (int) rnd(2048 - cnt);
+            int x0 = (int) rnd(2048), x1 = (int) rnd(2048);
+            if (chance(0.5)) x1 = std::clamp(x0 + (int) rnd(129) - 64, 0, 2047);
+            if (burst.on) {
+                // The next segment of the polyline, up from its end.
+                if (burst.py < burst.cy - 20) burst.py = (int) burst.cy + 20;
+                cnt = 1 + (int) rnd(chance(0.3) ? 1 : 4);
+                y0 = burst.py;
+                x0 = burst.px;
+                x1 = std::clamp(x0 + (int) rnd(chance(0.5) ? 9 : 81) - (chance(0.5) ? 4 : 40), 0, 2047);
+                burst.px = x1;
+                burst.py = y0 - cnt + 1;
+            }
+            bool dir = x1 >= x0;
+            int64_t ldx = cnt > 1 ? ((int64_t) (x1 - x0) << 20) / (cnt - 1) : (int64_t) (x1 - x0) << 20;
+            int64_t xs = ((int64_t) x0 << 20) + (cnt > 1 ? ldx / 2 : 0) + (int64_t) rnd(1 << 19);
+            uint32_t e0 = x0, e1 = x1;
+            if (!burst.on && chance(0.3)) {
+                ldx = (int64_t) rnd(1u << 24) - (1 << 23);
+                if (chance(0.3)) ldx = ((int64_t) rnd(4096) - 2048) << 20;
+                xs = ((int64_t) rnd(4096) - 2048) << 20 | (int64_t) rnd(1 << 20);
+                e0 = rnd(2048);
+                e1 = rnd(2048);
+                dir = chance(0.5);
+            }
+            int64_t last = xs + ldx * (cnt - 1);
+            if (std::min(xs, last) < -((int64_t) 2048 << 20) || std::max(xs, last) >= ((int64_t) 2048 << 20)) {
+                c--;
+                continue;
+            }
+            // Colour and Z per pixel along the line.
+            int steps = std::max(cnt, std::abs(x1 - x0) + 1);
+            for (int k = 0; k < 2; k++) {
+                uint32_t start = 0, delta = 0;
+                for (int h = 0; h < 2; h++) {
+                    int a0 = (int) rnd(256 << 7), a1 = (int) rnd(256 << 7);
+                    int d = (a1 - a0) / steps;
+                    if (chance(0.2)) { a0 = (int) rnd(1 << 16); d = (int) rnd(1 << 16); }
+                    start |= (uint32_t) (a0 & 0xffff) << 16 * h;
+                    delta |= (uint32_t) (d & 0xffff) << 16 * h;
+                }
+                set.push_back({0x14c + 4 * k, start});
+                set.push_back({0x144 + 4 * k, delta});
+            }
+            uint32_t z0 = (uint32_t) rnd(1u << 31), z1 = (uint32_t) rnd(1u << 31);
+            bool flat = burst.on && burst.flat;
+            if (flat) z0 = z1 = (uint32_t) burst.z << 15;
+            set.push_back({0x15c, chance(0.2) && !flat ? (uint32_t) rng() : z0});
+            set.push_back({0x158, chance(0.2) && !flat ? (uint32_t) rng() : (uint32_t) (((int64_t) z1 - z0) / steps)});
+            set.push_back({0x16c, e0 << 16 | e1});
+            set.push_back({0x170, (uint32_t) ldx});
+            set.push_back({0x174, (uint32_t) xs});
+            set.push_back({0x178, (uint32_t) y0});
+            uint32_t ycnt = (dir ? 0x80000000u : 0) | (uint32_t) cnt;
+            if (chance(0.03)) ycnt &= 0x80000000u;
+            set.push_back({0x17c, ycnt});
+            y_top = y0 - cnt + 1;
+            line_x[0] = std::min(x0, x1);
+            line_x[1] = std::max(x0, x1);
+            y_bottom = y0;
+            counts[2]++;
+        } else if (raw) {
+            // Raw registers: any edges and attributes, a few scan lines.
+            int y01 = (int) rnd(chance(0.2) ? 40 : 10), y12 = (int) rnd(chance(0.2) ? 40 : 10);
+            int y0 = y01 + y12 + (int) rnd(2048 - y01 - y12);
+            for (uint32_t off = 0x50c; off <= 0x570; off += 4) set.push_back({off, (uint32_t) rng()});
+            // Edges: X anywhere, slopes from none to several pixels a line.
+            for (uint32_t off : {0x564u, 0x56cu, 0x574u})
+                set.push_back({off, (uint32_t) (((int64_t) rnd(4096) - 2048) << 20 | (int64_t) rnd(1 << 20))});
+            for (uint32_t off : {0x560u, 0x568u, 0x570u})
+                set.push_back({off, chance(0.2) ? 0u : (uint32_t) ((int64_t) rnd(1u << 26) - (1 << 25))});
+            set.push_back({0x578, (uint32_t) y0});
+            set.push_back({0x57c, (chance(0.5) ? 0x80000000u : 0) | (uint32_t) y01 << 16 | (uint32_t) y12});
+            y_top = y0 - y01 - y12 + 1;
+            y_bottom = y0;
+            counts[1]++;
+        } else {
+            // From three vertices, integer Y, X in 1/1024 pixel; 0 at the
+            // bottom.
+            double x[3], y[3];
+            y[0] = 70 + rnd(1900);
+            y[1] = y[0] - rnd(64);
+            y[2] = y[1] - 1 - rnd(64);
+            for (int i = 0; i < 3; i++) x[i] = rnd(1500 * 1024) / 1024.0;
+            if (burst.on) {
+                y[0] = burst.cy + rnd(24);
+                y[1] = y[0] - rnd(16);
+                y[2] = y[1] - 1 - rnd(16);
+                for (int i = 0; i < 3; i++) x[i] = burst.cx + rnd(40 * 1024) / 1024.0;
+                if (burst.tiny) {
+                    y[0] = burst.cy + rnd(2);
+                    y[1] = y[0] - rnd(2);
+                    y[2] = y[1] - 1 - rnd(2);
+                    for (int i = 0; i < 3; i++) x[i] = burst.cx + rnd(4 * 1024) / 1024.0;
+                }
+            }
+            double col[4][3], z[3];
+            for (int i = 0; i < 3; i++) {
+                for (int k = 0; k < 4; k++) col[k][i] = chance(0.1) ? (double) rnd(300) - 20 : (double) rnd(256);
+                z[i] = burst.on && burst.flat ? burst.z : (double) rnd(70000) - 2000;
+            }
+            set = vertex_triangle(x, y, col, z);
+            y_top = (int) y[2] + 1;
+            y_bottom = (int) y[0];
+            counts[0]++;
+        }
+
+        // Buffers: destination in the low 2 MiB, Z in the high 2 MiB.
+        uint32_t dstr = chance(0.1) ? 8 * (1 + (uint32_t) rnd(8)) : 8 * (1 + (uint32_t) rnd(511));
+        uint32_t zstr = chance(0.1) ? 8 * (1 + (uint32_t) rnd(8)) : 8 * (1 + (uint32_t) rnd(511));
+        uint32_t dbase = 8 * (uint32_t) rnd(0x40000), zbase = 0x200000 + 8 * (uint32_t) rnd(0x40000);
+        if (burst.on) {
+            dbase = burst.dbase;
+            zbase = burst.zbase;
+            dstr = burst.dstr;
+            zstr = burst.zstr;
+        }
+        bool fit = rows_fit(dbase, dstr, y_top, y_bottom, bytes, 0, 0x200000) &&
+                   rows_fit(zbase, zstr, y_top, y_bottom, 2, 0x200000, VRAM_BYTES);
+        for (int k = 0; k < 20 && !fit && !burst.on; k++) {
+            dstr = 8 * (1 + (uint32_t) rnd(std::max<uint32_t>(1, 0x1f0000 / 8 / (uint32_t) (y_bottom + 1))));
+            zstr = 8 * (1 + (uint32_t) rnd(std::max<uint32_t>(1, 0x1f0000 / 8 / (uint32_t) (y_bottom + 1))));
+            dstr = std::min<uint32_t>(dstr, 4088);
+            zstr = std::min<uint32_t>(zstr, 4088);
+            int64_t droom = 0x200000 - 2 * 2049 * bytes - (int64_t) y_bottom * dstr;
+            int64_t zroom = 0x200000 - 2 * 2049 * 2 - (int64_t) y_bottom * zstr;
+            if (droom <= 0 || zroom <= 0) continue;
+            dbase = 2049 * 3 + 8 * (uint32_t) rnd((uint64_t) droom / 8);
+            zbase = 0x200000 + 2049 * 2 + 8 * (uint32_t) rnd((uint64_t) zroom / 8);
+            fit = rows_fit(dbase, dstr, y_top, y_bottom, bytes, 0, 0x200000) &&
+                  rows_fit(zbase, zstr, y_top, y_bottom, 2, 0x200000, VRAM_BYTES);
+        }
+        if (!fit) {
+            counts[line ? 2 : raw ? 1 : 0]--;
+            c--;
+            burst.on = false;
+            continue;
+        }
+        if (!burst.on && !line && !raw && fmt <= 2 && chance(0.3)) {
+            // The next ones draw over this one.
+            burst = {true, 4 + (int) rnd(24), fmt, dbase, zbase, dstr, zstr, (double) rnd(1400),
+                     std::max(80.0, (double) (y_bottom - 8)), chance(0.3), chance(0.25), fmt == 1 && chance(0.75)};
+            if (chance(0.4)) {
+                // A long MUX burst at 16 bpp (rows narrower than the first
+                // triangle's at 8 bpp may not fit, which ends it).
+                burst.fmt = 1;
+                burst.mux = true;
+                burst.left = 8 + (int) rnd(32);
+            }
+            burst.z = (int) rnd(65536);
+            burst.flat = chance(burst.mux ? 0.6 : 0.4);
+            burst.zmode = zmode == 1 || zmode == 2 ? 0 : zmode;
+            burst.zcomp = zmode == 0 && zcomp == 0 ? 6 : zcomp;
+            burst.zup = chance(0.9);
+            burst.abc = burst.mux && chance(0.7) ? 2 + (uint32_t) rnd(2) : abc;   // MUX: mostly blending
+            burst.px = (int) burst.cx + 20;
+            burst.py = (int) burst.cy + 20;
+        }
+        uint32_t cl = rnd(2048), cr = rnd(2048), ct = rnd(2048), cb = rnd(2048);
+        if (chance(0.8)) {
+            cl = rnd(1500);
+            cr = std::min<uint32_t>(2047, cl + rnd(1000));
+            ct = (uint32_t) std::max(0, y_top - 20 + (int) rnd(60));
+            cb = std::min<uint32_t>(2047, ct + rnd(200));
+        }
+        if (line_x[0] >= 0 && chance(0.4)) {
+            // The edges on the line's own pixels.
+            cl = (uint32_t) std::clamp(line_x[0] + (int) rnd(5) - 2, 0, 2047);
+            cr = (uint32_t) std::clamp(line_x[1] + (int) rnd(5) - 2, 0, 2047);
+            ct = (uint32_t) std::clamp(y_top + (int) rnd(5) - 2, 0, 2047);
+            cb = (uint32_t) std::clamp(y_bottom + (int) rnd(5) - 2, 0, 2047);
+            hc = true;
+            cmd |= 2;
+        }
+        // Within a burst only what changes is written, as drivers do, so
+        // the commands follow each other closely (the 2D and 3D blocks
+        // share these registers, so a 2D fill makes the next one write
+        // them all).
+        bool lean = burst.on && blk == last_blk && !regs_dirty;
+        if (!lean) {
+            s3d_reg(blk + 0xd4, zbase);
+            s3d_reg(blk + 0xd8, dbase);
+            s3d_reg(blk + 0xe4, dstr << 16 | (uint32_t) (8 * rnd(512)));
+            s3d_reg(blk + 0xe8, zstr);
+            s3d_reg(blk + 0xf4, rng() & 0xffffff);
+        }
+        if (!lean || chance(0.3)) {
+            s3d_reg(blk + 0xdc, cl << 16 | cr);
+            s3d_reg(blk + 0xe0, ct << 16 | cb);
+        }
+        last_blk = blk;
+        regs_dirty = false;
+        // The last register of the set launches with AE.
+        if (blit_trace)
+            std::fprintf(stderr,
+                         "command %d at %llu: %s, zmode %d zcomp %u zup %d abc %u fmt %d%s%s%s%s, rows %d-%d, "
+                         "destination %06x/%u, Z %06x/%u\n",
+                         c, (unsigned long long) tb->cycle, line ? "line" : raw ? "raw triangle" : "triangle", zmode,
+                         zcomp, zup, abc, fmt, burst.on ? ", burst" : "", burst.on && burst.tiny ? " tiny" : "",
+                         burst.on && burst.poly ? " polyline" : "", burst.on && burst.mux ? " MUX" : "", y_top,
+                         y_bottom, dbase, dstr, zbase, zstr);
+        if (ae) s3d_reg(blk + 0x100, cmd);
+        for (auto [off, v] : set) s3d_reg(0xb000 + off, v);
+        if (!ae) s3d_reg(blk + 0x100, cmd);
+
+        if (burst.on && chance(0.12)) {
+            // A 2D rectangle fill (PATCOPY) over the burst, in the Z buffer
+            // (16 bpp) or the destination.
+            bool zfill = !burst.mux && chance(0.5);
+            uint32_t base = zfill ? burst.zbase : burst.dbase, str = zfill ? burst.zstr : burst.dstr;
+            int fbytes = zfill ? 2 : burst.fmt + 1, top = (int) burst.cy - 24 + (int) rnd(24);
+            int w = 1 + (int) rnd(64), h = 1 + (int) rnd(40);
+            int x = std::max(0, (int) burst.cx - 8 + (int) rnd(48));
+            if (rows_fit(base, str, top, top + h - 1, fbytes, zfill ? 0x200000 : 0, zfill ? VRAM_BYTES : 0x200000)) {
+                s3d_reg(0xa4e8, chance(0.5) ? 0xffffffffu : (uint32_t) rng());
+                s3d_reg(0xa4ec, chance(0.5) ? 0xffffffffu : (uint32_t) rng());
+                s3d_reg(0xa4f0, rng() & 0xffffff);
+                s3d_reg(0xa4f4, rng() & 0xffffff);
+                s3d_reg(0xa4d8, base);
+                s3d_reg(0xa4e4, str << 16 | 8);
+                s3d_reg(0xa504, (uint32_t) (w - 1) << 16 | (uint32_t) h);
+                s3d_reg(0xa50c, (uint32_t) x << 16 | (uint32_t) top);
+                uint32_t ffmt = zfill ? 1 : (uint32_t) burst.fmt;
+                s3d_reg(0xa500, 0x20 | ffmt << 2 | 0x100 | 0xf0u << 17 | 2u << 27 | 3u << 25);
+                fills++;
+                regs_dirty = true;
+            }
+        }
+
+        if (++batch >= batch_size || c == commands - 1) {
+            batch = 0;
+            batch_size = burst.on ? 4 + (int) rnd(20) : 1 + (int) rnd(4);
+            wait_engine();
+            uint32_t st = mem_read_core(status, 4);
+            CHECK(st & 0x02, "MM8504 %08x: S3d done not set after command %d", st, c);
+            tb->access(SPACE_MEMORY, status, 0x1, true, 0x02);
+            char what[32];
+            std::snprintf(what, sizeof what, "command %d", c);
+            int bad = vram_mismatches(what);
+            CHECK(bad == 0, "after command %d (%s): %d bytes differ", c, line ? "line" : raw ? "raw triangle" : "triangle", bad);
+            if (bad) break;
+        }
+    }
+    if (prev_ae) s3d_reg(0xb500, 0xf8000000);
+    tb->probe = nullptr;
+    CHECK(reads.stale == 0, "%llu of %llu reads of the 3D unit stale", (unsigned long long) reads.stale,
+          (unsigned long long) reads.checked);
+    std::printf("  reads checked: %llu\n", (unsigned long long) reads.checked);
+    CHECK(rules.broken == 0, "the 3D unit broke its cache rules %llu times", (unsigned long long) rules.broken);
+    std::printf("  %d triangles from vertices, %d from raw registers, %d lines, %d 2D fills; %llu changed memory, "
+                "%llu bytes\n",
+                counts[0], counts[1], counts[2], fills, (unsigned long long) s3d.drew3d, (unsigned long long) s3d.changed3d);
+    std::printf("  caches: Z waits %llu, colour waits %llu, Z forwarded %llu, colour forwarded %llu, set in use %llu, "
+                "write pending %llu, write-only line read %llu, cleared by the other cache %llu, Z reads waiting for "
+                "colour %llu, blends waiting for Z %llu; tag forwarded %llu, Z reads held by a held line %llu, by "
+                "a queued one %llu\n",
+                (unsigned long long) cover.z_lock, (unsigned long long) cover.d_lock, (unsigned long long) cover.z_fwd,
+                (unsigned long long) cover.d_fwd, (unsigned long long) cover.in_use, (unsigned long long) cover.pending,
+                (unsigned long long) cover.nodata, (unsigned long long) cover.flush, (unsigned long long) cover.cross[0],
+                (unsigned long long) cover.cross[1], (unsigned long long) cover.tag_fwd,
+                (unsigned long long) cover.held_only, (unsigned long long) cover.queued_only);
+}
+
+// 3D throughput: fixed commands timed from the first register write to
+// MM8504 idle, checked against the model. The pixel counts are those the
+// model reaches (inside the clipping rectangle, drawn or not). Each case
+// also shows where the 3D unit's clocks went and how its caches did.
+struct Probe3d {
+    // Clocks of the timed window: drawing a pixel, drawing held back (the
+    // combiners, the pixel FIFO, a pixel waiting for the one before to
+    // write its Z word), waiting for fills, a lookup waiting for a cache
+    // set or a span for a write it must read across the caches, other
+    // fetch waits, the walker setting up or walking, and the unit idle or
+    // only draining (the host still writing registers).
+    uint64_t draw = 0, back = 0, latency = 0, blocked = 0, raw = 0, fetch = 0, walker = 0, idle = 0;
+    // Cache lookups and hits, Z and destination.
+    uint64_t look[2] = {}, hit[2] = {};
+    void sample(Vvirge___024root *r) {
+        auto *u = r;
+        if (u->virge__DOT__s3d_unit__DOT__z_tags__DOT__go) {
+            look[0]++;
+            hit[0] += u->virge__DOT__s3d_unit__DOT__z_tags__DOT__hit;
+        }
+        if (u->virge__DOT__s3d_unit__DOT__d_tags__DOT__go) {
+            look[1]++;
+            hit[1] += u->virge__DOT__s3d_unit__DOT__d_tags__DOT__hit;
+        }
+        if (r->virge__DOT__s3d_unit__DOT__issue) draw++;
+        else if (r->virge__DOT__s3d_unit__DOT__p_act) back++;
+        else if (!r->virge__DOT__s3d_unit__DOT__flight_empty && !r->virge__DOT__s3d_unit__DOT__head_ready) latency++;
+        else if (r->virge__DOT__s3d_unit__DOT__z_blocked || r->virge__DOT__s3d_unit__DOT__d_blocked) blocked++;
+        else if (r->virge__DOT__s3d_unit__DOT__hd_valid && r->virge__DOT__s3d_unit__DOT__hazard) raw++;
+        else if (r->virge__DOT__s3d_unit__DOT__hd_valid || r->virge__DOT__s3d_unit__DOT__cs_valid) fetch++;
+        else if (r->virge__DOT__s3d_unit__DOT__walk != 0) walker++;
+        else idle++;
+    }
+};
+
+void test_perf3d() {
+    enable_card();
+    open_locks();
+    preload_vram();
+    s3d_reg(0xb500, 0xf8000000);
+    wait_engine();
+    const uint32_t dbase = 0x10000, zbase = 0x200000, zstride = 2048;
+    auto timed = [&](const char *what, int tris, auto &&launch) {
+        uint64_t r0 = tb->ddr.reads, w0 = tb->ddr.writes, p0 = s3d_model_pixels;
+        Probe3d probe;
+        tb->probe = [&] { probe.sample(tb->top->rootp); };
+        uint64_t t0 = tb->cycle;
+        launch();
+        wait_engine();
+        tb->probe = nullptr;
+        uint64_t t = tb->cycle - t0, pixels = s3d_model_pixels - p0;
+        std::printf("  %-38s %4d tri %6llu px %7llu clk %6.3f px/clk %7.1f clk/tri %5.2f Mtri/s %6llu rd %6llu wr\n",
+                    what, tris, (unsigned long long) pixels, (unsigned long long) t, (double) pixels / t,
+                    (double) t / tris, 100.0 * tris / t, (unsigned long long) (tb->ddr.reads - r0),
+                    (unsigned long long) (tb->ddr.writes - w0));
+        auto pct = [&](uint64_t v) { return 100.0 * v / t; };
+        std::printf("  %38s clocks: draw %4.1f%%  held back %4.1f%%  read latency %4.1f%%  set wait %4.1f%%  "
+                    "read after write %4.1f%%  fetch %4.1f%%  walker %4.1f%%  idle %4.1f%%\n", "", pct(probe.draw),
+                    pct(probe.back), pct(probe.latency), pct(probe.blocked), pct(probe.raw), pct(probe.fetch),
+                    pct(probe.walker), pct(probe.idle));
+        std::printf("  %38s cache lookups: Z %llu, %.1f%% hits; destination %llu, %.1f%% hits\n", "",
+                    (unsigned long long) probe.look[0], probe.look[0] ? 100.0 * probe.hit[0] / probe.look[0] : 0.0,
+                    (unsigned long long) probe.look[1], probe.look[1] ? 100.0 * probe.hit[1] / probe.look[1] : 0.0);
+        int bad = vram_mismatches(what);
+        CHECK(bad == 0, "%s: %d bytes differ", what, bad);
+    };
+    // Colours: 0 blue, 1 green, 2 red, 3 alpha.
+    const double col[4][3] = {{10, 250, 128}, {200, 30, 90}, {60, 120, 240}, {255, 40, 160}};
+    auto triangle = [&](const double *x, const double *y, const double *z) {
+        for (auto [off, v] : vertex_triangle(x, y, col, z)) s3d_reg(0xb000 + off, v);
+    };
+    auto clear_z = [&](int y0, int y1) {
+        for (int yy = y0; yy <= y1; yy++) {
+            uint32_t a = zbase + (uint32_t) yy * zstride;
+            std::memset(&tb->ddr.mem[a], 0xff, zstride);
+            std::memset(&ref_vram()[a], 0xff, zstride);
+        }
+    };
+    const uint32_t ZLESS = 1u << 23 | 4u << 20, NOZ = 3u << 24, BLEND = 2u << 18;
+    // A mesh of quads, two triangles each, drawn as separate commands.
+    auto mesh = [&](uint32_t cmd, int cols, int rows, int size, int ox, int oy) {
+        for (int j = 0; j < rows; j++)
+            for (int i = 0; i < cols; i++) {
+                double x0 = ox + i * size, x1 = x0 + size, y0 = oy + j * size, y1 = y0 + size;
+                double za = 1000 + 50 * i + 70 * j;
+                const double ax[3] = {x0, x1, x0}, ay[3] = {y1, y1, y0}, az[3] = {za + 120, za + 170, za + 50};
+                const double bx[3] = {x1, x1, x0}, by[3] = {y1, y0, y0}, bz[3] = {za + 170, za + 100, za + 50};
+                triangle(ax, ay, az);
+                s3d_reg(0xb500, cmd);
+                triangle(bx, by, bz);
+                s3d_reg(0xb500, cmd);
+            }
+    };
+    for (int bpp = 0; bpp < 3; bpp++) {
+        int bytes = bpp + 1;
+        uint32_t stride = 1024 * bytes, fmt = (uint32_t) bpp << 2;
+        char name[96];
+        s3d_reg(0xb4d4, zbase);
+        s3d_reg(0xb4d8, dbase);
+        s3d_reg(0xb4dc, 0u << 16 | 1023u);
+        s3d_reg(0xb4e0, 0u << 16 | 1023u);
+        s3d_reg(0xb4e4, stride << 16);
+        s3d_reg(0xb4e8, zstride);
+        // A large triangle: 400 pixels wide at the bottom, 300 scan lines.
+        const double bx[3] = {100, 500, 300.5}, by[3] = {600, 600, 300}, bz[3] = {1000, 30000, 60000};
+        struct { const char *n; uint32_t bits; bool clear_z; } modes[] = {
+            {"Gouraud", NOZ, false},
+            {"Gouraud Z less, update", ZLESS, true},
+            {"Gouraud Z less, no update", 4u << 20, true},
+            {"Gouraud alpha blend", NOZ | BLEND, false},
+            {"Gouraud Z, blend", ZLESS | BLEND, true},
+        };
+        for (auto &m : modes) {
+            if (m.clear_z) clear_z(290, 610);
+            uint32_t cmd = 0x80000000u | m.bits | fmt;
+            std::snprintf(name, sizeof name, "400x300 %s %d bpp", m.n, 8 * bytes);
+            timed(name, 1, [&] {
+                triangle(bx, by, bz);
+                s3d_reg(0xb500, cmd);
+            });
+        }
+        // Hardware clipping: the left half of the same triangle.
+        {
+            s3d_reg(0xb4dc, 0u << 16 | 299u);
+            uint32_t cmd = 0x80000000u | NOZ | fmt | 2u;
+            std::snprintf(name, sizeof name, "400x300 clipped to half %d bpp", 8 * bytes);
+            timed(name, 1, [&] {
+                triangle(bx, by, bz);
+                s3d_reg(0xb500, cmd);
+            });
+            s3d_reg(0xb4dc, 0u << 16 | 1023u);
+        }
+        // MUX buffering at 16 bpp: a Z pass, then a draw pass.
+        if (bytes == 2) {
+            uint32_t zp = 0x80000000u | 1u << 24 | ZLESS | fmt, dp = 0x80000000u | 2u << 24 | fmt;
+            timed("400x300 MUX Z pass 16 bpp", 1, [&] {
+                triangle(bx, by, bz);
+                s3d_reg(0xb500, zp);
+            });
+            timed("400x300 MUX draw pass 16 bpp", 1, [&] {
+                triangle(bx, by, bz);
+                s3d_reg(0xb500, dp);
+            });
+        }
+        // Small separate triangles, each its own command: 256 of 8x8 pixels
+        // (half squares) and 64 of 32x32.
+        auto small = [&](int n, int size, int per_row, uint32_t cmd) {
+            for (int k = 0; k < n; k++) {
+                double ox = 100 + (size + 1) * (k % per_row), oy = 650 + (size + 1) * (k / per_row);
+                const double x[3] = {ox, ox + size, ox}, y[3] = {oy + size, oy + size, oy}, z[3] = {100, 200, 300};
+                triangle(x, y, z);
+                s3d_reg(0xb500, cmd);
+            }
+        };
+        timed("256 triangles 8x8: registers only", 256, [&] {
+            for (int k = 0; k < 256; k++) {
+                double ox = 100 + 9 * (k % 32), oy = 650 + 9 * (k / 32);
+                const double x[3] = {ox, ox + 8, ox}, y[3] = {oy + 8, oy + 8, oy}, z[3] = {100, 200, 300};
+                triangle(x, y, z);
+            }
+        });
+        clear_z(640, 1000);
+        std::snprintf(name, sizeof name, "8x8 Z %d bpp", 8 * bytes);
+        timed(name, 256, [&] { small(256, 8, 32, 0x80000000u | ZLESS | fmt); });
+        std::snprintf(name, sizeof name, "8x8 %d bpp", 8 * bytes);
+        timed(name, 256, [&] { small(256, 8, 32, 0x80000000u | NOZ | fmt); });
+        clear_z(640, 1000);
+        std::snprintf(name, sizeof name, "32x32 Z %d bpp", 8 * bytes);
+        timed(name, 64, [&] { small(64, 32, 16, 0x80000000u | ZLESS | fmt); });
+        // Meshes: neighbours share edges, so a triangle reads lines the one
+        // before it has just written.
+        struct { int size, cols, rows; uint32_t bits; const char *n; } meshes[] = {
+            {16, 24, 16, ZLESS, "Z"}, {8, 32, 16, ZLESS, "Z"}, {16, 24, 16, ZLESS | BLEND, "Z, blend"},
+            {16, 24, 16, NOZ, "no Z"}};
+        for (auto &m : meshes) {
+            clear_z(90, 100 + m.rows * m.size + 10);
+            std::snprintf(name, sizeof name, "mesh %dx%d quads of %dx%d, %s %d bpp", m.cols, m.rows, m.size, m.size,
+                          m.n, 8 * bytes);
+            timed(name, 2 * m.cols * m.rows, [&] { mesh(0x80000000u | m.bits | fmt, m.cols, m.rows, m.size, 100, 100); });
+        }
+        // Lines, Gouraud shaded, with and without Z.
+        s3d_reg(0xb0d4, zbase);
+        s3d_reg(0xb0d8, dbase);
+        s3d_reg(0xb0dc, 0u << 16 | 1023u);
+        s3d_reg(0xb0e0, 0u << 16 | 1023u);
+        s3d_reg(0xb0e4, stride << 16);
+        s3d_reg(0xb0e8, zstride);
+        struct { const char *n; int x0, x1, cnt; } lines[] = {
+            {"vertical", 300, 300, 480}, {"diagonal", 100, 579, 480}, {"shallow", 100, 739, 48}};
+        for (bool z : {false, true})
+            for (auto &l : lines) {
+                int64_t ldx = ((int64_t) (l.x1 - l.x0) << 20) / (l.cnt - 1);
+                int64_t xs = ((int64_t) l.x0 << 20) + ldx / 2;
+                uint32_t cmd = 0x80000000u | 8u << 27 | fmt | (z ? 1u << 23 | 7u << 20 : NOZ);
+                std::snprintf(name, sizeof name, "line %s%s %d bpp", l.n, z ? " Z" : "", 8 * bytes);
+                timed(name, 1, [&] {
+                    s3d_reg(0xb144, 0x00100020);
+                    s3d_reg(0xb148, 0xfff00010);
+                    s3d_reg(0xb14c, 0x10003000);
+                    s3d_reg(0xb150, 0x7f804000);
+                    s3d_reg(0xb158, 0x8000);
+                    s3d_reg(0xb15c, 0x100000);
+                    s3d_reg(0xb16c, (uint32_t) l.x0 << 16 | (uint32_t) l.x1);
+                    s3d_reg(0xb170, (uint32_t) ldx);
+                    s3d_reg(0xb174, (uint32_t) xs);
+                    s3d_reg(0xb178, 900);
+                    s3d_reg(0xb17c, 0x80000000u | (uint32_t) l.cnt);
+                    s3d_reg(0xb100, cmd);
+                });
+            }
+        // 64 short lines (16 pixels), each its own command.
+        for (bool z : {false, true}) {
+            uint32_t cmd = 0x80000000u | 8u << 27 | fmt | (z ? 1u << 23 | 7u << 20 : NOZ);
+            std::snprintf(name, sizeof name, "64 lines of 16 pixels%s %d bpp", z ? " Z" : "", 8 * bytes);
+            timed(name, 64, [&] {
+                for (int k = 0; k < 64; k++) {
+                    int x0 = 50 + 13 * k, y0 = 900 - (k % 8) * 3;
+                    s3d_reg(0xb14c, 0x10003000);
+                    s3d_reg(0xb150, 0x7f804000);
+                    s3d_reg(0xb15c, 0x100000);
+                    s3d_reg(0xb16c, (uint32_t) x0 << 16 | (uint32_t) (x0 + 7));
+                    s3d_reg(0xb170, (uint32_t) (7 << 20) / 15);
+                    s3d_reg(0xb174, (uint32_t) x0 << 20);
+                    s3d_reg(0xb178, (uint32_t) y0);
+                    s3d_reg(0xb17c, 0x80000000u | 16u);
+                    s3d_reg(0xb100, cmd);
+                }
+            });
+        }
+    }
+}
+
 // Throughput: fixed commands timed from the launching register write to
 // MM8504 idle (every write acknowledged), checked against the reference.
 void test_perf() {
@@ -2607,6 +3599,8 @@ int main(int argc, char **argv) {
     else if (test == "s3d") test_s3d(6000);
     else if (test == "blit") test_blit(400);
     else if (test == "perf") test_perf();
+    else if (test == "tri") test_tri(300);
+    else if (test == "perf3d") test_perf3d();
     else if (test == "memory") test_memory(30000);
     else if (test == "rom") test_rom();
     else if (test == "vga") test_vga(20000);

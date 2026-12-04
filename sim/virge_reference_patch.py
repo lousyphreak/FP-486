@@ -365,6 +365,15 @@ EDITS = [
     ("    uint8_t        ret   = 0;\n\n    switch (addr) {\n        case 0x00:\n            ret = 0x33;",
      "    uint8_t        ret   = 0;\n\n    if (addr >= 0x40)\n        return 0;\n\n"
      "    switch (addr) {\n        case 0x00:\n            ret = 0x33;"),
+
+    # Hook: 3D commands are drawn by the testbench's databook model
+    # (virge_s3d_model.c). 86Box's renderer, whose threads do not run here,
+    # draws only for the cross-check (virge_s3d_xcheck.c), at once and in
+    # one lane.
+    ("static void\nqueue_triangle(virge_t *virge)\n{\n",
+     "int tb_s3d_86box;\n\nstatic void\nqueue_triangle(virge_t *virge)\n{\n"
+     "    if (tb_s3d_86box)\n        s3_virge_triangle(virge, &virge->s3d_tri, 0, 1);\n"
+     "    if (virge)\n        return;\n"),
 ]
 
 

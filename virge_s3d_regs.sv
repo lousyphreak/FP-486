@@ -6,12 +6,14 @@
 // ones, CMD_SET for all five, and so on. Only the documented bits are stored;
 // reserved bits read as 0.
 //
-// There is one register set. The engine works in it and updates the
+// There is one register set. The 2D unit works in it and updates the
 // coordinates and counts as it draws, which is what makes autoexecute launch
 // "the same command with new parameters", and why a read while the engine is
 // busy returns working values ("undefined", 19). Register writes therefore
-// wait in the FIFO while the engine is busy. Image transfer data goes to the
-// engine; with no command running it is dropped.
+// wait in the FIFO while the 2D unit is busy, and while the 3D unit walks a
+// command (it keeps what it needs after that). A write that launches a 2D
+// command waits until the whole engine is idle. Image transfer data goes to
+// the engine; with no command running it is dropped.
 //
 // A command launches when CMD_SET is written with AE (bit 0) clear, or, with
 // AE set, when the last register of a command's set is written: RDEST_XY
@@ -27,6 +29,7 @@ module virge_s3d_regs (
     output logic [31:0] rd_data,
     // Engine.
     input  wire engine_busy,
+    input  wire regs_hold,             // register writes wait
     input  wire engine_data_ready,     // the running command takes image data
     output logic launch,
     output logic data_valid,
@@ -113,6 +116,7 @@ module virge_s3d_regs (
     function automatic logic [31:0] tri_mask(input logic [9:0] off);
         case (off)
             10'h104, 10'h108: return 32'h000F_FFFF;
+            10'h178: return 32'h0000_07FF;
             10'h17C: return 32'h87FF_07FF;
             default: return 32'hFFFF_FFFF;
         endcase
@@ -125,21 +129,25 @@ module virge_s3d_regs (
     wire head_image = !fifo_empty && fifo_head.image;
     wire head_register = !fifo_empty && !fifo_head.image;
     // A launch blocks the next write until the engine reports busy.
-    wire reg_write = head_register && !engine_busy && !launch;
+    wire reg_id_t wid = decode(fifo_head.reg_addr);
+    wire [9:0] woff = {fifo_head.reg_addr[9:2], 2'b00};
+    wire [31:0] cmd_next;
+    wire last_reg = wid == R_RDEST || wid == R_LYCNT || wid == R_PYCNT ||
+                    ((wid == R_L3D || wid == R_TRI) && woff == 10'h17C);
+    wire launches_2d = wid == R_CMD ? !cmd_next[0] && !cmd_next[31] : last_reg && r.cmd[0] && !r.cmd[31];
+    wire reg_write = head_register && !regs_hold && !(launches_2d && engine_busy) && !launch;
     assign fifo_pop = reg_write || (head_image && (!(engine_busy || launch) || engine_data_ready));
     assign data_valid = head_image && engine_busy && engine_data_ready;
     assign data = fifo_head.data;
     assign data_sel = fifo_head.sel;
 
-    wire reg_id_t wid = decode(fifo_head.reg_addr);
-    wire [9:0] woff = {fifo_head.reg_addr[9:2], 2'b00};
     function automatic logic [31:0] merge(input logic [31:0] old, input logic [31:0] mask);
         return merge32(old, fifo_head.data, fifo_head.sel) & mask;
     endfunction
 
     s3d_regs_t r;
 
-    wire [31:0] cmd_next = merge(r.cmd, 32'hFFFF_FFFF);
+    assign cmd_next = merge(r.cmd, 32'hFFFF_FFFF);
     always_ff @(posedge clk) begin
         launch <= 1'b0;
         if (reset) begin

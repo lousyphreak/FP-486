@@ -5,6 +5,7 @@
 #   make -C rtl/video/virge mutate    break the RTL on purpose; the tests must notice
 #   make -C rtl/video/virge synth     Vivado out-of-context run, XC7K325T at 100 MHz
 #   make -C rtl/video/virge ref-selftest   VGA modes set up and rendered by the reference alone
+#   make -C rtl/video/virge s3d-xcheck     the 3D databook model against 86Box's 3D renderer
 #
 # The reference is 86Box's vid_s3_virge.c with its generic SVGA core
 # (vid_svga.c, vid_svga_render.c; GPL-2.0-or-later) and the headers they
@@ -16,7 +17,7 @@ VERILATOR ?= verilator
 VIVADO ?= $(firstword $(wildcard $(HOME)/AMD/*/Vivado/bin/vivado) vivado)
 BUILD := build
 RTL := virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_miu.sv virge_cpu_port.sv virge_regs.sv virge_status.sv \
-       virge_s3d_regs.sv virge_s2d.sv virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv
+       virge_s3d_regs.sv virge_s2d.sv virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d.sv virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv
 
 REF_COMMIT := ac8929f0f8e26900dc648be4c6ad8660130931d2
 REF_URL := https://raw.githubusercontent.com/86Box/86Box/$(REF_COMMIT)
@@ -32,9 +33,9 @@ TB := $(BUILD)/tb/Vvirge_tb
 TB_JOBS ?= $(shell nproc)
 TB_SEEDS ?= 1 2 3 4
 TB_LATENCIES ?= fast typical slow
-TB_TESTS ?= regs mapping status s3d memory rom vga display blit perf
+TB_TESTS ?= regs mapping status s3d memory rom vga display blit perf tri perf3d
 
-.PHONY: test lint mutate synth reference ref-selftest clean
+.PHONY: test lint mutate synth reference ref-selftest s3d-xcheck clean
 
 test: $(TB)
 	{ for t in $(TB_TESTS); do for s in $(TB_SEEDS); do for l in $(TB_LATENCIES); do \
@@ -58,13 +59,16 @@ $(REF_SOURCE): sim/reference.sha256 sim/virge_reference_patch.py
 	python3 sim/virge_reference_patch.py $(REF_DIR)/86box/src/video/vid_s3_virge.c $@
 
 # The SVGA core sources are fetched with the rest by the $(REF_SOURCE) rule.
-$(BUILD)/ref/libvirgeref.a: $(REF_SOURCE) sim/virge_ref_env.c sim/virge_ref.h
+$(BUILD)/ref/libvirgeref.a: $(REF_SOURCE) sim/virge_ref_env.c sim/virge_ref.h sim/virge_s3d_model.c \
+                           sim/virge_s3d_model.h
 	mkdir -p $(@D)
 	$(CC) $(REF_CFLAGS) -c $(REF_SOURCE) -o $(@D)/vid_s3_virge.o
 	for f in $(REF_SVGA); do \
 	    $(CC) $(REF_CFLAGS) -c $$f -o $(@D)/$$(basename $$f .c).o || exit 1; done
 	$(CC) $(REF_CFLAGS) -Wall -Wextra -c sim/virge_ref_env.c -o $(@D)/virge_ref_env.o
-	ar rcs $@ $(@D)/vid_s3_virge.o $(@D)/vid_svga.o $(@D)/vid_svga_render.o $(@D)/virge_ref_env.o
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -c sim/virge_s3d_model.c -o $(@D)/virge_s3d_model.o
+	ar rcs $@ $(@D)/vid_s3_virge.o $(@D)/vid_svga.o $(@D)/vid_svga_render.o $(@D)/virge_ref_env.o \
+	    $(@D)/virge_s3d_model.o
 
 # VGA modes set up through the virge_ref.h API and rendered by the reference
 # alone; the frames are written to $(BUILD)/ref/*.ppm.
@@ -73,6 +77,15 @@ ref-selftest: $(REF_SELFTEST)
 
 $(REF_SELFTEST): sim/virge_ref_selftest.c sim/virge_ref.h $(BUILD)/ref/libvirgeref.a
 	$(CC) -O2 -std=gnu11 -Wall -Wextra -Isim sim/virge_ref_selftest.c $(BUILD)/ref/libvirgeref.a -lm -o $@
+
+# 3D triangles drawn by the databook model and by 86Box's renderer, on what
+# the two should draw alike (see the file).
+S3D_XCHECK := $(BUILD)/ref/virge_s3d_xcheck
+s3d-xcheck: $(S3D_XCHECK)
+	$(S3D_XCHECK) bios 3000 1
+
+$(S3D_XCHECK): sim/virge_s3d_xcheck.c sim/virge_ref.h sim/virge_s3d_model.h $(BUILD)/ref/libvirgeref.a
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -Isim sim/virge_s3d_xcheck.c $(BUILD)/ref/libvirgeref.a -lm -o $@
 
 $(TB): $(RTL) sim/virge_tb.cpp sim/virge_ref.h $(BUILD)/ref/libvirgeref.a
 	mkdir -p $(@D)

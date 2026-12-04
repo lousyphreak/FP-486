@@ -22,7 +22,7 @@ Phases 1 to 3 are built and tested:
 | Block | Status |
 |---|---|
 | S3d 2D unit (BitBLT, rectangle fill, line, polygon, image transfer) | Built (phase 3) |
-| S3d 3D unit (lines, triangles, texturing, Z, MUX buffering, fog, alpha) | To build (phase 4); the register file exists |
+| S3d 3D unit (lines, triangles, texturing, Z, MUX buffering, fog, alpha) | Phase 4, in progress: 3D lines and Gouraud triangles with Z, MUX buffering, alpha blending and clipping at 8/16/24 bpp are built, with the Z and destination caches. Texturing, perspective and fog are next |
 | S3 extended registers (CR2D–CR6F, CR81–CR91, SR08–SR1C), PCI configuration, MMIO map | Built (phase 1) |
 | Interrupts: vertical retrace, S3d engine and FIFO conditions (MM8504), PCI INTA | Built (phase 1); S3d done comes from the 2D unit (phase 3), the 3D unit adds its own |
 | Primary stream of the Streams Processor (needed for 32 bpp, and used by drivers for 16 and 24 bpp) | Built (phase 2) |
@@ -148,7 +148,7 @@ The core is built around that. Every unit is a deep pipeline that issues its mem
 | Primary stream | Longest runs: prefetch up to 16 lines ahead of the scanout. The FIFO's low-water mark raises it to high priority (the databook's threshold scheme). Stops at the end of the visible line. | – |
 | CPU linear/VGA | One line per miss. When reads are sequential (e.g. `REP MOVSD` from video memory), the next line is read ahead, up to a short run. | Write-combining buffer of whole lines with byte enables; flushed when the CPU leaves the line, on an idle timeout, and before any read on another path. |
 | 2D unit | Source and destination are read per span in runs of the span's width. The destination is read only if the ROP uses D. Mono patterns and image transfer data need no memory reads. | Span results go out as whole lines with byte enables. |
-| 3D Z and colour | The edge walker knows each span's start and end before its pixels exist. It issues the Z run (unless compare is always or never) and the destination colour run (only for alpha blend or MUX buffering) at span start, so the data arrives as the pixels do. | Z and colour are combined per span and written as lines with byte enables. Z writes are skipped when Z update is off. |
+| 3D Z and colour | The edge walker knows each span's start and end before its pixels exist. The span's Z lines (unless compare is always or never) and destination lines (only for alpha blending) are looked up in two 16 KiB line caches at span start, and the misses are read as runs, so the data arrives as the pixels do. Lines a span only writes take a cache set without being read. | Z and colour collect into whole lines with byte enables; the finished lines go to memory and into the caches. Z writes are skipped when Z update is off. |
 | 3D texture | Texture layout is fixed by software (row-major per mip level), so a cache line is 16 bytes of one texel row. The cache is non-blocking: misses go into a queue with several fills outstanding, and pixels replay in order. Bilinear quads touch two rows, so a miss fetches both rows' lines together. A miss moving along +U may fetch the next line too, clamped to the texture's row width. | – |
 
 These numbers are starting points. Run lengths, FIFO depths and cache size are parameters, chosen from the over-fetch and stall counters on real traces before synthesis fixes them.
@@ -321,6 +321,9 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | `virge_regs.sv` | SR08–SR1F, CR19–CR9F with the unlock keys, PCI configuration, streams, MPC (MM8200–MM8224) and LPB registers |
 | `virge_status.sv` | MM8504 status and interrupt enables, MM850C, the DMA registers, INTA# |
 | `virge_s3d_regs.sv` | The S3d register file (A000–B57C) and colour pattern RAM, autoexecute launch, the hand-off to the engine |
+| `virge_s3d.sv` | The 3D unit: edge and line walker, span fetch through the Z and destination caches, front end (pixel stepping, Z test, MUX buffering), back end (alpha blending, destination formats), command slots |
+| `virge_s3d_tags.sv` | Tags of one 3D line cache: in-order lookups, sets held by the spans still in flight, fill runs |
+| `virge_s3d_comb.sv` | One 3D line combiner (Z or colour): two lines being collected, a queue of finished lines for the MIU and the cache |
 | `virge_s2d.sv` | The 2D unit: span walker, span fetch with read-after-write check, line buffers, image data unpacker, pixel pipeline (ROP, clip, transparency, line masks), line write combining |
 | `virge_fifo.sv` | First-word-fall-through FIFO |
 | `virge_cpu_port.sv` | The CPU's linear path: write-combining line, a one-line read buffer kept coherent with the CPU's writes and invalidated by other clients' writes |
@@ -330,6 +333,8 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | `virge_display.sv` | Display: format decode, row fetch through the MIU into two row buffers, font mirror, 5-stage pixel pipeline (text, planar, CGA, 8/15/16/24/32 bpp, primary stream), DAC, HDMI viewport scaling (from `rtl/video/vga_scanout.sv`) |
 | `virge_cdc.sv` | Two-flop synchroniser and four-phase handshake between the core and pixel clocks |
 | `sim/virge_tb.cpp` | Verilator testbench, the DDR3 model and the databook models; its header lists every deviation from 86Box |
+| `sim/virge_s3d_model.c`, `sim/virge_s3d_model.h` | The databook model of the 3D unit, the specification the RTL is tested against; its header lists every deviation from 86Box |
+| `sim/virge_s3d_xcheck.c` | Cross-check of the 3D model against 86Box's renderer on what both should draw alike (`make s3d-xcheck`) |
 | `sim/virge_ref_env.c`, `sim/virge_ref.h` | The stub environment 86Box's ViRGE runs in |
 | `sim/virge_reference_patch.py`, `sim/reference.sha256` | Patches and checksums for the pinned 86Box sources |
 | `sim/virge_mutate.py` | Mutation tests |
@@ -383,11 +388,34 @@ The 2D unit follows databook 19.3; [2D unit](#2d-unit) has the details. The refe
 - Rows that run past the end of video memory (86Box does not wrap a 24 bpp pixel there).
 - Byte and word image writes, and the alternate image port at D000–EFFF, which 86Box does not decode.
 
+### Behaviour decided in phase 4
+
+**The model.** `sim/virge_s3d_model.c` is the 3D specification, written from the databook in the shape of the hardware: a walker producing one run of pixels per scan line, then each pixel through Z, texture, generation, lighting, fog and blending (figure 15-7). Structure and arithmetic follow 86Box's `tri()`, which has run a lot of real software, except where the databook says otherwise or 86Box leaves something out. The full list is at the top of the model. The points the built part depends on:
+- Z is S16.15 in the start and both deltas, and the 16-bit Z is the integer part, 0 when negative (86Box doubles the start only).
+- ZB COMP 000b with normal Z buffering disables Z buffering: no Z read or write, every pixel drawn (86Box draws nothing).
+- MUX buffering (15.4.7) is built: the Z word is the destination's 16-bit word, bit 15 marking a Z value. 86Box treats it as no Z buffering.
+- 8 bpp destinations take the blue channel (86Box draws nothing). A reserved destination format or command draws nothing.
+- 3D lines walk like 2D lines, with colour, alpha and Z stepped once per pixel walked, the way Mesa's s3v driver computes the deltas.
+- The sub-pixel prestep and clipping offset are exact products in 64 bits, kept to 32 (86Box wraps at 32 bits first). Colour starts are S8.7, sign extended.
+- `make s3d-xcheck` draws random set-up triangles in the model and in 86Box's renderer, on everything both should draw alike, and they must match.
+
+**Pipelining.** The 3D unit runs like the 2D unit: a walker producing spans, a fetch stage, a front end (stepping, Z) and a back end (colour, blending), one pixel per clock without a gap between spans. What the later stages need of a command is captured at launch into one of four slots, so the next commands are set up and walked while earlier ones still draw. Small triangles are bound by the walker's set-up and by memory latency rather than by pixels, so this overlap is what makes meshes fast.
+
+**Z and destination caches.** Meshes and overlapping triangles touch the same lines again and again: the edge shared by two triangles, the next scan line of the same triangle, a blend over what was just drawn. Each kind gets a line cache:
+- 1024 sets of one 16-byte line (16 KiB of block RAM each), direct mapped. The set is `line[9:0] + line[17:10] * 108`. The even multiplier keeps the destination's even/odd line banks apart, 769 consecutive lines never collide, and power-of-two strides (a vertical line through a 2048-byte Z buffer) spread over the sets instead of hitting one.
+- Lookups run in span order, one line per clock in each cache. A set is held by the last span that used it until that span has drawn (sequence numbers, retired as the front and back ends finish a span), so a miss never evicts a line a pixel still needs. A span that only writes a line takes the set without reading it, and a later blend reads it after the writes land.
+- Misses are read in runs of up to 16 lines that never cross a 2 KiB DDR3 row, the older of the two caches' runs first. A span starts drawing once all its fills are in.
+- Finished Z and colour lines go to memory and into the cache together. Pixel reads take the newest bytes: the cache line, the line written in the previous clock, the line being written, and the combiner's lines in progress. A pixel whose Z word or destination bytes the pixel before it is still writing waits a few clocks.
+- A miss waits while a write to its set is still queued for memory, so a fill never brings in a line older than what the cache had. Z reads that the colour path has written (MUX buffering puts Z in the destination) and blend reads that the Z path has written are checked across the caches; a span waits for such a write, and a line read in one cache flushes the other's copy.
+- Both caches clear when the unit drains, so a 2D command (which runs only while the 3D unit is idle) never leaves a stale line behind, and whenever the CPU writes memory. The caches hold nothing the CPU could miss: every line they have is also on its way to memory.
+
+Two timing ideas come from [zSST](https://github.com/nand2mario/zSST), an FPGA Voodoo: a register at the span FIFO's head, so the hazard checks never start from FIFO RAM, and counting fills per cache instead of tagging each request.
+
 ### Tests
 
 ```
-make -C rtl/video/virge test      # 10 tests x 4 seeds x 3 DDR3 latency modes
-make -C rtl/video/virge mutate    # break the RTL 149 ways; every one must be caught
+make -C rtl/video/virge test      # 12 tests x 4 seeds x 3 DDR3 latency modes
+make -C rtl/video/virge mutate    # break the RTL 209 ways; every one must be caught
 make -C rtl/video/virge synth     # Vivado out-of-context, XC7K325T at 100 and 74.25 MHz
 make -C rtl/video/virge lint
 ```
@@ -405,6 +433,8 @@ make -C rtl/video/virge lint
 | `rom` | The expansion ROM through the PCI ROM BAR: the image compared with 86Box, the mirrored upper half, the enable bit. |
 | `vga` | 20,000 random steps on the VGA ports and the VGA aperture against 86Box: every write mode, ALU function, rotation, set/reset, bit mask and read mode in chain 4 and planar, all four windows, the CPU bank (CR31, CR35, CR51, CR6A), enhanced mapping, the CR11/CR33/CR35 locks, DAC and monitor sense, latches (GRF8h–FBh), then all of video memory. Then odd/even at B8000h, comparing reads. 3C3h is checked on the core alone. |
 | `perf` | Times fixed commands at 8/16/24 bpp from launch to idle and prints pixels per clock: fills, copies (640×480, rows as wide as the stride allows so the line buffers fill, a 16-pixel column, 64 small copies), lines (steep, shallow, a 3500-pixel scan line, and with a ROP that reads the destination), a polygon and image transfers. Every result is checked against 86Box. |
+| `tri` | 300 random 3D commands against the databook model: triangles set up from vertices as a driver does, raw register values (any edges and attributes), and 3D lines, with every Z mode and compare, Z update, MUX buffering, alpha blending, 8/16/24 bpp (and reserved formats), clipping and autoexecute. Up to four commands queue behind each other. Bursts of commands on one spot in the same buffers make each command read what the ones before it wrote: small triangles, triangles a few pixels wide, polylines (each 3D line starting on the pixel where the one before ended), and at 16 bpp MUX buffering's Z and draw passes taking turns, with blending. A burst mostly keeps one Z and blend state and writes only the registers that change, as a driver drawing a mesh does, so its commands follow each other closely. Within a burst, 2D rectangle fills clear parts of the Z buffer or the destination, queued behind the 3D commands. All of video memory is compared whenever the engine goes idle. Races the caches guard against rarely change what memory ends up holding, so the test also checks them where they happen: every Z word and destination pixel the unit reads must hold what the pixels before it, in drawing order, wrote there; every cache lookup must decide on the set's current entry; and no span may be taken while one of its Z reads meets a colour write still on its way (from an earlier span, or held or queued in the combiner), or a blend read meets a Z write. It counts the cache cases it met: pixels waiting for the one before, bytes forwarded from the combiners, sets in use, fills waiting for a queued write, write-only lines read later, cross-cache clears and spans waiting for the other cache's writes. |
+| `perf3d` | Times fixed 3D commands at 8/16/24 bpp from the first register write to idle: large triangles with each Z and blend mode, 256 triangles of 8×8 and 64 of 32×32, meshes of 8×8 and 16×16 quads, lines (steep, diagonal, shallow, 64 short ones), and register set-up alone. It prints pixels and triangles per clock, where the unit's clocks went (drawing, held back, waiting for reads, sets, the walker) and the cache hit rates. Every result is checked against the model. |
 | `display` | 25 pictures compared pixel by pixel with 86Box's renderer through the 1280×720 viewport: text with cursor and blink in both phases, planar 640×480 and 320×200, split screen with start address and byte and pixel panning, rows wrapping at 256 KiB, CGA, VGA 256-colour with a DAC mask, enhanced 8/15/16/24/32 bpp up to 1600×1200, double scan, start address from CR69 and from CR31/CR51, CR43 bit 7, and the primary stream in every format with both frame buffers. The display must never run out of data. |
 
 The DDR3 model stalls at random, takes the bus away in another master's 16-line turns, and has a latency of up to 400 clocks in the slow mode. Results must be identical in all three modes.
@@ -429,3 +459,22 @@ Phase 1 results (2026-12-03, Vivado 2026.2):
 - Out of context on the XC7K325T at 100 MHz, routed: WNS +1.72 ns, WHS +0.05 ns.
 - Size: 5,372 LUTs, 8,335 flip-flops, no block RAM or DSP.
 - Most of the flip-flops are register storage: the S3d register file with its pattern RAM, and the streams, LPB and DMA registers. Moving the pattern RAM and LPB into distributed RAM is an option if space gets tight.
+
+Phase 4 so far (2026-12-04, Vivado 2026.2): 3D lines and Gouraud triangles with Z, MUX buffering and blending, four commands in flight, and the Z and destination caches.
+- All 144 test runs pass (12 tests × 4 seeds × 3 latencies), and all 209 mutations are caught (`make mutate`, 24 at a time). Each `tri` run checks 300,000 to 650,000 cache reads against the scoreboard.
+- Out of context on the XC7K325T, routed: WNS +0.39 ns at 100 MHz and +0.39 ns at 74.25 MHz, WHS +0.04 ns. The worst 100 MHz path runs from the walker's X products to the span's destination address.
+- Size: 26,984 LUTs, 22,000 flip-flops, 36 RAMB36 and 8 RAMB18, 18 DSPs. The 3D unit is 11,353 LUTs, 8,685 flip-flops, 8 RAMB36 (the cache data), 6 RAMB18 (the tags) and 14 DSPs; each cache's tags and runs are about 1,650 LUTs and 1,200 flip-flops, mostly the 1024 valid bits.
+- `perf3d`, clocks per triangle at 16 bpp (typical DDR3 latency), without and with the caches:
+
+| Case | Without | With |
+|---|---|---|
+| 256 triangles 8×8, Z | 108.5 | 49.0 |
+| Mesh of 8×8 quads, Z | 105.1 | 46.5 |
+| Mesh of 16×16 quads, Z | 198.5 | 138.9 |
+| Mesh of 16×16 quads, Z and blending | 219.5 | 144.8 |
+| 64 triangles 32×32, Z | 609.0 | 550.6 |
+| 64 lines of 16 pixels, Z | 109.2 | 76.5 |
+| 400×300 triangle, Z and blending | 63,903 | 64,152 |
+| Vertical line of 480 pixels, Z | 2,142 | 2,319 |
+
+Z hit rates in the meshes are 46-62%. A large triangle runs at its old speed, about a pixel per clock. A vertical Z line touches a new line with every pixel, so the caches cannot help it; it is about 8% slower, from the lookup in front of each fill. Register set-up alone takes 17 clocks per triangle.
