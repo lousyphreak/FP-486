@@ -46,6 +46,16 @@ package virge_pkg;
         logic [31:0] data;
     } s3d_write_t;
 
+    // The hardware graphics cursor (databook 15.5, CR45-CR4F, CR55 bit 4).
+    typedef struct packed {
+        logic        enable;                // CR45 bit 0
+        logic        x11;                   // CR55 bit 4: X11 rather than MS-Windows
+        logic [10:0] x, y;                  // CR46-CR49, registered by the write to CR48
+        logic [5:0]  xoff, yoff;            // CR4E, CR4F
+        logic [11:0] base;                  // CR4C-CR4D: the pattern's 1 KiB segment
+        logic [23:0] fg, bg;                // the CR4A and CR4B stacks
+    } hwc_config_t;
+
     // Extended register state that drives the rest of the core. Raw register
     // bytes keep their databook names; aliased fields are combined here.
     typedef struct packed {
@@ -62,6 +72,7 @@ package virge_pkg;
         logic [31:0] miu_control;           // MM8204
         logic [31:0] streams_timeout;       // MM8208
         logic [31:0] misc_timeout;          // MM820C
+        hwc_config_t hwc;
     } ext_config_t;
 
     // VGA graphics controller settings for CPU accesses (virge_vga_mem).
@@ -115,6 +126,7 @@ package virge_pkg;
         logic [3:0]  color_select, plane_enable;
         logic [7:0]  dac_mask;
         logic [95:0] attribute_palette;
+        hwc_config_t hwc;                  // enable only in the enhanced modes
     } display_config_t;
 
     // S3d engine registers (databook 19), documented bits only. Packed

@@ -23,6 +23,13 @@
 //
 // Text mode glyphs come from a mirror of plane 2 of the first 256 KiB,
 // written from every line write the MIU issues.
+//
+// The hardware graphics cursor (databook 15.5) shows in the enhanced modes
+// and over the primary stream. Its settings are taken once a frame, at the
+// start of vertical blanking, and the rows of its pattern the frame will
+// show (one 16-byte line each) are read then into a cursor RAM. Each pixel
+// takes its AND and XOR bits from there: the cursor's colours replace the
+// pixel before the DAC, and an inverted pixel is inverted after it.
 module virge_display #(
     // A row fetch still running this many clocks after it was asked for
     // raises the stream client to high priority (databook 7.5).
@@ -173,6 +180,8 @@ module virge_display #(
         d.dac_mask = vga.dac_mask;
         for (int entry = 0; entry < 16; entry++)
             d.attribute_palette[entry*6 +: 6] = vga.attr[entry][5:0];
+        d.hwc = cfg.hwc;
+        d.hwc.enable = cfg.hwc.enable && d.format >= FMT_P8;
         current <= d;
     end
 
@@ -292,8 +301,16 @@ module virge_display #(
     wire pixel_start = render_x == view_left;
 
     logic line_send;
-    logic [28:0] line_command;
+    logic [29:0] line_command;          // {cursor, bank, wrap, first line, lines}
     logic [1:0] valid_banks;
+    // The cursor of the frame being shown, and the rows of its pattern read:
+    // from row CR4F on, as many as fit above the bottom of the picture.
+    hwc_config_t hwc;
+    logic hwc_want, hwc_ready;
+    logic [6:0] hwc_rows;
+    wire [11:0] hwc_below = {1'b0, received.height} - {1'b0, received.hwc.y};
+    wire [6:0] hwc_left = 7'd64 - {1'b0, received.hwc.yoff};
+    wire [6:0] hwc_need = hwc_below < 12'(hwc_left) ? hwc_below[6:0] : hwc_left;
     logic [21:0] bank_start [2];
     logic underrun_pixel;
     wire line_ack;
@@ -301,6 +318,10 @@ module virge_display #(
     always_ff @(posedge pixel_clk) begin
         if (pixel_reset) begin
             display <= '0;
+            hwc <= '0;
+            hwc_want <= 1'b0;
+            hwc_ready <= 1'b0;
+            hwc_rows <= '0;
             next_row <= '0;
             row <= '0;
             valid_banks <= '0;
@@ -308,8 +329,21 @@ module virge_display #(
             underrun_pixel <= 1'b0;
         end else begin
             if (line_ack && line_send) begin
-                valid_banks[line_command[28]] <= 1'b1;
+                if (!line_command[29]) valid_banks[line_command[28]] <= 1'b1;
                 line_send <= 1'b0;
+            end
+            // The cursor for the next frame, read while nothing else is.
+            if (cx == 0 && cy == 720) begin
+                hwc <= received.hwc;
+                hwc_ready <= 1'b0;
+                hwc_want <= received.enabled && received.hwc.enable && received.hwc.y < received.height &&
+                            12'(received.hwc.x) < received.width;
+                hwc_rows <= hwc_need;
+            end else if (hwc_want && !line_ack && !line_send && cy >= 720 && cy < 740) begin
+                line_command <= {1'b1, 1'b0, 1'b0, hwc.base, hwc.yoff, 9'(hwc_rows)};
+                line_send <= 1'b1;
+                hwc_want <= 1'b0;
+                hwc_ready <= 1'b1;
             end
             if (cx == 11'(HDMI_LINE - LOOKAHEAD - 1))
                 row <= next_row;
@@ -322,7 +356,7 @@ module virge_display #(
                     next_row <= advancing;
                     if (!line_ack && !line_send && display.enabled && row_has_pixels &&
                         (!valid_banks[advancing.bank] || bank_start[advancing.bank] != fetch_start)) begin
-                        line_command <= {advancing.bank, display.wrap256k, fetch_start[21:4], fetch_lines};
+                        line_command <= {1'b0, advancing.bank, display.wrap256k, fetch_start[21:4], fetch_lines};
                         bank_start[advancing.bank] <= fetch_start;
                         valid_banks[advancing.bank] <= 1'b0;
                         line_send <= 1'b1;
@@ -336,15 +370,15 @@ module virge_display #(
     virge_cdc_single underrun_crossing (.src_in(underrun_pixel), .dest_clk(clk), .dest_out(underrun));
 
     // ================================================== row fetch (clk)
-    wire fetch_bank, fetch_wrap, request_received;
+    wire fetch_cursor, fetch_bank, fetch_wrap, request_received;
     line_t first_line;
     wire [8:0] line_count;
     logic loaded;
     logic [8:0] issued, returned;
     logic [10:0] waiting;
-    virge_cdc_handshake #(.WIDTH(29), .EXT_ACK(1'b1)) line_crossing (
+    virge_cdc_handshake #(.WIDTH(30), .EXT_ACK(1'b1)) line_crossing (
         .src_clk(pixel_clk), .src_in(line_command), .src_send(line_send), .src_rcv(line_ack),
-        .dest_clk(clk), .dest_out({fetch_bank, fetch_wrap, first_line, line_count}),
+        .dest_clk(clk), .dest_out({fetch_cursor, fetch_bank, fetch_wrap, first_line, line_count}),
         .dest_req(request_received), .dest_ack(loaded)
     );
 
@@ -367,10 +401,15 @@ module virge_display #(
     (* ram_style = "block" *) logic [127:0] even_lines [512];
     (* ram_style = "block" *) logic [127:0] odd_lines [512];
     always_ff @(posedge clk)
-        if (rsp_valid) begin
+        if (rsp_valid && !fetch_cursor) begin
             if (returned[0]) odd_lines[{fetch_bank, returned[8:1]}] <= rsp_data;
             else even_lines[{fetch_bank, returned[8:1]}] <= rsp_data;
         end
+    // The cursor pattern by row: the AND and XOR words of 16 pixels in each
+    // doubleword, high byte first. Written in vertical blanking only.
+    (* ram_style = "distributed" *) logic [127:0] hwc_lines [64];
+    always_ff @(posedge clk)
+        if (rsp_valid && fetch_cursor) hwc_lines[first_line[5:0] + returned[5:0]] <= rsp_data;
     always_ff @(posedge clk) begin
         if (reset || !request_received) begin
             issued <= '0;
@@ -424,6 +463,7 @@ module virge_display #(
     wire [1:0] init_steps = steps(init_steps_sum, view_width);
 
     logic [11:0] fraction;
+    logic [11:0] source_x;              // the next pixel's source column
     logic [9:0] column;
     logic [4:0] column_dot;
     logic [12:0] packed_offset;
@@ -447,11 +487,13 @@ module virge_display #(
             fraction <= display.width - (init_steps == 2'd0 ? 12'd0 :
                                          init_steps == 2'd1 ? view_width : {view_width[10:0], 1'b0});
             packed_offset <= init_packed;
+            source_x <= 12'(init_steps);
             {column, column_dot} <= init_legacy;
         end else if (render_x > view_left && render_x < view_end) begin
             fraction <= horizontal_sum - (advance == 2'd0 ? 12'd0 :
                                           advance == 2'd1 ? view_width : {view_width[10:0], 1'b0});
             packed_offset <= packed_offset + 13'(advance) * 13'(pixel_bytes);
+            source_x <= source_x + 12'(advance);
             {column, column_dot} <= next_legacy;
         end
     end
@@ -468,6 +510,20 @@ module virge_display #(
     logic odd_first_q;
     logic [4:0] dot_q, row_scan_q;
     logic cursor_q;
+    // The hardware cursor: the pattern column and row this pixel shows.
+    wire [11:0] pixel_x = pixel_start ? 12'd0 : source_x;
+    // (Left of or above the cursor, the differences wrap past 2047.)
+    wire [11:0] hwc_dx = pixel_x - 12'(hwc.x);
+    wire [11:0] hwc_dy = 12'(row.y) - 12'(hwc.y);
+    wire hwc_in = hwc.enable && hwc_ready && hwc_dx < 12'd64 - 12'(hwc.xoff) && hwc_dy < 12'd64 - 12'(hwc.yoff);
+    logic [127:0] hwc_q;
+    logic [5:0] hwc_col_q;
+    logic hwc_in_q;
+    always_ff @(posedge pixel_clk) begin
+        hwc_q <= hwc_lines[hwc_dy[5:0] + hwc.yoff];
+        hwc_col_q <= hwc_dx[5:0] + hwc.xoff;
+        hwc_in_q <= hwc_in;
+    end
     always_ff @(posedge pixel_clk) begin
         even_q <= even_lines[{row.bank, even_index[8:1]}];
         odd_q <= odd_lines[{row.bank, buffer_line[8:1]}];
@@ -485,6 +541,12 @@ module virge_display #(
     logic [31:0] planes;
     logic [4:0] dot_r, row_scan_r;
     logic cursor_r;
+    logic hwc_and, hwc_xor, hwc_in_r;
+    always_ff @(posedge pixel_clk) begin
+        hwc_and <= hwc_q[{hwc_col_q[5:4], 1'b0, hwc_col_q[3], ~hwc_col_q[2:0]}];
+        hwc_xor <= hwc_q[{hwc_col_q[5:4], 1'b1, hwc_col_q[3], ~hwc_col_q[2:0]}];
+        hwc_in_r <= hwc_in_q;
+    end
     always_ff @(posedge pixel_clk) begin
         planes <= 32'(window >> {byte_q, 3'b000});
         dot_r <= dot_q;
@@ -499,6 +561,7 @@ module virge_display #(
     logic [1:0] glyph_lane;
     logic [7:0] attr_q, index_q;
     logic [23:0] direct_q, direct_rgb;
+    logic invert_rgb;
     logic [4:0] glyph_dot;
     logic line_graphic, cursor_d;
     logic [4:0] blink_frames;
@@ -507,7 +570,15 @@ module virge_display #(
     wire [3:0] planar_color = {planes[{2'd3, bit_in_plane}], planes[{2'd2, bit_in_plane}],
                                planes[{2'd1, bit_in_plane}], planes[{2'd0, bit_in_plane}]};
     wire [7:0] cga_byte = (!display.cga_1bpp && dot_r[2]) ? planes[15:8] : planes[7:0];
+    // MS-Windows: AND 0 shows a cursor colour, AND and XOR 1 the inverted
+    // pixel. X11: AND 1 shows a cursor colour.
+    wire hwc_paint = hwc_in_r && (hwc.x11 ? hwc_and : !hwc_and);
+    wire hwc_invert = hwc_in_r && !hwc.x11 && hwc_and && hwc_xor;
+    wire [23:0] hwc_color = hwc_xor ? hwc.fg : hwc.bg;
+    wire [23:0] direct_in = hwc_paint ? hwc_color : planes[23:0];
+    logic invert_q;
     always_ff @(posedge pixel_clk) begin
+        invert_q <= hwc_invert;
         glyph_lane <= glyph_addr[1:0];
         cursor_d <= cursor_r;
         glyph_dot <= dot_r;
@@ -517,12 +588,12 @@ module virge_display #(
             FMT_CGA: index_q <= display.cga_1bpp ? {7'b0, cga_byte[~dot_r[2:0]]} :
                                                   {6'b0, cga_byte[{~dot_r[1:0], 1'b0} +: 2]};
             FMT_PLANAR, FMT_TEXT: index_q <= {4'b0, planar_color};
-            default: index_q <= planes[7:0];
+            default: index_q <= hwc_paint ? hwc_color[7:0] : planes[7:0];
         endcase
         case (display.format)
-            FMT_P15: direct_q <= {expand5(planes[14:10]), expand5(planes[9:5]), expand5(planes[4:0])};
-            FMT_P16: direct_q <= {expand5(planes[15:11]), expand6(planes[10:5]), expand5(planes[4:0])};
-            default: direct_q <= planes[23:0];
+            FMT_P15: direct_q <= {expand5(direct_in[14:10]), expand5(direct_in[9:5]), expand5(direct_in[4:0])};
+            FMT_P16: direct_q <= {expand5(direct_in[15:11]), expand6(direct_in[10:5]), expand5(direct_in[4:0])};
+            default: direct_q <= direct_in;
         endcase
     end
 
@@ -544,6 +615,7 @@ module virge_display #(
          mapped_color[3:0]});
     always_ff @(posedge pixel_clk) begin
         direct_rgb <= direct_q;
+        invert_rgb <= invert_q;
         if (pixel_reset) begin
             visible <= '0;
             blink_frames <= '0;
@@ -558,5 +630,5 @@ module virge_display #(
     // Stage 4: out.
     wire [23:0] palette_rgb = {expand6(pixel_color[17:12]), expand6(pixel_color[11:6]),
                                expand6(pixel_color[5:0])};
-    assign rgb = visible[3] ? (direct_color ? direct_rgb : palette_rgb) : 24'b0;
+    assign rgb = visible[3] ? (direct_color ? direct_rgb : palette_rgb) ^ {24{invert_rgb}} : 24'b0;
 endmodule

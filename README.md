@@ -30,7 +30,7 @@ Phases 1 to 3 are built and tested:
 | Clock synthesizer (SR10–SR18), RAMDAC sense, DPMS, memory timing (CR68, MM8204) | Registers only: they store and read back what software writes |
 | Bus-master DMA (MM8580–MM85FF) | Not built: the CPU writes commands and data to the shared DDR3 directly. Registers documented below |
 | Secondary stream (video overlay: YUV/KRGB, scaling, colour and chroma key, blending) | Documented, not built now |
-| Hardware cursor (64×64, Windows and X11 modes) | Documented, not built now. Windows drivers draw the mouse pointer with it, so it is the first candidate to add |
+| Hardware cursor (64×64, MS-Windows and X11 modes, CR45–CR4F, CR55 bit 4) | Built: in the enhanced modes and over the primary stream, its pattern read once a frame |
 | DDC/I²C serial port (MMFF20), local peripheral bus / Scenic Highway (MMFF00–MMFF5C) | Documented, not built now |
 | Big-endian apertures (upper 32 MiB of BAR0, CR53/CR54/CR61 byte swapping) | Documented, not built now |
 
@@ -78,10 +78,10 @@ host port (PCI target semantics: config, I/O, memory, expansion ROM)
        ├─ command FIFO 8×64 ── VGA/extended registers, linear-address writes
        └─ S3d FIFO 16×40 ───── S3d registers, image transfer data
   MIU / memory port controller (MM8200–MM8224)
-       clients: primary stream, CPU, S3d engine (and later secondary stream, cursor)
+       clients: primary stream (with the cursor pattern), CPU, S3d engine (and later secondary stream)
        backend: 128-bit line port to DDR3 (board) or memory model (standalone)
   VGA: registers, DAC and CRTC timing (copied from rtl/video), graphics controller on the CPU path
-  display: row fetch through the MIU into two row buffers, pixel formatter, RAMDAC modes, primary stream
+  display: row fetch through the MIU into two row buffers, pixel formatter, RAMDAC modes, primary stream, hardware cursor
   S3d engine: register file with autoexecute, 2D unit, 3D unit, status and interrupts (MM8504)
   register-only blocks: clock synthesizer, DPMS, memory timing, DMA, LPB/DDC
 ```
@@ -119,7 +119,7 @@ The board's VGA core (`vga_registers.sv`, `vga_memory.sv`, `vga_scanout.sv`) alr
 
 ### Memory port controller
 
-Clients and their priority follow databook 7.5. The built clients are primary stream high, CPU, S3d engine and primary stream low. The other slots (refresh, secondary stream, cursor, LPB, DMA) stay in the order, unused. The high/low threshold and timeout fields (MM8200–MM8224) are registers that drive the arbiter, with values the DDR3 backend can honour.
+Clients and their priority follow databook 7.5. The built clients are primary stream high, CPU, S3d engine and primary stream low. The other slots (refresh, secondary stream, cursor, LPB, DMA) stay in the order, unused: the cursor's pattern comes in through the primary stream's client, in vertical blanking. The high/low threshold and timeout fields (MM8200–MM8224) are registers that drive the arbiter, with values the DDR3 backend can honour.
 
 ### Memory access and pipelining
 
@@ -257,6 +257,7 @@ Steep lines write one line per pixel, so the memory model's stalls show; a line 
 - Rows follow the CRTC: start address (CR0C/CR0D, CR31/CR51 or CR69), offset (CR13, CR51 bits 5–4 or CR43 bit 2), maximum scan line, double scan, line compare with the split screen starting unpanned, byte and pixel panning, and CR32 bit 6 wrapping rows inside 256 KiB.
 - Each source row is fetched whole, once, as one run of lines through the MIU's stream client into one of two row buffers, while the previous row is shown. Runs never cross a 2 KiB DDR3 row. A fetch still running after 1024 clocks raises the stream to high priority (databook 7.5). The databook's 24×65 stream FIFO becomes these row buffers, since the HDMI line rate differs from the CRTC's.
 - Text glyphs come from a 64 KiB mirror of plane 2, written from every line write the MIU issues, so the pixel pipeline never waits on DDR3 for a glyph.
+- The hardware cursor (databook 15.5) is read once a frame. At the start of vertical blanking the display takes the cursor settings for the next frame. It then reads the pattern rows that frame will show, from row CR4F down to the bottom of the picture, as one run of 16-byte lines through the stream client into a 64-row cursor RAM. Each pixel takes its AND and XOR bits from there in step with the pixel pipeline, so the cursor never waits on DDR3 while the picture runs.
 
 ## Documented, not built now
 
@@ -272,11 +273,6 @@ These blocks keep their registers decoded so software sees sensible values. A la
   - Colour and chroma keys, and blend modes between the streams.
   - Window position and size, and double buffering.
   - DirectDraw overlays and video players use it.
-- **Hardware cursor, CR45–CR4F and CR55.**
-  - A 64×64 image in two planes (AND and XOR), at a 1 KiB-aligned start (CR4C, CR4D).
-  - Position in CR46–CR49 and hotspot offset in CR4E/CR4F.
-  - Foreground and background colour stacks in CR4A/CR4B, reset by reading CR45.
-  - Windows and X11 truth tables, selected by CR55 bit 4.
 - **DDC/I²C, MMFF20.** Open-drain clock and data bits for the monitor's EDID. The board's HDMI EDID could be routed here.
 - **Local peripheral bus, MMFF00–MMFF5C.** The Scenic Highway port for video capture and MPEG decoder chips, with its LPB FIFO (8×32). The board has none.
 - **Big-endian apertures.** The upper 32 MiB of BAR0 mirrors the map with byte swapping selected by CR53 bits 2–1 (linear aperture), CR54 (registers) and CR61 bits 6–5 (image writes).
@@ -318,7 +314,7 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 |---|---|
 | `virge_pkg.sv` | Shared types: line addresses, host spaces, MIU clients and requests, FIFO entries, the configuration bundle, the S3d register file layout |
 | `virge.sv` | Top level: host port, address decode (Table 15-1), command FIFO (8 entries) and S3d FIFO (16 entries), the host read paths, the expansion ROM port |
-| `virge_regs.sv` | SR08–SR1F, CR19–CR9F with the unlock keys, PCI configuration, streams, MPC (MM8200–MM8224) and LPB registers |
+| `virge_regs.sv` | SR08–SR1F, CR19–CR9F with the unlock keys, the cursor's position latch and colour stacks, PCI configuration, streams, MPC (MM8200–MM8224) and LPB registers |
 | `virge_status.sv` | MM8504 status and interrupt enables, MM850C, the DMA registers, INTA# |
 | `virge_s3d_regs.sv` | The S3d register file (A000–B57C) and colour pattern RAM, autoexecute launch, the hand-off to the engine |
 | `virge_s3d.sv` | The 3D unit: edge and line walker, span fetch through the Z and destination caches, front end (pixel stepping, Z test, MUX buffering), back end (alpha blending, destination formats), command slots |
@@ -331,7 +327,7 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | `virge_miu.sv` | Memory interface unit: priority grant with per-client timeouts (MM8208, MM820C), line runs, up to 64 lines outstanding, in-order tagged replies |
 | `virge_vga_regs.sv` | VGA ports (attribute, sequencer, graphics, CRTC, DAC, status), the S3 locks, CRTC timing at the programmed dot clock, the retrace interrupt and start address latch (from `rtl/video/vga_registers.sv`) |
 | `virge_vga_mem.sv` | The graphics controller on every CPU access to video memory: chain 4, odd/even, write modes 0–3, rotate, ALU, set/reset, bit mask, read modes, latches, the CPU bank (from `rtl/video/vga_memory.sv`) |
-| `virge_display.sv` | Display: format decode, row fetch through the MIU into two row buffers, font mirror, 5-stage pixel pipeline (text, planar, CGA, 8/15/16/24/32 bpp, primary stream), DAC, HDMI viewport scaling (from `rtl/video/vga_scanout.sv`) |
+| `virge_display.sv` | Display: format decode, row fetch through the MIU into two row buffers, font mirror, 5-stage pixel pipeline (text, planar, CGA, 8/15/16/24/32 bpp, primary stream), hardware cursor with its pattern RAM, DAC, HDMI viewport scaling (from `rtl/video/vga_scanout.sv`) |
 | `virge_cdc.sv` | Two-flop synchroniser and four-phase handshake between the core and pixel clocks |
 | `sim/virge_tb.cpp` | Verilator testbench, the DDR3 model and the databook models; its header lists every deviation from 86Box |
 | `sim/virge_s3d_model.c`, `sim/virge_s3d_model.h` | The databook model of the 3D unit, the specification the RTL is tested against; its header lists every deviation from 86Box |
@@ -433,11 +429,22 @@ Ideas from [zSST](https://github.com/nand2mario/zSST), an FPGA Voodoo:
 
 zSST's texture cache copies its data four times and takes 1/W from a table. Neither carries over here: this unit splits the cache by parity instead and divides exactly.
 
+### Behaviour decided for the hardware cursor
+
+- **Position.** CR46–CR49 take effect together with the write to CR48 (databook 18-14), so a driver moving the pointer never shows half a move. 86Box takes each byte at once; the reference is patched to latch on CR48.
+- **Colour stacks.** CR4A and CR4B are three-byte stacks, low byte first, behind one shared pointer. Every write to either one advances the pointer, and a read of CR45 resets it. A fourth write is lost, as 86Box does.
+- **Modes.** The cursor shows only in the enhanced modes (8 bpp and up) and over the primary stream, never in a VGA-compatible mode (databook 18-13), even when enabled. 86Box draws it in VGA modes too; the reference is patched.
+- **Pattern.** Each 16-byte line holds four groups of 16 pixels: an AND word, then an XOR word, high byte first, most significant bit leftmost. CR4E and CR4F start the pattern part way in, and a cursor hanging over the right or bottom edge is cut there.
+- **Truth tables.** CR55 bit 4 selects between two truth tables. In MS-Windows mode, AND 0 shows the foreground colour when XOR is 1 and the background when XOR is 0; AND 1 with XOR 1 inverts the pixel; AND 1 with XOR 0 is transparent. In X11 mode, AND 1 shows a colour (by XOR) and AND 0 is transparent.
+- **Colours.** At 8 bpp a cursor colour is a palette index and goes through the DAC and its mask. At 15/16/24/32 bpp it is a pixel value in the current format. Over the primary stream, the format comes from CR67's colour mode, as in 86Box; drivers set CR67 to match the stream.
+- **Inversion.** An inverted pixel is the DAC's output with every bit flipped, so it inverts what the screen shows in every format.
+- **Not built.** CR45 bit 4 (HWGC 1280 × 1024 right storage) is not built: the pattern is always the 1 KiB block at CR4C/CR4D.
+
 ### Tests
 
 ```
 make -C rtl/video/virge test      # 12 tests x 4 seeds x 3 DDR3 latency modes
-make -C rtl/video/virge mutate    # break the RTL 272 ways; every one must be caught
+make -C rtl/video/virge mutate    # break the RTL 291 ways; every one must be caught
 make -C rtl/video/virge synth     # Vivado out-of-context, XC7K325T at 100 and 74.25 MHz
 make -C rtl/video/virge lint
 ```
@@ -457,7 +464,7 @@ make -C rtl/video/virge lint
 | `perf` | Times fixed commands at 8/16/24 bpp from launch to idle and prints pixels per clock: fills, copies (640×480, rows as wide as the stride allows so the line buffers fill, a 16-pixel column, 64 small copies), lines (steep, shallow, a 3500-pixel scan line, and with a ROP that reads the destination), a polygon and image transfers. Every result is checked against 86Box. |
 | `tri` | 300 random 3D commands against the databook model: triangles set up from vertices as a driver does, raw register values (any edges and attributes), and 3D lines, with every Z mode and compare, Z update, MUX buffering, alpha blending, 8/16/24 bpp (and reserved formats), clipping and autoexecute. About 40% of the triangles are textured (commands 1, 2, 5 and 6). Each takes a random texel format, filter, size, base, flat stride, wrap or border, lighting mode, fog, colours and texture base, with per-vertex U, V, W and D, now and then a W of 0 or one small enough to clamp Q. Up to four commands queue behind each other. Bursts of commands on one spot in the same buffers make each command read what the ones before it wrote: small triangles, triangles a few pixels wide, polylines (each 3D line starting on the pixel where the one before ended), and at 16 bpp MUX buffering's Z and draw passes taking turns, with blending. A burst mostly keeps one Z and blend state and writes only the registers that change, as a driver drawing a mesh does, so its commands follow each other closely. A burst shares one texture, so its triangles hit the texture caches. Within a burst, 2D rectangle fills clear parts of the Z buffer, the destination or the texture, queued behind the 3D commands. All of video memory is compared whenever the engine goes idle. Races the caches guard against rarely change what memory ends up holding, so the test also checks them where they happen: every Z word and destination pixel the unit reads must hold what the pixels before it, in drawing order, wrote there; every cache lookup must decide on the set's current entry; and no span may be taken while one of its Z reads meets a colour write still on its way (from an earlier span, or held or queued in the combiner), or a blend read meets a Z write. It counts the cache cases it met: pixels waiting for the one before, bytes forwarded from the combiners, sets in use, fills waiting for a queued write, write-only lines read later, cross-cache clears and spans waiting for the other cache's writes. Some perspective triangles take one W of 0 or at most 2^15 all over, so Q is 0 or clamped. During bursts the CPU rewrites texture dwords the caches took lately, with what memory holds, and no texture cache may hit on a line taken before such a write. For texturing it counts pixels that read texels or took the border, Q of 0 and clamped, second levels, second groups, lookups, hits and set waits, fill runs, flushes, and the CPU's writes. |
 | `perf3d` | Times fixed 3D commands at 8/16/24 bpp from the first register write to idle: large triangles with each Z and blend mode, 256 triangles of 8×8 and 64 of 32×32, meshes of 8×8 and 16×16 quads, lines (steep, diagonal, shallow, 64 short ones), and register set-up alone. At 16 bpp it also times textured triangles from a 256×256 ARGB1555 texture: large ones nearest, bilinear, lit with perspective, trilinear, and with fog, Z and blending; 8×8 ones with Z; and a textured mesh. It prints pixels and triangles per clock, where the unit's clocks went (drawing, held back, waiting for reads, sets, the walker) and the cache hit rates. Every result is checked against the model. |
-| `display` | 25 pictures compared pixel by pixel with 86Box's renderer through the 1280×720 viewport: text with cursor and blink in both phases, planar 640×480 and 320×200, split screen with start address and byte and pixel panning, rows wrapping at 256 KiB, CGA, VGA 256-colour with a DAC mask, enhanced 8/15/16/24/32 bpp up to 1600×1200, double scan, start address from CR69 and from CR31/CR51, CR43 bit 7, and the primary stream in every format with both frame buffers. The display must never run out of data. |
+| `display` | 25 pictures compared pixel by pixel with 86Box's renderer through the 1280×720 viewport: text with cursor and blink in both phases, planar 640×480 and 320×200, split screen with start address and byte and pixel panning, rows wrapping at 256 KiB, CGA, VGA 256-colour with a DAC mask, enhanced 8/15/16/24/32 bpp up to 1600×1200, double scan, start address from CR69 and from CR31/CR51, CR43 bit 7, and the primary stream in every format with both frame buffers. Every enhanced and stream picture carries the hardware cursor at random: either truth table, colours from a random stack fill (now and then a lost fourth byte), random position and offsets, sometimes hanging over the right or bottom edge or moved without the CR48 write, with a pattern from whatever a random 1 KiB segment holds. The VGA 256-colour picture has the cursor enabled, and it must not show. The display must never run out of data. |
 
 The DDR3 model stalls at random, takes the bus away in another master's 16-line turns, and has a latency of up to 400 clocks in the slow mode. Results must be identical in all three modes.
 
@@ -483,7 +490,7 @@ Phase 1 results (2026-12-03, Vivado 2026.2):
 - Most of the flip-flops are register storage: the S3d register file with its pattern RAM, and the streams, LPB and DMA registers. Moving the pattern RAM and LPB into distributed RAM is an option if space gets tight.
 
 Phase 4 results (2026-12-04, Vivado 2026.2): 3D lines and Gouraud and textured triangles with Z, MUX buffering, blending, lighting and fog, four commands in flight, and the Z, destination and texture caches.
-- All 144 test runs pass (12 tests × 4 seeds × 3 latencies), and all 272 mutations are caught (`make mutate`, 24 at a time).
+- All 144 test runs pass (12 tests × 4 seeds × 3 latencies), and all 272 mutations of that phase are caught (`make mutate`, 24 at a time).
   - Each `tri` run checks 240,000 to 660,000 cache reads against the scoreboard.
   - Each `tri` run draws 39 to 159 textured commands bit for bit as the model does.
 - Out of context on the XC7K325T, routed: WNS +0.20 ns at 100 MHz and +0.23 ns at 74.25 MHz, WHS +0.04 ns. The worst 100 MHz path runs from a texture cache's run counter into the fill route queue.
@@ -518,3 +525,10 @@ Z hit rates in the meshes are 46-62%. A large triangle runs at about a pixel per
 | Mesh of 16×16 quads, Z | 0.871 (147.0 clocks per triangle) | 96.3% |
 
 Untextured triangles skip the texture unit while it is empty, so they keep their speed. A bilinear pixel takes one clock: its up to four lines are looked up in the four caches at once. Trilinear takes two passes, one per level. Small textured triangles wait on memory latency; each brings new texels in.
+
+Hardware cursor results (2026-12-04, Vivado 2026.2):
+- All 144 test runs pass. Each `display` run enables the cursor in 17 pictures: 16 where it shows, and the VGA picture, where it must not. Every one matches 86Box (with its patches) pixel for pixel.
+- All 19 cursor mutations are caught, as are the 54 other mutations of the display, register and top-level files.
+- Out of context on the XC7K325T, routed: WNS +0.39 ns at 100 MHz and +0.26 ns at 74.25 MHz, WHS +0.05 ns.
+- Size: 39,985 LUTs, 31,433 flip-flops, 44 RAMB36 and 20 RAMB18, 76 DSPs. The cursor adds about 470 LUTs and 730 flip-flops: its settings, the position latch and colour stacks, and the 64-row pattern RAM in distributed memory.
+- The pattern costs at most 64 line reads a frame, in one run during vertical blanking.

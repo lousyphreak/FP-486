@@ -374,6 +374,26 @@ EDITS = [
      "int tb_s3d_86box;\n\nstatic void\nqueue_triangle(virge_t *virge)\n{\n"
      "    if (tb_s3d_86box)\n        s3_virge_triangle(virge, &virge->s3d_tri, 0, 1);\n"
      "    if (virge)\n        return;\n"),
+
+    # Databook 18-14: the cursor position is registered by the write to
+    # CR48 (HWGC ORG Y (H)), so a move takes effect whole.
+    ("                    svga->hwcursor.x    = ((svga->crtc[0x46] << 8) | svga->crtc[0x47]) & 0x7ff;\n"
+     "                    svga->hwcursor.y    = ((svga->crtc[0x48] << 8) | svga->crtc[0x49]) & 0x7ff;\n",
+     "                    if (svga->crtcreg == 0x48) {\n"
+     "                        svga->hwcursor.x = ((svga->crtc[0x46] << 8) | svga->crtc[0x47]) & 0x7ff;\n"
+     "                        svga->hwcursor.y = ((svga->crtc[0x48] << 8) | svga->crtc[0x49]) & 0x7ff;\n"
+     "                    }\n"),
+    # Databook 15.5 and 18-13: the cursor shows in the enhanced modes only
+    # (and over the primary stream), never in a VGA-compatible mode.
+    ("    uint32_t vram_mask = virge->vram_mask;\n\n    if (svga->interlace && svga->hwcursor_oddeven)\n"
+     "        svga->hwcursor_latch.addr += 16;\n\n    switch (svga->bpp) {",
+     "    uint32_t vram_mask = virge->vram_mask;\n\n"
+     "    if (((svga->crtc[0x67] & 0x0c) != 0x0c) &&\n"
+     "        (!((svga->gdcreg[6] & 1) || (svga->attrregs[0x10] & 1)) || !(svga->gdcreg[5] & 0x40) ||\n"
+     "         !(svga->crtc[0x3a] & 0x10)))\n"
+     "        return;\n\n"
+     "    if (svga->interlace && svga->hwcursor_oddeven)\n"
+     "        svga->hwcursor_latch.addr += 16;\n\n    switch (svga->bpp) {"),
 ]
 
 

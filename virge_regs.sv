@@ -25,6 +25,7 @@ module virge_regs (
     input  wire engine_reset,
     // Byte register port, ports 3B0h-3DFh.
     input  wire io_write,
+    input  wire io_read,
     input  wire io_pio,                // the access came through a port, not MMIO
     input  wire [9:0] io_port,
     input  wire [7:0] io_wdata,
@@ -90,6 +91,14 @@ module virge_regs (
     wire sr_extended = sr_index >= 8'h08 && !pio_blocked;
     wire cr_extended = cr_index >= 8'h19 && !pio_blocked;
 
+    // The hardware cursor's position takes effect with the write to CR48
+    // (18-14). Its colours are two stacks of three bytes behind CR4A and
+    // CR4B, low byte first, with one pointer that every write to either
+    // moves on and a read of CR45 resets; a fourth write is lost.
+    logic [10:0] hwc_x, hwc_y;
+    logic [23:0] hwc_fg, hwc_bg;
+    logic [1:0] hwc_ptr;
+
     // ------------------------------------------------------------ writes
     always_ff @(posedge clk) begin
         if (reset) begin
@@ -104,6 +113,11 @@ module virge_regs (
             cr[8'h53] <= 8'h08;
             cr[8'h59] <= 8'h70;
             cr[8'h6C] <= 8'h01;
+            hwc_x <= '0;
+            hwc_y <= '0;
+            hwc_fg <= '0;
+            hwc_bg <= '0;
+            hwc_ptr <= '0;
         end else begin
             if (io_write) begin
                 case (port)
@@ -121,12 +135,25 @@ module virge_regs (
                         if (cr_extended && cr_stored(cr_index) && cr_writable) begin
                             cr[cr_index] <= cr_value;
                             case (cr_index)
+                                8'h48: begin
+                                    hwc_x <= {cr[8'h46][2:0], cr[8'h47]};
+                                    hwc_y <= {cr_value[2:0], cr[8'h49]};
+                                end
+                                8'h4A, 8'h4B: begin
+                                    if (hwc_ptr != 2'd3) begin
+                                        if (cr_index[0]) hwc_bg[hwc_ptr*8 +: 8] <= cr_value;
+                                        else hwc_fg[hwc_ptr*8 +: 8] <= cr_value;
+                                    end
+                                    hwc_ptr <= hwc_ptr + 2'd1;
+                                end
                                 default: ;
                             endcase
                         end
                     default: ;
                 endcase
             end
+            if (io_read && port == 10'h3D5 && cr_extended && cr_index == 8'h45)
+                hwc_ptr <= '0;
             // BAR0 bits 31-26 are CR59 bits 7-2.
             if (cfg_write && cfg_addr == 6'h04 && cfg_sel[3])
                 cr[8'h59] <= {cfg_wdata[31:26], cr[8'h59][1:0]};
@@ -322,5 +349,7 @@ module virge_regs (
         config_out.miu_control = mpc[1];
         config_out.streams_timeout = mpc[2];
         config_out.misc_timeout = mpc[3];
+        config_out.hwc = '{enable: cr[8'h45][0], x11: cr[8'h55][4], x: hwc_x, y: hwc_y, xoff: cr[8'h4E][5:0],
+                           yoff: cr[8'h4F][5:0], base: {cr[8'h4C][3:0], cr[8'h4D]}, fg: hwc_fg, bg: hwc_bg};
     end
 endmodule

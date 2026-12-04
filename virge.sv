@@ -318,7 +318,7 @@ module virge #(
 
     virge_regs regs (
         .clk, .reset, .engine_reset,
-        .io_write,
+        .io_write, .io_read,
         .io_pio(state == H_IO_READ ? rd_target == T_IO : cmd_head.kind == CMD_PIO), .io_port, .io_wdata,
         .io_hit(ext_io_hit), .io_rdata(ext_io_rdata),
         .mmio_write, .mmio_addr, .mmio_sel(cmd_head.sel), .mmio_wdata(cmd_head.data), .mmio_rdata,

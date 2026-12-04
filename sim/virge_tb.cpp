@@ -3793,6 +3793,42 @@ void compare_frame(const char *name, int width, int height, int kx, bool packed,
     std::printf("  %s: %dx%d %s\n", name, width, height, bad ? "differs" : "matches");
 }
 
+// The hardware cursor (databook 15.5) at random, over a picture of
+// width x height: its pattern is whatever the random fill left in a random
+// 1 KiB segment, so every AND/XOR combination shows. Now and then it hangs
+// over the right or bottom edge, starts part way into its pattern, takes a
+// fourth colour byte (lost) or is moved without the CR48 write that makes
+// a move take effect.
+void hw_cursor(int width, int height) {
+    bool x11 = chance(0.5);
+    int x = chance(0.25) ? width - 1 - (int) rnd(48) : (int) rnd(width - 63);
+    int y = chance(0.25) ? height - 1 - (int) rnd(48) : (int) rnd(height - 63);
+    int xoff = chance(0.3) ? (int) rnd(64) : 0, yoff = chance(0.3) ? (int) rnd(64) : 0;
+    uint32_t segment = rnd(4096);
+    for (uint8_t stack : {0x4a, 0x4b}) {
+        get_cr(0x45);
+        for (int i = 0; i < (chance(0.3) ? 4 : 3); i++) set_cr(stack, rng());
+    }
+    set_cr(0x55, (st.cr[0x55] & ~0x10) | (x11 ? 0x10 : 0));
+    set_cr(0x46, x >> 8);
+    set_cr(0x47, x & 0xff);
+    set_cr(0x49, y & 0xff);
+    set_cr(0x4e, xoff);
+    set_cr(0x4f, yoff);
+    set_cr(0x4c, segment >> 8);
+    set_cr(0x4d, segment & 0xff);
+    set_cr(0x48, y >> 8);
+    bool moved = chance(0.3);
+    if (moved) {
+        set_cr(0x46, rnd(8));
+        set_cr(0x47, rng());
+        set_cr(0x49, rng());
+    }
+    set_cr(0x45, st.cr[0x45] | 0x01);
+    std::printf("  cursor %s at %d,%d from %d,%d, pattern at %06x%s\n", x11 ? "X11" : "MS-Windows", x, y, xoff, yoff,
+                segment << 10, moved ? ", moved without CR48" : "");
+}
+
 // Display formats against 86Box's renderer.
 void test_display() {
     enable_card();
@@ -3881,7 +3917,9 @@ void test_display() {
     load_mode(MODE_13);
     backdoor_fill(0, 0x10000);
     outb(0x3c6, 0x3c);
-    compare_frame("VGA 320x200x256, DAC mask 3Ch", 320, 400, 2, true);
+    // The hardware cursor stays off in VGA modes, even enabled.
+    hw_cursor(320, 400);
+    compare_frame("VGA 320x200x256, DAC mask 3Ch, cursor enabled", 320, 400, 2, true);
     outb(0x3c6, 0xff);
 
     // Enhanced modes, with the DCLK PLL at 14.318 MHz * 21/3 = 100 MHz so
@@ -3890,20 +3928,28 @@ void test_display() {
     outb(0x3c4, 0x12); outb(0x3c5, 0x01);
     outb(0x3c4, 0x13); outb(0x3c5, 0x13);
     enhanced_mode(80, 480, 80, 0x00);
+    hw_cursor(640, 480);
     compare_frame("640x480x8", 640, 480, 1, true);
     enhanced_mode(128, 768, 128, 0x00);
+    hw_cursor(1024, 768);
     compare_frame("1024x768x8", 1024, 768, 1, true);
     enhanced_mode(160, 1024, 160, 0x00);
+    hw_cursor(1280, 1024);
     compare_frame("1280x1024x8", 1280, 1024, 1, true);
     enhanced_mode(200, 600, 200, 0x50);
+    hw_cursor(800, 600);
     compare_frame("800x600x16", 800, 600, 1, true);
     enhanced_mode(160, 480, 160, 0x30);
+    hw_cursor(640, 480);
     compare_frame("640x480x15", 640, 480, 1, true);
     enhanced_mode(80, 480, 240, 0x70);
+    hw_cursor(640, 480);
     compare_frame("640x480x24", 640, 480, 1, true);
     enhanced_mode(80, 480, 320, 0xd0);
+    hw_cursor(640, 480);
     compare_frame("640x480x32", 640, 480, 1, true);
     enhanced_mode(200, 1200, 200, 0x00);
+    hw_cursor(1600, 1200);
     compare_frame("1600x1200x8", 1600, 1200, 1, true);
     // Double scan, and the start address bits 19-16 from CR69.
     enhanced_mode(80, 400, 96, 0x00);
@@ -3911,21 +3957,27 @@ void test_display() {
     set_cr(0x69, 0x02);
     set_cr(0x0c, 0x12);
     set_cr(0x0d, 0x34);
+    hw_cursor(640, 400);
     compare_frame("640x200x8 double scan, start 21234h", 640, 400, 1, true, TextCursor(), -1, true);
     // Start address bits 19-16 from CR51 bits 1-0 and CR31 bits 5-4: 6h.
     enhanced_mode(80, 480, 80, 0x00);
     set_cr(0x31, st.cr[0x31] | 0x20);
     set_cr(0x51, (st.cr[0x51] & ~0x03) | 0x01);
+    hw_cursor(640, 480);
     compare_frame("640x480x8, start 60000h from CR31 and CR51", 640, 480, 1, true, TextCursor(), -1, true);
     // CR43 bit 7: the horizontal counter doubled.
     enhanced_mode(40, 480, 80, 0x00);
     set_cr(0x43, 0x80);
+    hw_cursor(640, 480);
     compare_frame("640x480x8 with CR43 bit 7", 640, 480, 1, true, TextCursor(), -1, true);
 
     // The primary stream (CR67 bits 3-2 = 11b). The secondary stream stays
     // off in 86Box: its window starts left of the primary's.
+    // CR67's colour mode matches the stream's format, as drivers set it; the
+    // hardware cursor's colours take that format.
     auto stream = [&](const char *name, int format, int width, int height, uint32_t fb, int stride, bool fb1) {
-        enhanced_mode((width / 8 + 1) & ~1, height, 80, 0x0c);
+        static const uint8_t color_mode[8] = {0x00, 0x00, 0x00, 0x30, 0x00, 0x50, 0x70, 0xd0};
+        enhanced_mode((width / 8 + 1) & ~1, height, 80, color_mode[format] | 0x0c);
         mem_write(mmio_addr(0x81a0), 4, 0x01000000);
         mem_write(mmio_addr(0x81f0), 4, 0x00010001);
         mem_write(mmio_addr(0x81f8), 4, 0x00000000);
@@ -3935,6 +3987,7 @@ void test_display() {
         mem_write(mmio_addr(0x81c8), 4, stride);
         mem_write(mmio_addr(0x81cc), 4, fb1 ? 1 : 0);
         mem_write(mmio_addr(0x81f4), 4, (uint32_t) (width - 1) << 16 | height);
+        hw_cursor(width, height);
         compare_frame(name, width, height, 1, true);
     };
     stream("stream 640x480x8", 0, 640, 480, 0x010000, 704, false);
@@ -3944,6 +3997,7 @@ void test_display() {
     stream("stream 640x480x32", 7, 640, 480, 0x100000, 2560, true);
     stream("stream 1024x768x16", 5, 1024, 768, 0x000000, 2048, false);
     set_cr(0x67, 0x00);
+    set_cr(0x45, 0x00);
 }
 
 // The expansion ROM through the PCI ROM BAR.
