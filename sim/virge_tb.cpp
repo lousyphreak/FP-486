@@ -96,7 +96,9 @@
 //     decode the alternate image port at D000h-EFFFh. The test writes
 //     dwords below 8000h.
 //   - BitBLTs whose source overlaps the destination in the wrong scan
-//     direction: 86Box reads back what it has just written, pixel by pixel.
+//     direction, or whose rows are wider than the stride so a row runs
+//     into its own source: 86Box reads back what it has just written,
+//     pixel by pixel.
 //   - Line X beyond 12 bits signed; polygon edges outside X 1-2046, where
 //     86Box's span loop never ends; rows past the end of video memory.
 //   - AE left set re-launches the old command on the next command's last
@@ -1321,12 +1323,17 @@ void s3d_reg(uint32_t off, uint32_t v) {
 void wait_engine() {
     uint32_t a = mmio_addr(0x8504);
     for (uint64_t limit = tb->cycle + 20'000'000; tb->cycle < limit;)
-        if (((mem_read_core(a, 4) >> 8) & 0x3f) == 0x30) return;
+        if (((mem_read_core(a, 4) >> 8) & 0x3f) == 0x30) {
+            // Idle means memory holds the result and nothing is still due
+            // (the display is off in these tests).
+            CHECK(!tb->top->mem_cyc && tb->ddr.queue.empty(), "S3d engine idle with memory requests outstanding");
+            return;
+        }
     auto *r = tb->top->rootp;
-    std::fprintf(stderr, "S3d engine never went idle: CMD_SET %08x, walker %d, pixel unit %d, slots busy %d, "
+    std::fprintf(stderr, "S3d engine never went idle: CMD_SET %08x, walker %d, span drawn %d, next %d, "
                  "image data active %d, %d reads and %d writes outstanding\n",
-                 r->virge__DOT__s2d__DOT__cmd, r->virge__DOT__s2d__DOT__walk, r->virge__DOT__s2d__DOT__pstate,
-                 r->virge__DOT__s2d__DOT__slot_busy, r->virge__DOT__s2d__DOT__img_active,
+                 r->virge__DOT__s2d__DOT__cmd, r->virge__DOT__s2d__DOT__walk, r->virge__DOT__s2d__DOT__p_act,
+                 r->virge__DOT__s2d__DOT__nx_valid, r->virge__DOT__s2d__DOT__img_active,
                  r->virge__DOT__s2d__DOT__reads_out, r->virge__DOT__s2d__DOT__writes_out);
     std::exit(1);
 }
@@ -1416,22 +1423,29 @@ void test_blit(int commands) {
             // BitBLT. Width and height: mostly small, sometimes long rows.
             bool image = chance(0.4);
             int w = chance(0.1) ? 1 + (int) rnd(2048) : 1 + (int) rnd(chance(0.5) ? 16 : 200);
-            int h = 1 + (int) rnd(w > 400 ? 4 : chance(0.3) ? 4 : 48);
+            // Some wide ones run long enough to fill the line buffers.
+            int h = 1 + (int) rnd(w > 400 ? (chance(0.3) ? 16 : 4) : chance(0.3) ? 4 : 48);
             if (chance(0.02)) h = 0;
             bool xp = chance(0.5), yp = chance(0.5);
             uint32_t dstr = 8 * (1 + (uint32_t) rnd(511)), sstr = 8 * (1 + (uint32_t) rnd(511));
             if (image) dstr = random_stride();
             bool scroll = !image && chance(0.3);
-            if (scroll) dstr = sstr = 8 * (uint32_t) ((w * bytes + 7) / 8 + rnd(64));
             uint32_t dx = rnd(2048), dy = rnd(1400), sx = rnd(2048), sy = rnd(1400);
             uint32_t dbase = 0x4000 + 8 * (uint32_t) rnd(0x40000), sbase = 0x4000 + 8 * (uint32_t) rnd(0x40000);
             if (scroll) {
                 // One surface: source and destination in the same rows, the
                 // directions a driver picks so nothing is read after it is
                 // overwritten. Coordinates are the first pixel drawn.
+                // Each row stays inside its stride, as on any real
+                // surface: a row running into the next would overlap its
+                // own source within one span.
                 sbase = dbase;
-                uint32_t x0 = rnd(2048 - std::min(w, 2047)), y0 = rnd(1200);
-                uint32_t x1 = std::min<uint32_t>(2048 - w, x0 + rnd(64) - std::min<uint32_t>(x0, 32));
+                int xroom = std::min(2048, 4000 / bytes) - w;
+                if (xroom < 1) { c--; continue; }
+                uint32_t x0 = rnd(xroom), y0 = rnd(1200);
+                uint32_t x1 = std::min<uint32_t>(xroom, x0 + rnd(64) - std::min<uint32_t>(x0, 32));
+                dstr = sstr = 8 * (uint32_t) (((std::max(x0, x1) + w) * bytes + 7) / 8 + rnd(64));
+                if (dstr > 4088) dstr = sstr = 4088;
                 uint32_t y1 = y0 + rnd(64) - std::min<uint32_t>(y0, 32);
                 xp = x1 <= x0;
                 yp = y1 <= y0;
@@ -1728,6 +1742,81 @@ void test_perf() {
             s3d_reg(0xa97c, 0x80000000u | (uint32_t) l.cnt);
             std::snprintf(name, sizeof name, "line %s %d bpp", l.n, 8 * bytes);
             timed(name, l.px, [&] { s3d_reg(0xa900, 0x20 | fmt | 0xccu << 17 | 3u << 27); });
+        }
+        // Wide rows (as wide as a 4088-byte stride allows): the fetch runs
+        // far enough ahead to fill the source ring.
+        {
+            uint32_t ww = bytes == 1 ? 2048 : bytes == 2 ? 2040 : 1360;
+            s3d_reg(0xa4d4, sbase);
+            s3d_reg(0xa4d8, dbase);
+            s3d_reg(0xa4e4, 4088u << 16 | 4088u);
+            s3d_reg(0xa504, (ww - 1) << 16 | 16);
+            s3d_reg(0xa508, 0);
+            s3d_reg(0xa50c, 0);
+            std::snprintf(name, sizeof name, "copy %ux16 %d bpp", ww, 8 * bytes);
+            timed(name, ww * 16, [&] { s3d_reg(0xa500, 0x20 | fmt | 0xccu << 17 | 3u << 25); });
+        }
+        // Narrow copies: a 16-pixel column (one short row per span) and a
+        // batch of 16x16 copies, each its own command.
+        s3d_reg(0xa4d4, sbase);
+        s3d_reg(0xa4d8, dbase);
+        s3d_reg(0xa4e4, stride << 16 | stride);
+        s3d_reg(0xa504, 15u << 16 | 480);
+        s3d_reg(0xa508, 0);
+        s3d_reg(0xa50c, 0);
+        std::snprintf(name, sizeof name, "copy 16x480 %d bpp", 8 * bytes);
+        timed(name, 16 * 480, [&] { s3d_reg(0xa500, 0x20 | fmt | 0xccu << 17 | 3u << 25); });
+        std::snprintf(name, sizeof name, "64 copies 16x16 %d bpp", 8 * bytes);
+        timed(name, 64 * 256, [&] {
+            for (int k = 0; k < 64; k++) {
+                s3d_reg(0xa504, 15u << 16 | 16);
+                s3d_reg(0xa508, (uint32_t) (k % 32) * 16 << 16 | (uint32_t) (k / 32) * 16);
+                s3d_reg(0xa50c, (uint32_t) (k % 32) * 16 << 16 | (uint32_t) (k / 32) * 16);
+                s3d_reg(0xa500, 0x20 | fmt | 0xccu << 17 | 3u << 25);
+            }
+        });
+        // Vertical line with a ROP that reads the destination.
+        {
+            s3d_reg(0xa8f4, 0xabcdef);
+            s3d_reg(0xa8d8, dbase);
+            s3d_reg(0xa8e4, stride << 16 | 8);
+            s3d_reg(0xa96c, 400u << 16 | 400u);
+            s3d_reg(0xa970, 0);
+            s3d_reg(0xa974, 400u << 20);
+            s3d_reg(0xa978, 600);
+            s3d_reg(0xa97c, 0x80000000u | 480u);
+            std::snprintf(name, sizeof name, "line vertical xor %d bpp", 8 * bytes);
+            timed(name, 480, [&] { s3d_reg(0xa900, 0x20 | fmt | 0x5au << 17 | 3u << 27); });
+        }
+        // A scan line of 3500 pixels (X 2047 down to -1452; LXEND1 masks
+        // the negative half): it goes out as two spans.
+        {
+            s3d_reg(0xa8f4, 0x2468ac);
+            s3d_reg(0xa8d8, dbase + 8192);
+            s3d_reg(0xa8e4, stride << 16 | 8);
+            s3d_reg(0xa96c, 2047u << 16 | 0u);
+            s3d_reg(0xa970, (uint32_t) (-(int64_t) 3500 << 20));
+            s3d_reg(0xa974, 2047u << 20);
+            s3d_reg(0xa978, 600);
+            s3d_reg(0xa97c, 2u);
+            std::snprintf(name, sizeof name, "line 3500-pixel scan line %d bpp", 8 * bytes);
+            timed(name, 2048, [&] { s3d_reg(0xa900, 0x20 | fmt | 0xccu << 17 | 3u << 27); });
+        }
+        // Polygon: a triangle 1 to 240 pixels wide over 480 scan lines.
+        {
+            s3d_reg(0xacf4, 0x13579b);
+            s3d_reg(0xacd8, dbase);
+            s3d_reg(0xace4, stride << 16 | 8);
+            s3d_reg(0xad68, 1u << 19);          // PRDX: +0.5
+            s3d_reg(0xad6c, 300u << 20);        // PRXSTART
+            s3d_reg(0xad70, 0);                 // PLDX
+            s3d_reg(0xad74, 300u << 20);        // PLXSTART
+            s3d_reg(0xad78, 600);               // PYSTART
+            s3d_reg(0xad7c, 3u << 28 | 480u);   // PYCNT, both edges
+            uint64_t px = 0;
+            for (int k = 0; k < 480; k++) px += (uint64_t) ((((300ull << 20) + (uint64_t) k * (1u << 19)) >> 20) - 300 + 1);
+            std::snprintf(name, sizeof name, "polygon triangle %d bpp", 8 * bytes);
+            timed(name, px, [&] { s3d_reg(0xad00, 0x20 | fmt | 0xf0u << 17 | 5u << 27); });
         }
         // Image transfer: colour, 256x64, from the host.
         s3d_reg(0xa4d8, dbase);

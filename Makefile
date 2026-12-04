@@ -32,7 +32,7 @@ TB := $(BUILD)/tb/Vvirge_tb
 TB_JOBS ?= $(shell nproc)
 TB_SEEDS ?= 1 2 3 4
 TB_LATENCIES ?= fast typical slow
-TB_TESTS ?= regs mapping status s3d memory rom vga display blit
+TB_TESTS ?= regs mapping status s3d memory rom vga display blit perf
 
 .PHONY: test lint mutate synth reference ref-selftest clean
 

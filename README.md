@@ -231,11 +231,23 @@ Behaviour follows databook section 19.3. The points below are the ones an implem
 
 The unit works in spans: one row of a BitBLT or rectangle (split where X wraps at 2048), or one scan line of a line or polygon. Three units run concurrently, joined by small queues:
 
-- **Walker.** Steps the command's coordinates, one span per clock, into a registered 4-entry span queue. Row addresses come from one multiply per command (Y × stride, a DSP), then ± stride per row. It keeps the line's X accumulator and the polygon edges.
-- **Fetch.** Reads a span's source (screen BitBLT whose ROP uses S) and destination (ROP uses D) lines into one of two span slots, as runs of up to 16 lines that never cross a 2 KiB DDR3 row. It runs a span ahead of the pixel unit, unless that span's reads overlap lines the span before it, or the write queue, have not yet written. Each slot has source and destination line buffers of 512 lines, split into even and odd banks so a 24 bpp pixel crossing a line reads both halves at once (8 RAMB36 in all).
-- **Pixel unit.** One pixel per clock in drawing order, over four stages: buffer read and image data; operand select (source from the screen, image data or mono expansion; pattern from a per-span pattern row; destination); ROP, clip, transparency and line masks; then two line accumulators (one per line parity) that hand whole lines with byte enables to a 16-entry write queue. The destination is never read just to merge into it.
+- **Walker.** Steps the command's coordinates, one span per clock (BitBLT rows, line and polygon scan lines alike), into a registered 4-entry span queue. Row addresses come from one multiply per command (Y × stride, a DSP), then ± stride per row. It keeps the line's X accumulator, one scan line ahead, and the polygon edges.
+- **Fetch.** Reads a span's source (screen BitBLT whose ROP uses S) and destination (ROP uses D) lines into ring buffers, as runs of up to 16 lines that never cross a 2 KiB DDR3 row. Source and destination rings hold 1024 lines each, split into even and odd banks so a 24 bpp pixel crossing a line reads both halves at once (8 RAMB36 in all). Spans take ring lines in order and give them back once their last pixel has read them, so up to 32 spans wait on memory at once: short rows and steep lines hide the DDR3 latency instead of waiting it out one by one. Spans that read nothing pass straight through. A span's reads wait while they overlap the destination lines of any span taken and not yet written to memory; that range only grows until the unit has written everything, which the scan direction a driver picks never runs into.
+- **Pixel unit.** One pixel per clock in drawing order, from span to span without a gap (the next span's buffer offsets, pattern row and clip row are set up while the one before is drawn), over four stages: buffer read, image data and pattern; operand select (source from the screen, image data or mono expansion; destination); ROP, clip, transparency and line masks; then two line accumulators (one per line parity, by memory address) that hand whole lines with byte enables to a 16-entry write queue. A line leaves once a pixel arrives that does not touch it, or once the unit runs dry, so a line two spans share goes out once. The destination is never read just to merge into it.
 
-Busy runs from the launch pulse until every span is drawn and every write acknowledged by the MIU, so MM8504 reads idle only once video memory holds the result. An engine reset drops the reads still due and waits for them before the unit reads idle. Throughput is one pixel per clock inside a span, measured at 98.7 Mpixels/s for 640×480 fills and copies at every depth. Each span (row or scan line) also costs about 9 clocks to start and drain the pixel unit, so steep lines run at about 11 Mpixels/s and shallow ones at about 60. Overlapping spans in the pixel unit, and a wider pixel unit for solid fills, are possible later.
+Busy runs from the launch pulse until every span is drawn and every write acknowledged by the MIU, so MM8504 reads idle only once video memory holds the result. An engine reset drops the reads still due and waits for them before the unit reads idle. Throughput is one pixel per clock, also across spans, so the 100 MHz core clock bounds it at 100 Mpixels/s. The `perf` test measures from launch until every write is acknowledged (Mpixels/s at 100 MHz, 8 bpp; 16 and 24 bpp are within a few percent except where noted):
+
+| Command | typical DDR3 | fast DDR3 |
+|---|---|---|
+| Fill 640×480; polygon (a triangle) | 99.9 | 100 |
+| Copy 640×480, ROP CC or 66 | 99.9 (95–97 at 24 bpp) | 100 |
+| Copy 16×480 (480 short rows) | 98.8 | 99.6 |
+| 64 copies of 16×16, one command each | 69 | 89 |
+| Line: vertical, 45°, shallow | 56, 66, 86 | 95 |
+| Vertical line, ROP reading the destination | 25 | 47 |
+| Colour image 256×64 from the host | 80, 66, 44 (8, 16, 24 bpp) | same |
+
+Steep lines write one line per pixel, so the memory model's stalls show; a line whose ROP reads the destination makes two requests per pixel against one request per clock. Short commands pay about 115 clocks each in the test, register writes included: the unit drains completely, writes acknowledged, before the next command launches, because it reads the registers live. Image transfers run at the rate the host supplies data. A wider pixel unit for solid fills is possible later.
 
 ### Display
 
@@ -366,7 +378,7 @@ The 2D unit follows databook 19.3; [2D unit](#2d-unit) has the details. The refe
 - **Image data is doublewords**: byte enables are ignored.
 
 86Box behaviour the tests stay clear of, because the chip's is unknown or 86Box has no defined result:
-- BitBLTs whose source overlaps the destination in the wrong scan direction (86Box reads pixel by pixel what it has just written; the core reads each span before writing it).
+- BitBLTs whose source overlaps the destination in the wrong scan direction, or whose rows are wider than the stride so a row runs into its own source (86Box reads pixel by pixel what it has just written; the core reads each span before writing it).
 - Line X beyond 12 bits signed, and polygon edges outside X 1–2046 (86Box's span loop never ends at 0 or 2047 in the wrong direction).
 - Rows that run past the end of video memory (86Box does not wrap a 24 bpp pixel there).
 - Byte and word image writes, and the alternate image port at D000–EFFF, which 86Box does not decode.
@@ -374,8 +386,8 @@ The 2D unit follows databook 19.3; [2D unit](#2d-unit) has the details. The refe
 ### Tests
 
 ```
-make -C rtl/video/virge test      # 9 tests x 4 seeds x 3 DDR3 latency modes
-make -C rtl/video/virge mutate    # break the RTL 144 ways; every one must be caught
+make -C rtl/video/virge test      # 10 tests x 4 seeds x 3 DDR3 latency modes
+make -C rtl/video/virge mutate    # break the RTL 149 ways; every one must be caught
 make -C rtl/video/virge synth     # Vivado out-of-context, XC7K325T at 100 and 74.25 MHz
 make -C rtl/video/virge lint
 ```
@@ -388,11 +400,11 @@ make -C rtl/video/virge lint
 | `mapping` | 150 random window configurations: CR53, CR58–CR5A, BAR0, MM850C, the ROM BAR and PCI memory decode. Each is probed at window edges and inside, across every MMIO region. Linear reads are compared with 86Box, 64 KiB windows with video memory. |
 | `status` | MM8504 events, clears and enables, INTA# with CR32 bit 4, both engine resets (MPC restored, S3d writes dropped), MM850C, the DMA registers and the PCI mirror. |
 | `s3d` | Dword writes to the 2D blocks compared with 86Box. Byte-enable writes to every block and the pattern RAM against the shared-register model, with an exact launch count. Commands stay NOP. |
-| `blit` | 400 random 2D commands against 86Box: BitBLTs from the screen (including scrolls that overlap in the driver's scan direction, and rows wrapping at X 2048), mono and colour image transfers with every ITA and FDO and colour keys, rectangles, lines (driver-style and arbitrary DDA values) and chained polygons. Random ROPs, colour and mono patterns, 8/16/24 bpp (and reserved formats), clipping, DE and autoexecute. Up to four commands queue behind each other; then all of video memory, PYSTART and the MM8504 done bit are checked. Now and then the engine is reset mid-command and must recover. |
+| `blit` | 400 random 2D commands against 86Box: BitBLTs from the screen (including scrolls that overlap in the driver's scan direction, and rows wrapping at X 2048), mono and colour image transfers with every ITA and FDO and colour keys, rectangles, lines (driver-style and arbitrary DDA values) and chained polygons. Random ROPs, colour and mono patterns, 8/16/24 bpp (and reserved formats), clipping, DE and autoexecute. Up to four commands queue behind each other; then all of video memory, PYSTART and the MM8504 done bit are checked, and when MM8504 reads idle no memory request may still be outstanding. Now and then the engine is reset mid-command and must recover. |
 | `memory` | 30,000 random CPU accesses (bytes, words, dwords, runs, read-modify-write) in a hot region and across all 4 MiB, interleaved with register and S3d traffic. Every read is compared with 86Box, then all of video memory. |
 | `rom` | The expansion ROM through the PCI ROM BAR: the image compared with 86Box, the mirrored upper half, the enable bit. |
 | `vga` | 20,000 random steps on the VGA ports and the VGA aperture against 86Box: every write mode, ALU function, rotation, set/reset, bit mask and read mode in chain 4 and planar, all four windows, the CPU bank (CR31, CR35, CR51, CR6A), enhanced mapping, the CR11/CR33/CR35 locks, DAC and monitor sense, latches (GRF8h–FBh), then all of video memory. Then odd/even at B8000h, comparing reads. 3C3h is checked on the core alone. |
-| `perf` | Not part of `make test`: times fixed fills, copies, lines and image transfers at 8/16/24 bpp from launch to idle, prints pixels per clock and checks the result against 86Box. Run `build/tb/Vvirge_tb perf 1 typical`. |
+| `perf` | Times fixed commands at 8/16/24 bpp from launch to idle and prints pixels per clock: fills, copies (640×480, rows as wide as the stride allows so the line buffers fill, a 16-pixel column, 64 small copies), lines (steep, shallow, a 3500-pixel scan line, and with a ROP that reads the destination), a polygon and image transfers. Every result is checked against 86Box. |
 | `display` | 25 pictures compared pixel by pixel with 86Box's renderer through the 1280×720 viewport: text with cursor and blink in both phases, planar 640×480 and 320×200, split screen with start address and byte and pixel panning, rows wrapping at 256 KiB, CGA, VGA 256-colour with a DAC mask, enhanced 8/15/16/24/32 bpp up to 1600×1200, double scan, start address from CR69 and from CR31/CR51, CR43 bit 7, and the primary stream in every format with both frame buffers. The display must never run out of data. |
 
 The DDR3 model stalls at random, takes the bus away in another master's 16-line turns, and has a latency of up to 400 clocks in the slow mode. Results must be identical in all three modes.
@@ -401,10 +413,10 @@ The DDR3 model stalls at random, takes the bus away in another master's 16-line 
 
 `VIRGE_TRACE=1` prints every register write of the blit test, and `VIRGE_WATCH=<line>` every write the memory model takes for one 16-byte line.
 
-Phase 3 results (2026-12-04, Vivado 2026.2):
-- All 108 test runs pass, and all 144 mutations are caught.
-- Out of context on the XC7K325T, routed: WNS +0.79 ns at 100 MHz and +0.38 ns at 74.25 MHz, WHS +0.05 ns. The 74.25 MHz worst path is the display's row-start arithmetic, unchanged since phase 2 but placed tighter in the larger design. A register between the 2D walker and its span queue keeps the 2D unit out of the 20 worst paths.
-- Size: 15,089 LUTs, 13,134 flip-flops, 29 block RAM tiles, 4 DSPs. The 2D unit is 3,744 LUTs, 1,780 flip-flops, 8 RAMB36 (its line buffers) and 2 DSPs. The S3d register file grew to 3,884 LUTs now that the engine reads every register.
+Phase 3 results (2026-12-04, Vivado 2026.2), with the 2D unit's ring buffers and gapless spans:
+- All 120 test runs pass, as do 120 further blit runs (seeds 100–139), and all 149 mutations are caught.
+- Out of context on the XC7K325T, routed: WNS +1.00 ns at 100 MHz and +1.01 ns at 74.25 MHz, WHS +0.02 ns. The worst 100 MHz path runs from the line walker's scan line through the span address to the register before the span queue.
+- Size: 15,278 LUTs, 13,433 flip-flops, 29 block RAM tiles, 4 DSPs. The 2D unit is 3,900 LUTs, 2,078 flip-flops, 8 RAMB36 (its line buffers) and 2 DSPs. The S3d register file grew to about 3,900 LUTs now that the engine reads every register.
 
 Phase 2 results (2026-12-03, Vivado 2026.2):
 - All 96 test runs pass, and all 102 mutations are caught.

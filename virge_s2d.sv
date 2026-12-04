@@ -7,17 +7,17 @@
 // wraps at 2048), or one scan line of a line or polygon. Three units run
 // concurrently, joined by small queues:
 //
-//   walker   steps the command's coordinates and emits span descriptors.
-//   fetch    reads the span's source and destination lines into one of two
-//            span slots, as runs of up to 16 lines that never cross a 2 KiB
-//            DDR3 row, and only what the ROP uses. It may run a span ahead
-//            of the pixel unit, unless that span's reads overlap lines a
-//            span before it has not yet written (read after write).
-//   pixel    walks the span's pixels in drawing order, one per clock:
-//            source (screen, image data or mono), pattern, destination, ROP,
-//            clip, transparency, then collects the bytes into whole lines
-//            that go to memory with byte enables. The destination is never
-//            read just to merge into it.
+//   walker   steps the command's coordinates and emits a span per clock.
+//   fetch    reads each span's source and destination lines into ring
+//            buffers, as runs of up to 16 lines that never cross a 2 KiB
+//            DDR3 row, and only what the ROP uses. Up to 32 spans wait on
+//            memory at once, unless a span's reads overlap lines a span
+//            before it has not yet written (read after write).
+//   pixel    walks the pixels in drawing order, one per clock, from span to
+//            span without a gap: source (screen, image data or mono),
+//            pattern, destination, ROP, clip, transparency, then collects
+//            the bytes into whole lines that go to memory with byte
+//            enables. The destination is never read just to merge into it.
 //
 // Registers do not change while the unit is busy (the S3d FIFO holds the
 // writes back), so the unit reads them live. Its working state (the line's
@@ -50,8 +50,8 @@ module virge_s2d (
 
     localparam logic [3:0] C_BITBLT = 4'd0, C_RECT = 4'd2, C_LINE = 4'd3, C_POLY = 4'd5;
     wire clear = reset || engine_reset;
-    wire pixel_free;               // the pixel unit has finished its slot
-    logic pixel_slot;
+    wire take_span;                // fetch takes the span queue's head
+    wire quiet;                    // nothing taken is left to draw or write
 
     // ============================================================ command
     wire [31:0] cmd = regs.cmd;
@@ -126,10 +126,11 @@ module virge_s2d (
     logic [10:0] xd, xs;
     logic signed [12:0] yd;
     logic [21:0] row_d, row_s;     // byte address of X = 0 in the row
-    logic [31:0] line_x;           // the line's X accumulator (S11.20)
+    logic [31:0] line_x;           // the line's X accumulator (S11.20), first scan line
     logic [31:0] edge_l, edge_r;   // polygon edges (S11.20), kept between commands
     logic [10:0] poly_y;
-    logic signed [12:0] lx, lnew;  // a line's scan line, from W_LINE_A
+    logic [31:0] line_nx;          // the accumulator one scan line on
+    logic signed [12:0] lx, lnew;  // the scan line being emitted
     logic lskip, lcont;
     logic any_span;                // the command emitted a span
 
@@ -158,12 +159,17 @@ module virge_s2d (
     wire signed [12:0] end0 = $signed({2'b00, lxend0}), end1 = $signed({2'b00, lxend1});
     wire first_scan = rows == regs.lycnt[11:0];
     wire signed [12:0] clamped_x = first_scan && (line_dir ? acc_x > end0 : acc_x < end0) ? end0 : acc_x;
-    wire signed [12:0] new_x = rows == 12'd1 ? (line_dir ? end1 + 13'sd1 : end1 - 13'sd1) : next_acc_x;
+    wire signed [12:0] end1_past = line_dir ? end1 + 13'sd1 : end1 - 13'sd1;
+    wire signed [12:0] new_x = rows == 12'd1 ? end1_past : next_acc_x;
     wire signed [12:0] line_span = lnew - lx;
     wire [12:0] line_n = lnew == lx ? 13'd1 : line_span < 0 ? 13'(-line_span) : 13'(line_span);
     // A scan line can reach 4096 pixels (X is 12 bits signed); it goes out
     // in spans of at most 2048.
     wire line_up = lnew >= lx;
+    // The scan line after: never the first, so never clamped.
+    wire [31:0] line_nx2 = line_nx + regs.ldx;
+    wire signed [12:0] nx_acc_x = 13'($signed(line_nx[31:20]));
+    wire signed [12:0] nx_new_x = rows == 12'd2 ? end1_past : 13'($signed(line_nx2[31:20]));
     wire line_chunk = line_n > 13'd2048;
     wire [12:0] line_part = line_chunk ? 13'd2048 : line_n;
     wire signed [12:0] line_low = line_up ? lx : lx - $signed(line_part) + 13'sd1;
@@ -297,6 +303,7 @@ module virge_s2d (
                 lnew <= new_x;
                 lskip <= line_dir ? clamped_x > new_x : clamped_x < new_x;
                 lcont <= 1'b0;
+                line_nx <= next_line_x;
                 walk <= W_LINE_B;
             end
             W_LINE_B:
@@ -304,12 +311,17 @@ module virge_s2d (
                     lx <= line_up ? lx + 13'sd2048 : lx - 13'sd2048;
                     lcont <= 1'b1;
                 end else if (lskip || walk_go) begin
+                    // On to the next scan line, set up in the same clock.
                     if (!lskip) any_span <= 1'b1;
-                    line_x <= line_x + regs.ldx;
+                    lx <= nx_acc_x;
+                    lnew <= nx_new_x;
+                    lskip <= line_dir ? nx_acc_x > nx_new_x : nx_acc_x < nx_new_x;
+                    lcont <= 1'b0;
+                    line_nx <= line_nx2;
                     yd <= yd - 13'sd1;
                     row_d <= row_d - 22'(dest_stride);
                     rows <= rows - 1'b1;
-                    walk <= rows == 12'd1 ? W_DONE : W_LINE_A;
+                    if (rows == 12'd1) walk <= W_DONE;
                 end
             W_POLY:
                 if (walk_go) begin
@@ -331,26 +343,35 @@ module virge_s2d (
         endcase
     end
 
-    // ============================================================= slots
-    // Two span slots, each with source and destination line buffers of 512
-    // lines (2048 pixels at 24 bpp, plus alignment). Each buffer is split
-    // into even and odd lines so a pixel crossing a line reads both at once.
-    typedef struct packed {
-        span_t s;
-        logic fetch_s, fetch_d;
-        logic [9:0] expected;      // lines to receive
-    } slot_t;
-    slot_t slot [2];
-    logic [1:0] slot_busy;
-    logic [9:0] slot_received [2];
-    wire [1:0] slot_ready;
-    for (genvar k = 0; k < 2; k++) begin : ready_bits
-        assign slot_ready[k] = slot_busy[k] && slot_received[k] == slot[k].expected;
-    end
+    // ============================================================= rings
+    // Source and destination line buffers are rings of 1024 lines (each
+    // split into even and odd lines, so a pixel crossing a line reads both
+    // at once). Spans take the lines they need in order and give them back
+    // in order once their last pixel has read them, so many short spans can
+    // wait on memory at once. A span takes up to 385 lines (2048 pixels at
+    // 24 bpp, plus alignment).
+    typedef logic [10:0] ring_ptr_t;   // line count, one bit wider than the ring
+    ring_ptr_t s_wp, s_rp, d_wp, d_rp;
 
     function automatic logic [9:0] span_lines(input logic [21:0] lo, input logic [12:0] bytes);
         return 10'((14'(lo[3:0]) + 14'(bytes) + 14'd15) >> 4);
     endfunction
+
+    // Spans whose reads are issued, waiting for their lines and the pixel
+    // unit. A span is ready once the responses received reach ready_at.
+    typedef struct packed {
+        span_t s;
+        logic [9:0] s_ring, d_ring;    // first ring line
+        ring_ptr_t s_end, d_end;       // ring pointers once the span is done
+        logic [15:0] ready_at;
+    } flight_t;
+    flight_t flight_in, flight_head;
+    wire flight_full, flight_empty, flight_pop;
+    virge_fifo #(.WIDTH($bits(flight_t)), .DEPTH(32)) flights (
+        .clk, .reset(clear), .push(take_span), .push_data(flight_in), .full(flight_full),
+        .pop(flight_pop), .pop_data(flight_head), .empty(flight_empty), .count()
+    );
+    logic [15:0] req_total, rsp_total;     // lines asked for and received
 
     // ======================================================= write queue
     typedef struct packed {
@@ -366,23 +387,6 @@ module virge_s2d (
         .clk, .reset(clear), .push(wq_push), .push_data(wq_in), .full(wq_full),
         .pop(wq_pop), .pop_data(wq_head), .empty(wq_empty), .count(wq_count)
     );
-    // The span of lines the queued writes cover, for the read-after-write
-    // check (cleared whenever the queue runs empty).
-    line_t wq_lo, wq_hi;
-    always_ff @(posedge clk) begin
-        if (wq_push) begin
-            if (wq_empty && !(wq_pop && wq_count == 5'd1)) begin
-                wq_lo <= wq_in.line;
-                wq_hi <= wq_in.line;
-            end else begin
-                if (wq_in.line < wq_lo) wq_lo <= wq_in.line;
-                if (wq_in.line > wq_hi) wq_hi <= wq_in.line;
-            end
-        end else if (wq_empty) begin
-            wq_lo <= '1;
-            wq_hi <= '0;
-        end
-    end
 
     // ============================================================= fetch
     // Lines of a range [lo, lo + n - 1], wrapping at the end of memory.
@@ -394,33 +398,35 @@ module virge_s2d (
         return a_lo <= b_hi && b_lo <= a_hi[17:0];
     endfunction
 
-    logic fetch_slot;
     wire head_fetch_s = screen_source;
     wire head_fetch_d = uses_d;
     wire [9:0] head_s_lines = span_lines(span_head.s_lo, span_head.bytes);
     wire [9:0] head_d_lines = span_lines(span_head.d_lo, span_head.bytes);
+    wire [9:0] need_s = head_fetch_s ? head_s_lines : 10'd0;
+    wire [9:0] need_d = head_fetch_d ? head_d_lines : 10'd0;
     wire line_t head_s_line = span_head.s_lo[21:4];
     wire line_t head_d_line = span_head.d_lo[21:4];
-    // The other slot's span will write its destination lines; queued writes
-    // cover [wq_lo, wq_hi].
-    wire other_busy = slot_busy[!fetch_slot];
-    wire line_t other_lo = slot[!fetch_slot].s.d_lo[21:4];
-    wire [18:0] other_hi_full = {1'b0, other_lo} +
-                                19'(span_lines(slot[!fetch_slot].s.d_lo, slot[!fetch_slot].s.bytes)) - 19'd1;
-    wire line_t other_hi = other_hi_full[18] ? '1 : other_hi_full[17:0];
-    wire line_t other_lo_safe = other_hi_full[18] ? '0 : other_lo;
-    wire hazard =
-        (head_fetch_s && ((other_busy && overlaps(head_s_line, head_s_lines, other_lo_safe, other_hi)) ||
-                          (!wq_empty && overlaps(head_s_line, head_s_lines, wq_lo, wq_hi)))) ||
-        (head_fetch_d && ((other_busy && overlaps(head_d_line, head_d_lines, other_lo_safe, other_hi)) ||
-                          (!wq_empty && overlaps(head_d_line, head_d_lines, wq_lo, wq_hi))));
+    wire [18:0] head_d_hi = {1'b0, head_d_line} + 19'(head_d_lines) - 19'd1;
 
-    // Issue: the source runs, then the destination runs, of the slot being
-    // filled.
+    // Read after write: the destination lines of every span taken and not
+    // yet in memory lie inside [pend_lo, pend_hi]. The range only grows
+    // until the unit has written everything, which a driver's scan
+    // direction never runs into.
+    logic pend_valid;
+    line_t pend_lo, pend_hi;
+    wire hazard = pend_valid &&
+        ((head_fetch_s && overlaps(head_s_line, head_s_lines, pend_lo, pend_hi)) ||
+         (head_fetch_d && overlaps(head_d_line, head_d_lines, pend_lo, pend_hi)));
+    wire ring_room = 11'(need_s) <= 11'd1024 - (s_wp - s_rp) && 11'(need_d) <= 11'd1024 - (d_wp - d_rp);
+
+    // Issue: the source runs, then the destination runs, of one span at a
+    // time; spans that read nothing pass while another span issues.
     logic issuing, issue_d;
-    logic [9:0] issue_done, issue_total;
+    logic [9:0] issue_done, issue_total, issue_ring;
     line_t issue_base;
-    logic issue_slot;
+    logic issue_then_d;            // destination runs follow the source ones
+    line_t then_d_line;
+    logic [9:0] then_d_lines, then_d_ring;
     wire line_t issue_line = issue_base + line_t'(issue_done);
     wire [9:0] issue_left = issue_total - issue_done;
     wire [7:0] to_row_end = 8'd128 - {1'b0, issue_line[6:0]};
@@ -435,12 +441,11 @@ module virge_s2d (
     // in a routing queue.
     typedef struct packed {
         logic dest;
-        logic slot;
-        logic [8:0] line;          // first buffer line of the run
+        logic [9:0] line;          // first ring line of the run
         logic [4:0] count;
     } route_t;
     route_t route_head;
-    wire route_t route_in = '{dest: issue_d, slot: issue_slot, line: 9'(issue_done), count: run};
+    wire route_t route_in = '{dest: issue_d, line: issue_ring + issue_done, count: run};
     wire route_full, route_empty;
     logic read_accept;
     logic [4:0] route_got;
@@ -456,48 +461,73 @@ module virge_s2d (
 
     // Lines still due from memory and writes not yet acknowledged; the unit
     // is busy until both are zero, after an engine reset too.
-    logic [9:0] reads_out;
+    logic [11:0] reads_out;
     logic [9:0] writes_out;
     logic write_accept;
 
-    wire take_span = !span_empty && !issuing && !slot_busy[fetch_slot] && !hazard;
+    assign take_span = !span_empty && !flight_full && ring_room && !hazard &&
+                       (!issuing || (need_s == 10'd0 && need_d == 10'd0));
     assign span_pop = take_span;
+    always_comb begin
+        flight_in.s = span_head;
+        flight_in.s_ring = s_wp[9:0];
+        flight_in.d_ring = d_wp[9:0];
+        flight_in.s_end = s_wp + 11'(need_s);
+        flight_in.d_end = d_wp + 11'(need_d);
+        flight_in.ready_at = req_total + 16'(need_s) + 16'(need_d);
+    end
 
     always_ff @(posedge clk) begin
         if (clear) begin
             issuing <= 1'b0;
-            fetch_slot <= 1'b0;
-            slot_busy <= '0;
-            slot_received[0] <= '0;
-            slot_received[1] <= '0;
+            s_wp <= '0;
+            d_wp <= '0;
+            req_total <= '0;
+            rsp_total <= '0;
             route_got <= '0;
+            pend_valid <= 1'b0;
         end else begin
             if (take_span) begin
-                slot[fetch_slot] <= '{s: span_head, fetch_s: head_fetch_s, fetch_d: head_fetch_d,
-                                      expected: (head_fetch_s ? head_s_lines : 10'd0) +
-                                                (head_fetch_d ? head_d_lines : 10'd0)};
-                slot_busy[fetch_slot] <= 1'b1;
-                slot_received[fetch_slot] <= '0;
-                issue_slot <= fetch_slot;
-                issue_done <= '0;
-                if (head_fetch_s) begin
+                s_wp <= flight_in.s_end;
+                d_wp <= flight_in.d_end;
+                req_total <= flight_in.ready_at;
+                if (need_s != 10'd0) begin
                     issuing <= 1'b1;
                     issue_d <= 1'b0;
                     issue_base <= head_s_line;
-                    issue_total <= head_s_lines;
-                end else if (head_fetch_d) begin
+                    issue_total <= need_s;
+                    issue_ring <= s_wp[9:0];
+                    issue_done <= '0;
+                end else if (need_d != 10'd0) begin
                     issuing <= 1'b1;
                     issue_d <= 1'b1;
                     issue_base <= head_d_line;
-                    issue_total <= head_d_lines;
+                    issue_total <= need_d;
+                    issue_ring <= d_wp[9:0];
+                    issue_done <= '0;
                 end
-                fetch_slot <= !fetch_slot;
-            end else if (issuing && read_accept) begin
+                issue_then_d <= need_s != 10'd0 && need_d != 10'd0;
+                then_d_line <= head_d_line;
+                then_d_lines <= need_d;
+                then_d_ring <= d_wp[9:0];
+                // The span's destination joins the pending range.
+                if (head_d_hi[18]) begin
+                    pend_lo <= '0;
+                    pend_hi <= '1;
+                end else begin
+                    pend_lo <= !pend_valid || head_d_line < pend_lo ? head_d_line : pend_lo;
+                    pend_hi <= !pend_valid || head_d_hi[17:0] > pend_hi ? head_d_hi[17:0] : pend_hi;
+                end
+                pend_valid <= 1'b1;
+            end else if (quiet)
+                pend_valid <= 1'b0;
+            if (issuing && read_accept) begin
                 if (issue_done + 10'(run) == issue_total) begin
-                    if (!issue_d && slot[issue_slot].fetch_d) begin
+                    if (!issue_d && issue_then_d) begin
                         issue_d <= 1'b1;
-                        issue_base <= slot[issue_slot].s.d_lo[21:4];
-                        issue_total <= span_lines(slot[issue_slot].s.d_lo, slot[issue_slot].s.bytes);
+                        issue_base <= then_d_line;
+                        issue_total <= then_d_lines;
+                        issue_ring <= then_d_ring;
                         issue_done <= '0;
                     end else
                         issuing <= 1'b0;
@@ -505,10 +535,9 @@ module virge_s2d (
                     issue_done <= issue_done + 10'(run);
             end
             if (rsp_take) begin
-                slot_received[route_head.slot] <= slot_received[route_head.slot] + 1'b1;
+                rsp_total <= rsp_total + 16'd1;
                 route_got <= route_pop ? 5'd0 : route_got + 5'd1;
             end
-            if (pixel_free) slot_busy[pixel_slot] <= 1'b0;
         end
     end
 
@@ -517,8 +546,8 @@ module virge_s2d (
     (* ram_style = "block" *) logic [127:0] src_odd [512];
     (* ram_style = "block" *) logic [127:0] dst_even [512];
     (* ram_style = "block" *) logic [127:0] dst_odd [512];
-    wire [8:0] fill_line = route_head.line + 9'(route_got);
-    wire [8:0] fill_addr = {route_head.slot, fill_line[8:1]};
+    wire [9:0] fill_line = route_head.line + 10'(route_got);
+    wire [8:0] fill_addr = fill_line[9:1];
     always_ff @(posedge clk)
         if (rsp_take) begin
             case ({route_head.dest, fill_line[0]})
@@ -553,33 +582,56 @@ module virge_s2d (
     wire [5:0] skip_bits = img_first ? {1'b0, fdo, 3'b000} : 6'd0;
 
     // ======================================================== pixel unit
-    // A: address the line buffers and take the image data; B: pick the
-    // bytes out of the lines; C: ROP, clip and transparency; D: collect the
-    // bytes into lines for the write queue.
-    typedef enum logic [1:0] {P_WAIT, P_SETUP, P_RUN, P_FLUSH} pixel_state_t;
-    pixel_state_t pstate;
-    span_t ps;                     // the span being drawn
+    // Spans follow each other without a gap: the next one is set up while
+    // the one before is drawn. A: address the line buffers, take the image
+    // data and the pattern; B: pick the bytes out of the lines; C: ROP, clip
+    // and transparency; D: collect the bytes into lines for the write queue.
+
+    // Setup of the next span: buffer offsets (ring byte offsets for the
+    // buffers, the byte address for the writes), pattern row, clip row.
+    logic nx_valid;
+    span_t nx_s;
+    logic [13:0] nx_doff, nx_soff;
+    logic [21:0] nx_daddr;
+    logic [191:0] nx_pat_row;
+    logic [7:0] nx_mono_row;
+    logic nx_yin;
+    ring_ptr_t nx_s_end, nx_d_end;
+
+    // The span being drawn.
+    logic p_act;
+    span_t ps;
     logic [11:0] pi;               // pixels issued
-    logic [12:0] doff, soff;       // buffer byte offsets of the next pixel
+    logic [13:0] doff, soff;       // ring byte offsets of the next pixel
+    logic [21:0] daddr;            // its destination byte address
     logic signed [12:0] px;
     logic [191:0] pat_row;         // the pattern's row for this span (colour)
     logic [7:0] mono_row;
-    line_t ps_base;                // memory line of buffer line 0
+    logic p_yin;                   // the span's row is inside the clip rectangle
+    ring_ptr_t p_s_end, p_d_end;
 
-    // The write queue keeps room for what the pipeline holds.
-    wire adv = wq_count <= 5'd11;
+    // The write queue keeps room for what the pipeline holds; stage D stops
+    // for a clock when two finished lines must leave at once.
+    logic conflict;
+    wire adv = wq_count <= 5'd11 && !conflict;
     wire need_data = ids && is_blit;
-    wire issue = pstate == P_RUN && pi != ps.n && adv && (!need_data || img_avail);
+    wire issue = p_act && adv && (!need_data || img_avail);
     wire last_pixel = pi + 12'd1 == ps.n;
+    wire span_end = issue && last_pixel;
+    wire load_act = nx_valid && (!p_act || span_end);
+    wire [15:0] ready_diff = rsp_total - flight_head.ready_at;
+    wire head_ready = !flight_empty && !ready_diff[15];
+    wire load_nx = head_ready && (!nx_valid || load_act);
+    assign flight_pop = load_nx;
 
-    // Buffer reads: lines l and l + 1 of the slot (even and odd banks).
-    function automatic logic [17:0] pair_addr(input logic slot_i, input logic [12:0] off);
-        logic [8:0] l;
-        l = off[12:4];
+    // Buffer reads: ring lines l and l + 1 (even and odd banks).
+    function automatic logic [17:0] pair_addr(input logic [13:0] off);
+        logic [9:0] l;
+        l = off[13:4];
         // {even address, odd address}
-        return {slot_i, l[0] ? l[8:1] + 8'd1 : l[8:1], slot_i, l[8:1]};
+        return {l[0] ? l[9:1] + 9'd1 : l[9:1], l[9:1]};
     endfunction
-    wire [17:0] d_pair = pair_addr(pixel_slot, doff), s_pair = pair_addr(pixel_slot, soff);
+    wire [17:0] d_pair = pair_addr(doff), s_pair = pair_addr(soff);
     logic [127:0] d_even_q, d_odd_q, s_even_q, s_odd_q;
     always_ff @(posedge clk)
         if (adv) begin
@@ -590,24 +642,28 @@ module virge_s2d (
         end
 
     // Stage B inputs (registered at issue).
-    logic b_valid, b_last, b_first;
-    logic [12:0] b_doff, b_soff;
+    logic b_valid, b_first, b_first_line, b_last_line, b_yin;
+    logic [4:0] b_doff, b_soff;    // ring line parity and byte in the line
+    line_t b_dline;
     logic signed [12:0] b_x;
-    logic [23:0] b_img;
+    logic [23:0] b_img, b_pat;
     logic b_mono;
     // Stage C inputs.
-    logic c_valid, c_last, c_mask;
-    logic [12:0] c_doff;
+    logic c_valid, c_mask;
+    line_t c_dline;
+    logic [3:0] c_dbyte;
     logic [23:0] c_s, c_p, c_d;
     logic c_key_hit;
     // Stage D inputs.
-    logic d_valid, d_last, d_mask;
-    logic [12:0] d_doff;
+    logic d_valid, d_mask;
+    line_t d_dline;
+    logic [3:0] d_dbyte;
     logic [23:0] d_out;
 
-    // Three bytes at a byte offset of the line pair {line l + 1, line l}.
+    // Three bytes at a byte offset of the line pair {line l + 1, line l};
+    // off[4] is line l's parity.
     function automatic logic [23:0] window(input logic [127:0] even_q, input logic [127:0] odd_q,
-                                           input logic [12:0] off);
+                                           input logic [4:0] off);
         logic [255:0] pair;
         pair = off[4] ? {even_q, odd_q} : {odd_q, even_q};
         return pair[{1'b0, off[3:0], 3'b000} +: 24];
@@ -622,10 +678,9 @@ module virge_s2d (
 
     wire signed [12:0] clip_lx = $signed({2'b00, clip_l}), clip_rx = $signed({2'b00, clip_r});
     wire signed [12:0] clip_ty = $signed({2'b00, clip_t}), clip_by = $signed({2'b00, clip_b});
-    wire y_inside = ps.y >= clip_ty && ps.y <= clip_by;
 
     // Pattern: screen aligned, entry (X mod 8, Y mod 8). Mono: MSB leftmost.
-    wire [2:0] pat_col = b_x[2:0];
+    wire [2:0] pat_col = px[2:0];
     wire [23:0] pattern_pixel =
         !is_blit ? regs.pat_fg[23:0] :
         mp ? (mono_row[3'd7 - pat_col] ? regs.pat_fg[23:0] : regs.pat_bg[23:0]) :
@@ -638,9 +693,9 @@ module virge_s2d (
     // on the first and last scan lines).
     wire before0 = line_dir ? b_x < $signed({2'b00, lxend0}) : b_x > $signed({2'b00, lxend0});
     wire after1 = line_dir ? b_x > $signed({2'b00, lxend1}) : b_x < $signed({2'b00, lxend1});
-    wire line_masked = is_line && (b_first ? (ps.first_line && before0) || (ps.last_line && after1)
+    wire line_masked = is_line && (b_first ? (b_first_line && before0) || (b_last_line && after1)
                                            : before0 || after1);
-    wire clip_masked = hc && !(y_inside && b_x >= clip_lx && b_x <= clip_rx);
+    wire clip_masked = hc && !(b_yin && b_x >= clip_lx && b_x <= clip_rx);
 
     // Source for stage C.
     wire [23:0] b_source = !is_blit ? regs.pat_fg[23:0] :
@@ -653,101 +708,134 @@ module virge_s2d (
                                  bpp == 2'd1 ? b_img[7:0] == key_byte :
                                  bpp == 2'd2 && b_img[15:0] == regs.src_fg[15:0]);
 
-    // The span is done once its last lines are in the write queue.
-    wire flush_step = pstate == P_FLUSH && !(adv && d_valid) && !wq_full && !wq_push;
-    assign pixel_free = flush_step && acc_used == 2'b00;
-
-    // Accumulators: one line per parity.
-    logic [8:0] acc_line [2];
+    // Accumulators: one memory line per parity. A line is finished once a
+    // pixel arrives that does not touch it, or when the unit runs dry.
+    line_t acc_line [2];
     logic [15:0] acc_sel [2];
     logic [127:0] acc_data [2];
     logic [1:0] acc_used;
 
     // The lines stage D's pixel touches.
-    wire [12:0] d_end = d_doff + 13'(bpp) - 13'd1;
-    wire [8:0] d_l0 = d_doff[12:4], d_l1 = d_end[12:4];
+    wire [4:0] d_end = {1'b0, d_dbyte} + 5'(bpp) - 5'd1;
+    wire line_t d_l0 = d_dline;
+    wire line_t d_l1 = d_end[4] ? d_dline + 1'b1 : d_dline;
+    logic [1:0] stale;
+    always_comb
+        for (int k = 0; k < 2; k++)
+            stale[k] = acc_used[k] && acc_line[k] != d_l0 && acc_line[k] != d_l1;
+    assign conflict = d_valid && stale[0] && stale[1] && acc_sel[0] != '0 && acc_sel[1] != '0;
+    // Room for a line leaving outside the pipeline's own allowance.
+    wire flush_room = wq_count <= 5'd13;
+    wire dry = !p_act && !nx_valid && !b_valid && !c_valid && !d_valid;
+    assign quiet = dry && flight_empty && acc_used == 2'b00 && wq_empty && !wq_push;
 
     always_ff @(posedge clk) begin
         wq_push <= 1'b0;
         if (clear) begin
-            pstate <= P_WAIT;
-            pixel_slot <= 1'b0;
+            nx_valid <= 1'b0;
+            p_act <= 1'b0;
+            s_rp <= '0;
+            d_rp <= '0;
             b_valid <= 1'b0;
             c_valid <= 1'b0;
             d_valid <= 1'b0;
             acc_used <= '0;
         end else begin
-            case (pstate)
-                P_WAIT:
-                    if (slot_ready[pixel_slot]) begin
-                        ps <= slot[pixel_slot].s;
-                        pstate <= P_SETUP;
-                    end
-                P_SETUP: begin
-                    pi <= '0;
-                    px <= ps.x;
-                    doff <= {9'h0, ps.d_lo[3:0]} + (ps.dir ? 13'd0 : ps.bytes - 13'(bpp));
-                    soff <= {9'h0, ps.s_lo[3:0]} + (ps.dir ? 13'd0 : ps.bytes - 13'(bpp));
-                    ps_base <= ps.d_lo[21:4];
-                    for (int k = 0; k < 6; k++)
-                        pat_row[k*32 +: 32] <= pattern[6'(k) + (bpp == 2'd1 ? {3'b000, ps.y[2:0]} << 1 :
-                                                                 bpp == 2'd2 ? {3'b000, ps.y[2:0]} << 2 :
-                                                                 6'({ps.y[2:0], 1'b0}) + 6'({ps.y[2:0], 2'b00}))];
-                    mono_row <= ps.y[2] ? regs.mono1[{ps.y[1:0], 3'b000} +: 8] : regs.mono0[{ps.y[1:0], 3'b000} +: 8];
-                    pstate <= P_RUN;
-                end
-                P_RUN:
-                    if (issue) begin
-                        pi <= pi + 12'd1;
-                        px <= ps.dir ? px + 13'sd1 : px - 13'sd1;
-                        doff <= ps.dir ? doff + 13'(bpp) : doff - 13'(bpp);
-                        soff <= ps.dir ? soff + 13'(bpp) : soff - 13'(bpp);
-                    end
-                P_FLUSH: ;
-                default: ;
-            endcase
+            if (load_nx) begin
+                logic [12:0] start;
+                span_t h;
+                h = flight_head.s;
+                start = h.dir ? 13'd0 : h.bytes - 13'(bpp);
+                nx_s <= h;
+                nx_doff <= {flight_head.d_ring, h.d_lo[3:0]} + 14'(start);
+                nx_soff <= {flight_head.s_ring, h.s_lo[3:0]} + 14'(start);
+                nx_daddr <= h.d_lo + 22'(start);
+                for (int k = 0; k < 6; k++)
+                    nx_pat_row[k*32 +: 32] <= pattern[6'(k) + (bpp == 2'd1 ? {3'b000, h.y[2:0]} << 1 :
+                                                                bpp == 2'd2 ? {3'b000, h.y[2:0]} << 2 :
+                                                                6'({h.y[2:0], 1'b0}) + 6'({h.y[2:0], 2'b00}))];
+                nx_mono_row <= h.y[2] ? regs.mono1[{h.y[1:0], 3'b000} +: 8] : regs.mono0[{h.y[1:0], 3'b000} +: 8];
+                nx_yin <= h.y >= clip_ty && h.y <= clip_by;
+                nx_s_end <= flight_head.s_end;
+                nx_d_end <= flight_head.d_end;
+                nx_valid <= 1'b1;
+            end else if (load_act)
+                nx_valid <= 1'b0;
+
+            // The span gives its ring lines back once its last pixel has
+            // read them.
+            if (span_end) begin
+                s_rp <= p_s_end;
+                d_rp <= p_d_end;
+            end
+            if (load_act) begin
+                p_act <= 1'b1;
+                ps <= nx_s;
+                pi <= '0;
+                px <= nx_s.x;
+                doff <= nx_doff;
+                soff <= nx_soff;
+                daddr <= nx_daddr;
+                pat_row <= nx_pat_row;
+                mono_row <= nx_mono_row;
+                p_yin <= nx_yin;
+                p_s_end <= nx_s_end;
+                p_d_end <= nx_d_end;
+            end else if (span_end)
+                p_act <= 1'b0;
+            else if (issue) begin
+                pi <= pi + 12'd1;
+                px <= ps.dir ? px + 13'sd1 : px - 13'sd1;
+                doff <= ps.dir ? doff + 14'(bpp) : doff - 14'(bpp);
+                soff <= ps.dir ? soff + 14'(bpp) : soff - 14'(bpp);
+                daddr <= ps.dir ? daddr + 22'(bpp) : daddr - 22'(bpp);
+            end
 
             if (adv) begin
                 // A -> B
                 b_valid <= issue;
-                b_last <= last_pixel;
                 b_first <= pi == 12'd0 && !ps.cont;
-                b_doff <= doff;
-                b_soff <= soff;
+                b_first_line <= ps.first_line;
+                b_last_line <= ps.last_line;
+                b_yin <= p_yin;
+                b_doff <= doff[4:0];
+                b_soff <= soff[4:0];
+                b_dline <= daddr[21:4];
                 b_x <= px;
                 b_img <= img_pixel & fmt_mask;
                 b_mono <= img_mono_bit;
+                b_pat <= pattern_pixel;
                 // B -> C
                 c_valid <= b_valid;
-                c_last <= b_last;
-                c_doff <= b_doff;
+                c_dline <= b_dline;
+                c_dbyte <= b_doff[3:0];
                 c_s <= b_source & fmt_mask;
-                c_p <= pattern_pixel & fmt_mask;
+                c_p <= b_pat & fmt_mask;
                 c_d <= window(d_even_q, d_odd_q, b_doff) & fmt_mask;
                 c_key_hit <= key_hit;
                 c_mask <= !de || line_masked || clip_masked;
                 // C -> D
                 d_valid <= c_valid;
-                d_last <= c_last;
-                d_doff <= c_doff;
+                d_dline <= c_dline;
+                d_dbyte <= c_dbyte;
                 d_out <= rop3(rop, c_p, c_s, c_d);
                 d_mask <= c_mask || c_key_hit;
             end
 
-            // D: collect. Lines the pixel does not touch are complete.
             if (adv && d_valid) begin
+                // D: lines the pixel does not touch are finished.
                 for (int k = 0; k < 2; k++)
-                    if (acc_used[k] && acc_line[k] != d_l0 && acc_line[k] != d_l1) begin
+                    if (stale[k]) begin
                         acc_used[k] <= 1'b0;
                         if (acc_sel[k] != '0) begin
                             wq_push <= 1'b1;
-                            wq_in <= '{line: ps_base + line_t'(acc_line[k]), sel: acc_sel[k], data: acc_data[k]};
+                            wq_in <= '{line: acc_line[k], sel: acc_sel[k], data: acc_data[k]};
                         end
                     end
                 // Each accumulator holds lines of its parity; a pixel
                 // touches one line, or two neighbours.
                 for (int k = 0; k < 2; k++) begin
-                    logic [8:0] l;
+                    line_t l;
                     l = k[0] == d_l0[0] ? d_l0 : d_l1;
                     if (l[0] == k[0]) begin
                         logic [15:0] sel;
@@ -757,9 +845,9 @@ module virge_s2d (
                         sel = keep ? acc_sel[k] : '0;
                         bytes = keep ? acc_data[k] : '0;
                         for (int b = 0; b < 3; b++) begin
-                            logic [12:0] o;
-                            o = d_doff + 13'(b);
-                            if (b < 32'(bpp) && o[12:4] == l && !d_mask) begin
+                            logic [4:0] o;
+                            o = {1'b0, d_dbyte} + 5'(b);
+                            if (b < 32'(bpp) && (o[4] ? d_l1 : d_l0) == l && !d_mask) begin
                                 sel[o[3:0]] = 1'b1;
                                 bytes[{o[3:0], 3'b000} +: 8] = d_out[b*8 +: 8];
                             end
@@ -770,26 +858,15 @@ module virge_s2d (
                         acc_used[k] <= 1'b1;
                     end
                 end
-                if (d_last) pstate <= P_FLUSH;
-            end
-
-            // Flush: the span's last lines, one per clock.
-            if (flush_step) begin
-                if (acc_used[0]) begin
-                    acc_used[0] <= 1'b0;
-                    if (acc_sel[0] != '0) begin
-                        wq_push <= 1'b1;
-                        wq_in <= '{line: ps_base + line_t'(acc_line[0]), sel: acc_sel[0], data: acc_data[0]};
-                    end
-                end else if (acc_used[1]) begin
-                    acc_used[1] <= 1'b0;
-                    if (acc_sel[1] != '0) begin
-                        wq_push <= 1'b1;
-                        wq_in <= '{line: ps_base + line_t'(acc_line[1]), sel: acc_sel[1], data: acc_data[1]};
-                    end
-                end else begin
-                    pixel_slot <= !pixel_slot;
-                    pstate <= P_WAIT;
+            end else if (flush_room && (conflict || (dry && acc_used != 2'b00))) begin
+                // One line leaves: the first of two that must (stage D
+                // waits), or what is left once the unit runs dry.
+                logic k;
+                k = !acc_used[0];
+                acc_used[k] <= 1'b0;
+                if (acc_sel[k] != '0) begin
+                    wq_push <= 1'b1;
+                    wq_in <= '{line: acc_line[k], sel: acc_sel[k], data: acc_data[k]};
                 end
             end
         end
@@ -864,7 +941,7 @@ module virge_s2d (
             reads_out <= '0;
             writes_out <= '0;
         end else begin
-            reads_out <= reads_out + (read_accept ? 10'(run) : 10'd0) - (rsp_valid ? 10'd1 : 10'd0);
+            reads_out <= reads_out + (read_accept ? 12'(run) : 12'd0) - (rsp_valid ? 12'd1 : 12'd0);
             writes_out <= writes_out + (write_accept ? 10'd1 : 10'd0) - (write_done ? 10'd1 : 10'd0);
         end
     end
@@ -873,8 +950,8 @@ module virge_s2d (
     // Busy from launch until every span is drawn and its writes have reached
     // memory.
     logic running, walked;
-    wire drained = walked && span_empty && !issuing && slot_busy == 2'b00 && wq_empty &&
-                   writes_out == '0 && !wq_push && !walk_push && !push_q;
+    wire drained = walked && span_empty && !issuing && quiet && writes_out == '0 &&
+                   !walk_push && !push_q;
     wire finish = running && drained && !launch;
     // PYSTART goes back on the clock busy falls, before the register file
     // takes the next write.
