@@ -1,8 +1,9 @@
-// Verilator testbench for the S3 ViRGE/DX core (virge.sv), phases 1 and 2:
+// Verilator testbench for the S3 ViRGE/DX core (virge.sv), phases 1 to 3:
 // host interface, PCI configuration, extended registers, address decode,
 // FIFOs, status and interrupts, S3d register file, the CPU path to video
 // memory through the MIU, VGA (registers, graphics controller, CRTC timing,
-// DAC) and the display, compared frame by frame with 86Box's renderer.
+// DAC), the display, compared frame by frame with 86Box's renderer, and the
+// S3d 2D unit, compared with 86Box's video memory after every command.
 //
 // The reference is 86Box's vid_s3_virge.c at a pinned commit, patched by
 // virge_reference_patch.py and run in the stub environment of
@@ -28,6 +29,16 @@
 //   - No PCI capability bytes above the header.
 //   - SR09 bit 7: with MMIO enabled, port accesses to SR08 and up and CR19
 //     and up are ignored and read FFh (86Box does not implement the bit).
+//   - 2D transparency (19.3, CMD_SET bit 9) only for image transfers, colour
+//     only at 8 and 16 bpp, comparing the pixel. 86Box also keys screen
+//     sources and 24 bpp, and compares the whole rest of the image dword.
+//   - 2D FDO (bits 13-12) skips leading bytes of the first image dword, and
+//     DE (bit 5) clear draws nothing. 86Box ignores both.
+//   - 2D ITA (bits 11-10): the next line starts with what is left after the
+//     alignment, even less than a pixel. 86Box drops a colour pixel's
+//     leftover bits at a line end and garbles a remainder below a pixel.
+//   - Rectangle fill, line and polygon force the pattern to PAT_FG_CLR
+//     (19.3, ROPs); 86Box patterns polygons.
 // Compared against the databook model here instead of 86Box:
 //   - MM8504: interrupt enables at the databook positions (HD 7, CD 12,
 //     3DF 13), free S3d slots and engine idle from the real FIFO, bit 3 for
@@ -79,6 +90,21 @@
 //     into the expected picture itself.
 //   - Frames: 86Box renders the CRTC's own raster; the core scales it into
 //     1280x720 HDMI, and compare_frame samples the reference the same way.
+// 86Box behaviour the blit test stays clear of:
+//   - All image transfers are dwords (19.3, ITA); 86Box takes byte and word
+//     writes as 8 or 16 bits (mono ones from the wrong end), and does not
+//     decode the alternate image port at D000h-EFFFh. The test writes
+//     dwords below 8000h.
+//   - BitBLTs whose source overlaps the destination in the wrong scan
+//     direction: 86Box reads back what it has just written, pixel by pixel.
+//   - Line X beyond 12 bits signed; polygon edges outside X 1-2046, where
+//     86Box's span loop never ends; rows past the end of video memory.
+//   - AE left set re-launches the old command on the next command's last
+//     register in both, but a waiting image transfer then holds the core's
+//     S3d FIFO, as on the chip, where 86Box moves on. The test ends
+//     autoexecute with a NOP, as a driver must.
+//   - An engine reset in the middle of a command: 86Box finished it, so the
+//     reference takes the core's video memory afterwards.
 #include <verilated.h>
 #include "Vvirge.h"
 #include "Vvirge___024root.h"
@@ -217,6 +243,9 @@ struct Tb {
             r.due = std::max(cycle + lat, ddr.last_due + 1);
             ddr.last_due = r.due;
             if (r.we) {
+                static const char *watch = std::getenv("VIRGE_WATCH");
+                if (watch && r.line == std::strtoul(watch, nullptr, 0))
+                    std::fprintf(stderr, "write line %x sel %04x at %llu\n", r.line, r.sel, (unsigned long long) cycle);
                 CHECK(r.sel != 0, "write with no byte enabled at line %x", r.line);
                 ddr.writes++;
                 ddr.write_bytes += __builtin_popcount(r.sel);
@@ -302,14 +331,17 @@ struct Tb {
         uint64_t start = cycle;
         while (!host_accepted) {
             tick();
-            if (cycle - start > 200000) { std::fprintf(stderr, "host access %x not accepted\n", addr); std::exit(1); }
+            if (cycle - start > 4000000) {
+                std::fprintf(stderr, "host access %x not accepted\n", addr);
+                std::exit(1);
+            }
         }
         top->host_valid = 0;
         if (hit) *hit = host_hit;
         if (we) return 0;
         while (!host_rvalid) {
             tick();
-            if (cycle - start > 200000) { std::fprintf(stderr, "host read %x not answered\n", addr); std::exit(1); }
+            if (cycle - start > 4000000) { std::fprintf(stderr, "host read %x not answered\n", addr); std::exit(1); }
         }
         host_rvalid = false;
         return host_rdata;
@@ -1254,6 +1286,11 @@ void test_s3d(int steps) {
             static const uint8_t sels[] = {0xf, 0xf, 0x1, 0x2, 0x4, 0x8, 0x3, 0xc, 0x6};
             uint8_t sel = sels[rnd(9)];
             uint32_t v = rng();
+            // CMD_SET keeps a NOP command (bits 30-27), so nothing draws.
+            if ((off & 0x3fc) == 0x100) {
+                sel |= 0x8;
+                v |= 0xfu << 27;
+            }
             tb->access(SPACE_MEMORY, mmio_addr(off), sel, true, v);
             s3d.write(off, sel, v);
         } else {
@@ -1268,8 +1305,446 @@ void test_s3d(int steps) {
     std::printf("  %llu launches\n", (unsigned long long) s3d.launches);
 }
 
+// ------------------------------------------------------------ 2D engine
+// Random 2D commands (BitBLT from the screen or from image transfers,
+// rectangle fill, line, polygon) on both sides; all of video memory is
+// compared whenever the engine has gone idle.
+bool blit_trace = std::getenv("VIRGE_TRACE") != nullptr;
+void s3d_reg(uint32_t off, uint32_t v) {
+    if (blit_trace) std::fprintf(stderr, "    %04x <- %08x\n", off, v);
+    mem_write(mmio_addr(off), 4, v);
+    s3d.write(off, 0xf, v);
+}
+
+// Wait for the engine as a driver does, polling back to back, however long
+// the command runs.
+void wait_engine() {
+    uint32_t a = mmio_addr(0x8504);
+    for (uint64_t limit = tb->cycle + 20'000'000; tb->cycle < limit;)
+        if (((mem_read_core(a, 4) >> 8) & 0x3f) == 0x30) return;
+    auto *r = tb->top->rootp;
+    std::fprintf(stderr, "S3d engine never went idle: CMD_SET %08x, walker %d, pixel unit %d, slots busy %d, "
+                 "image data active %d, %d reads and %d writes outstanding\n",
+                 r->virge__DOT__s2d__DOT__cmd, r->virge__DOT__s2d__DOT__walk, r->virge__DOT__s2d__DOT__pstate,
+                 r->virge__DOT__s2d__DOT__slot_busy, r->virge__DOT__s2d__DOT__img_active,
+                 r->virge__DOT__s2d__DOT__reads_out, r->virge__DOT__s2d__DOT__writes_out);
+    std::exit(1);
+}
+
+int vram_mismatches(const char *what) {
+    const uint8_t *ref = ref_vram();
+    int bad = 0;
+    for (uint32_t a = 0; a < VRAM_BYTES; a++)
+        if (tb->ddr.mem[a] != ref[a]) {
+            if (bad < 6) std::fprintf(stderr, "  %s: VRAM %06x core %02x reference %02x\n", what, a,
+                                      tb->ddr.mem[a], ref[a]);
+            bad++;
+        }
+    return bad;
+}
+
+// Doublewords an image transfer takes (databook 19.3, ITA and FDO): pixels
+// use the bits in order, a colour pixel may straddle two doublewords, and
+// at the end of each row the rest is dropped to the ITA boundary; the next
+// row starts with what is left.
+int image_dwords(int w, int h, int bytes, bool mono, int ita, int fdo) {
+    int pb = mono ? 1 : bytes * 8;
+    int mask = ita == 0 ? ~7 : ita == 1 ? ~15 : ~31;
+    int bits = 0, carried = 0, dwords = 0;
+    bool first = true;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            while (mono ? bits == 0 : carried + bits < pb) {
+                if (!mono && bits) { carried += bits; bits = 0; }
+                bits = 32 - (first ? fdo * 8 : 0);
+                first = false;
+                dwords++;
+            }
+            bits -= mono ? 1 : pb - carried;
+            carried = 0;
+        }
+        bits &= mask;
+    }
+    return dwords;
+}
+
+// A destination stride: mostly anything, sometimes shorter than a row, so
+// rows overlap and each must see the one drawn before it.
+uint32_t random_stride() { return 8 * (1 + (uint32_t) rnd(chance(0.15) ? 8 : 511)); }
+
+uint32_t random_rop() {
+    static const uint8_t common[] = {0xcc, 0xcc, 0xf0, 0xf0, 0x00, 0xff, 0x55, 0x5a, 0x66, 0x88, 0xee,
+                                     0xbb, 0xc0, 0xaa, 0x33, 0x0f, 0xb8, 0xe2};
+    return chance(0.5) ? common[rnd(sizeof common)] : (uint32_t) rnd(256);
+}
+
+// Bytes a coordinate pair of rows covers, for overlap checks.
+struct Range { uint32_t lo, hi; };
+bool disjoint(Range a, Range b) { return a.hi <= b.lo || b.hi <= a.lo; }
+
+void test_blit(int commands) {
+    enable_card();
+    open_locks();
+    preload_vram();
+    // Status and register reads may sit behind the engine: give the S3d
+    // FIFO a clean start with a NOP.
+    s3d_reg(0xa500, 0x78000000);
+    wait_engine();
+    struct Poly { bool valid = false; int64_t l, r; } poly;   // edges as left by the last polygon
+    int counts[6] = {};
+    int batch = 0, resets = 0;
+    bool prev_ae = false;
+    for (int c = 0; c < commands; c++) {
+        if (blit_trace) std::fprintf(stderr, "command %d\n", c);
+        int bpp_sel = (int) rnd(3), bytes = bpp_sel + 1;
+        int kind = (int) rnd(100);
+        bool hc = chance(0.3), de = !chance(0.05), ae = chance(0.2);
+        uint32_t rop = random_rop() << 17;
+        uint32_t fmt = (uint32_t) bpp_sel << 2;
+        if (bpp_sel == 2 && chance(0.1)) fmt = (uint32_t) (3 + rnd(5)) << 2;   // reserved: 24 bpp
+        // Clip rectangle (always written; HC decides).
+        uint32_t cl = rnd(1024), cr = cl + rnd(1100), ct = rnd(1024), cb = ct + rnd(1100);
+        s3d_reg(0xa4dc, (std::min<uint32_t>(cl, 2047) << 16) | std::min<uint32_t>(cr, 2047));
+        s3d_reg(0xa4e0, (std::min<uint32_t>(ct, 2047) << 16) | std::min<uint32_t>(cb, 2047));
+        uint32_t base_cmd = (hc ? 2u : 0) | fmt | (de ? 0x20u : 0) | rop | (ae ? 1u : 0);
+        // With AE left set, the next command's last register would launch
+        // the old command again: a NOP with AE clear ends it, as a driver
+        // must.
+        if (prev_ae && !ae) s3d_reg(0xa500, 0x78000000);
+        prev_ae = ae;
+        if (kind < 50) {
+            // BitBLT. Width and height: mostly small, sometimes long rows.
+            bool image = chance(0.4);
+            int w = chance(0.1) ? 1 + (int) rnd(2048) : 1 + (int) rnd(chance(0.5) ? 16 : 200);
+            int h = 1 + (int) rnd(w > 400 ? 4 : chance(0.3) ? 4 : 48);
+            if (chance(0.02)) h = 0;
+            bool xp = chance(0.5), yp = chance(0.5);
+            uint32_t dstr = 8 * (1 + (uint32_t) rnd(511)), sstr = 8 * (1 + (uint32_t) rnd(511));
+            if (image) dstr = random_stride();
+            bool scroll = !image && chance(0.3);
+            if (scroll) dstr = sstr = 8 * (uint32_t) ((w * bytes + 7) / 8 + rnd(64));
+            uint32_t dx = rnd(2048), dy = rnd(1400), sx = rnd(2048), sy = rnd(1400);
+            uint32_t dbase = 0x4000 + 8 * (uint32_t) rnd(0x40000), sbase = 0x4000 + 8 * (uint32_t) rnd(0x40000);
+            if (scroll) {
+                // One surface: source and destination in the same rows, the
+                // directions a driver picks so nothing is read after it is
+                // overwritten. Coordinates are the first pixel drawn.
+                sbase = dbase;
+                uint32_t x0 = rnd(2048 - std::min(w, 2047)), y0 = rnd(1200);
+                uint32_t x1 = std::min<uint32_t>(2048 - w, x0 + rnd(64) - std::min<uint32_t>(x0, 32));
+                uint32_t y1 = y0 + rnd(64) - std::min<uint32_t>(y0, 32);
+                xp = x1 <= x0;
+                yp = y1 <= y0;
+                sx = xp ? x0 : x0 + w - 1;
+                dx = xp ? x1 : x1 + w - 1;
+                sy = yp ? y0 : y0 + h - 1;
+                dy = yp ? y1 : y1 + h - 1;
+            } else {
+                if (!yp) { dy += h; sy += h; }
+            }
+            // Keep every row inside memory: the reference does not wrap a
+            // pixel at the end of it.
+            auto rows = [&](uint32_t base, uint32_t y, uint32_t str) {
+                uint32_t top = yp ? y : y - (h ? h - 1 : 0);
+                return Range{base + top * str, base + (top + h) * str + 2048 * 3};
+            };
+            Range d = rows(dbase, dy, dstr), s = rows(sbase, sy, sstr);
+            if (d.hi > VRAM_BYTES || s.hi > VRAM_BYTES) { c--; continue; }
+            uint32_t cmd = base_cmd | (xp ? 1u << 25 : 0) | (yp ? 1u << 26 : 0);
+            bool mono = image && chance(0.5);
+            int ita = (int) rnd(4), fdo = (int) rnd(4);
+            bool tp = chance(0.3);
+            if (image) cmd |= 0x80 | (mono ? 0x40 : 0) | (uint32_t) ita << 10 | (uint32_t) fdo << 12;
+            else if (chance(0.1)) cmd |= 0x40;   // MS without IDS: colour (as 86Box)
+            if (tp) cmd |= 0x200;
+            // A screen source must not overlap the destination unless it is
+            // the scroll case above.
+            if (!image && !scroll && !disjoint(d, s)) { c--; continue; }
+            bool mp = chance(0.4);
+            if (mp) cmd |= 0x100;
+            // Pattern, colours.
+            if (mp) {
+                s3d_reg(0xa4e8, rng());
+                s3d_reg(0xa4ec, rng());
+            } else {
+                for (int k = 0; k < 16 * bytes; k++) s3d_reg(0xa100 + 4 * k, rng());
+            }
+            s3d_reg(0xa4f0, rng() & 0xffffff);
+            s3d_reg(0xa4f4, rng() & 0xffffff);
+            uint32_t key = rng() & 0xffffff;
+            if (bytes == 1) key = (key & ~0xff00u) | (key & 0xff) << 8;   // DATA 1 = DATA 2 (19.3)
+            s3d_reg(0xa4f8, rng() & 0xffffff);
+            s3d_reg(0xa4fc, key);
+            s3d_reg(0xa4d4, sbase);
+            s3d_reg(0xa4d8, dbase);
+            s3d_reg(0xa4e4, dstr << 16 | sstr);
+            s3d_reg(0xa504, (uint32_t) (w - 1) << 16 | (uint32_t) h);
+            s3d_reg(0xa508, sx << 16 | (sy & 0x7ff));
+            if (ae) {
+                s3d_reg(0xa500, cmd);
+                s3d_reg(0xa50c, dx << 16 | (dy & 0x7ff));
+            } else {
+                s3d_reg(0xa50c, dx << 16 | (dy & 0x7ff));
+                s3d_reg(0xa500, cmd);
+            }
+            if (image) {
+                // Image data: random, with the key's bytes common so the
+                // colour key matches now and then.
+                int n = h ? image_dwords(w, h, bytes, mono, ita, fdo) : 0;
+                if (blit_trace) std::fprintf(stderr, "    %d image dwords\n", n);
+                for (int k = 0; k < n; k++) {
+                    uint32_t v = rng();
+                    if (!mono && tp)
+                        for (int b = 0; b < 4; b++)
+                            if (chance(0.4)) {
+                                uint32_t kb = (key >> 8 * (b % bytes)) & 0xff;
+                                v = (v & ~(0xffu << 8 * b)) | kb << 8 * b;
+                            }
+                    if (blit_trace && k < 3) std::fprintf(stderr, "    image %08x\n", v);
+                    mem_write(mmio_addr(4 * (uint32_t) (k & 0x1fff)), 4, v);
+                }
+                counts[mono ? 1 : 2]++;
+            } else
+                counts[0]++;
+        } else if (kind < 65) {
+            // Rectangle fill (MP set, as 19.3 asks for).
+            int w = 1 + (int) rnd(chance(0.1) ? 2048 : 300), h = 1 + (int) rnd(w > 400 ? 4 : 64);
+            uint32_t dstr = random_stride();
+            uint32_t dx = rnd(2048), dy = rnd(1400), dbase = 0x4000 + 8 * (uint32_t) rnd(0x40000);
+            bool xp = chance(0.5), yp = chance(0.5);
+            if (!yp) dy += h;
+            uint32_t top = yp ? dy : dy - (h - 1);
+            if (dbase + (top + h) * dstr + 6144 > VRAM_BYTES) { c--; continue; }
+            s3d_reg(0xa4f4, rng() & 0xffffff);
+            s3d_reg(0xa4d8, dbase);
+            s3d_reg(0xa4e4, dstr << 16 | 8);
+            s3d_reg(0xa504, (uint32_t) (w - 1) << 16 | (uint32_t) h);
+            uint32_t cmd = base_cmd | 0x100 | 2u << 27 | (xp ? 1u << 25 : 0) | (yp ? 1u << 26 : 0);
+            if (ae) {
+                s3d_reg(0xa500, cmd);
+                s3d_reg(0xa50c, dx << 16 | dy);
+            } else {
+                s3d_reg(0xa50c, dx << 16 | dy);
+                s3d_reg(0xa500, cmd);
+            }
+            counts[3]++;
+        } else if (kind < 85) {
+            // Line, drawn from the bottom (LYSTART) up, LYCNT scan lines.
+            int cnt = 1 + (int) rnd(chance(0.2) ? 600 : 64);
+            int y0 = cnt - 1 + (int) rnd(2048 - cnt);
+            int x0 = (int) rnd(2048), x1 = (int) rnd(2048);
+            if (chance(0.5)) x1 = std::clamp(x0 + (int) rnd(129) - 64, 0, 2047);
+            bool dir = x1 >= x0;
+            int64_t ldx = cnt > 1 ? ((int64_t) (x1 - x0) << 20) / (cnt - 1) : (int64_t) (x1 - x0) << 20;
+            int64_t xs = ((int64_t) x0 << 20) + (cnt > 1 ? ldx / 2 : 0) + (int64_t) rnd(1 << 19);
+            uint32_t e0 = x0, e1 = x1;
+            if (chance(0.3)) {
+                // Arbitrary values, X kept inside 12 bits signed.
+                ldx = (int64_t) rnd(1u << 24) - (1 << 23);
+                if (chance(0.3)) ldx = ((int64_t) rnd(4096) - 2048) << 20;
+                xs = ((int64_t) rnd(4096) - 2048) << 20 | (int64_t) rnd(1 << 20);
+                e0 = rnd(2048);
+                e1 = rnd(2048);
+                dir = chance(0.5);
+            }
+            // The X accumulator stays inside 12 bits signed (LXSTART's
+            // integer part) on every scan line it is used for.
+            int64_t last = xs + ldx * (cnt - 1);
+            if (std::min(xs, last) < -((int64_t) 2048 << 20) || std::max(xs, last) >= ((int64_t) 2048 << 20)) {
+                c--;
+                continue;
+            }
+            uint32_t dstr = random_stride(), dbase = 0x4000 + 8 * (uint32_t) rnd(0x40000);
+            if (dbase + (uint32_t) (y0 + 1) * dstr + 6144 > VRAM_BYTES) { c--; continue; }
+            s3d_reg(0xa8f4, rng() & 0xffffff);
+            s3d_reg(0xa8d8, dbase);
+            s3d_reg(0xa8e4, dstr << 16 | 8);
+            s3d_reg(0xa96c, e0 << 16 | e1);
+            s3d_reg(0xa970, (uint32_t) ldx);
+            s3d_reg(0xa974, (uint32_t) xs);
+            s3d_reg(0xa978, (uint32_t) y0);
+            uint32_t cmd = base_cmd | 3u << 27;
+            uint32_t lycnt = (dir ? 0x80000000u : 0) | (uint32_t) cnt;
+            if (chance(0.03)) lycnt &= 0x80000000u;    // no scan lines
+            if (ae) {
+                s3d_reg(0xa900, cmd);
+                s3d_reg(0xa97c, lycnt);
+            } else {
+                s3d_reg(0xa97c, lycnt);
+                s3d_reg(0xa900, cmd);
+            }
+            counts[4]++;
+        } else {
+            // Polygon (trapezoid), drawn from PYSTART up. Edges may carry
+            // over from the polygon before when they stay in range.
+            int cnt = 1 + (int) rnd(chance(0.2) ? 300 : 40);
+            // Edges stay at X 1-2046: 86Box's span loop never ends for a
+            // span ending at 2047 going right or at 0 going left.
+            auto in_range = [&](int64_t e, int64_t de) {
+                int64_t end = e + de * (cnt - 1), lo = (int64_t) 1 << 20, hi = (int64_t) 2047 << 20;
+                return e >= lo && e < hi && end >= lo && end < hi;
+            };
+            int64_t pl = (int64_t) (1 + rnd(2046)) << 20 | (int64_t) rnd(1 << 20);
+            int64_t pr = (int64_t) (1 + rnd(2046)) << 20 | (int64_t) rnd(1 << 20);
+            int64_t dl = (int64_t) rnd(1u << 24) - (1 << 23), dr = (int64_t) rnd(1u << 24) - (1 << 23);
+            if (chance(0.2)) dl = 0;
+            bool rl = !poly.valid || chance(0.6) || !in_range(poly.l, dl);
+            bool rr = !poly.valid || chance(0.6) || !in_range(poly.r, dr);
+            if ((rl && !in_range(pl, dl)) || (rr && !in_range(pr, dr))) { c--; continue; }
+            // PYSTART wraps at 2048 in both; all 2048 rows fit in memory.
+            uint32_t dstr = chance(0.15) ? random_stride() : 8 * (1 + (uint32_t) rnd(200));
+            if (dstr > 1600) dstr = 1600;
+            uint32_t dbase = 0x4000 + 8 * (uint32_t) rnd((VRAM_BYTES - 0x4000 - 2048 * dstr - 6144) / 8);
+            s3d_reg(0xacf4, rng() & 0xffffff);
+            s3d_reg(0xacd8, dbase);
+            s3d_reg(0xace4, dstr << 16 | 8);
+            s3d_reg(0xad68, (uint32_t) dr);
+            s3d_reg(0xad6c, (uint32_t) pr);
+            s3d_reg(0xad70, (uint32_t) dl);
+            s3d_reg(0xad74, (uint32_t) pl);
+            // PYSTART carries over from the polygon before at times.
+            // Sometimes low enough that Y wraps from 0 to 2047.
+            if (!poly.valid || chance(0.7)) s3d_reg(0xad78, chance(0.15) ? rnd(cnt) : rnd(2048));
+            uint32_t cmd = base_cmd | 5u << 27;
+            uint32_t pycnt = (rl ? 1u << 29 : 0) | (rr ? 1u << 28 : 0) | (uint32_t) cnt;
+            if (ae) {
+                s3d_reg(0xad00, cmd);
+                s3d_reg(0xad7c, pycnt);
+            } else {
+                s3d_reg(0xad7c, pycnt);
+                s3d_reg(0xad00, cmd);
+            }
+            int64_t l = rl ? pl : poly.l, r = rr ? pr : poly.r;
+            poly = {true, l + dl * cnt, r + dr * cnt};
+            counts[5]++;
+        }
+        // Several commands queue behind each other before the check.
+        if (++batch >= 1 + (int) rnd(4) || c == commands - 1) {
+            batch = 0;
+            uint32_t status = mmio_addr(0x8504);
+            if (chance(0.04)) {
+                // Reset the engine (MM8504 bits 15-14 = 10b, then 01b),
+                // in the middle of a command. Queued S3d writes are lost and
+                // reads still due are dropped. Once MM8504 reads idle, every
+                // write has reached memory: the reference takes the core's
+                // video memory, and the next commands, started at once, must
+                // match again.
+                // Aim for a moment with reads in flight.
+                for (int k = 0; k < 20000 && !tb->top->rootp->virge__DOT__s2d__DOT__reads_out; k++) tb->tick();
+                tb->run((int) rnd(8));
+                tb->access(SPACE_MEMORY, status, 0x2, true, 0x8000);
+                tb->run((int) rnd(64));
+                tb->access(SPACE_MEMORY, status, 0x2, true, 0x4000);
+                s3d_reg(0xa500, 0x78000000);
+                // A polygon cut short leaves PYSTART where it stopped.
+                s3d_reg(0xad78, rnd(2048));
+                prev_ae = false;
+                poly.valid = false;
+                wait_engine();
+                std::memcpy(ref_vram(), tb->ddr.mem.data(), VRAM_BYTES);
+                resets++;
+                tb->access(SPACE_MEMORY, status, 0x1, true, 0x02);
+                continue;
+            }
+            wait_engine();
+            // MM8504 bit 1: an S3d command finished (cleared by writing 1).
+            uint32_t st = mem_read_core(status, 4);
+            CHECK(st & 0x02, "MM8504 %08x: S3d done not set after command %d", st, c);
+            tb->access(SPACE_MEMORY, status, 0x1, true, 0x02);
+            CHECK(!(mem_read_core(status, 4) & 0x02), "MM8504 bit 1 does not clear");
+            char what[32];
+            std::snprintf(what, sizeof what, "command %d", c);
+            int bad = vram_mismatches(what);
+            CHECK(bad == 0, "after command %d (kind %d): %d bytes differ", c, kind, bad);
+            if (bad) break;
+            // PYSTART is left one above the last scan line drawn.
+            uint32_t core = mem_read_core(mmio_addr(0xad78), 4), ref;
+            ref_mem_read(mmio_addr(0xad78), 4, &ref);
+            CHECK(core == (ref & 0x7ff), "PYSTART core %x reference %x", core, ref);
+        }
+    }
+    std::printf("  %d screen BitBLTs, %d mono and %d colour image transfers, %d rectangles, %d lines, %d polygons, "
+                "%d engine resets\n", counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], resets);
+}
+
 // The CPU's linear path to video memory under random traffic, with S3d and
 // register traffic on the other paths.
+// Throughput: fixed commands timed from the launching register write to
+// MM8504 idle (every write acknowledged), checked against the reference.
+void test_perf() {
+    enable_card();
+    open_locks();
+    preload_vram();
+    s3d_reg(0xa500, 0x78000000);
+    wait_engine();
+    auto timed = [&](const char *what, uint64_t pixels, auto &&launch) {
+        uint64_t r0 = tb->ddr.reads, w0 = tb->ddr.writes;
+        uint64_t t0 = tb->cycle;
+        launch();
+        wait_engine();
+        uint64_t t = tb->cycle - t0;
+        std::printf("  %-34s %8llu px %9llu clk  %6.3f px/clk  %6.1f Mpx/s at 100 MHz  %7llu reads %7llu writes\n",
+                    what, (unsigned long long) pixels, (unsigned long long) t, (double) pixels / t,
+                    100.0 * pixels / t, (unsigned long long) (tb->ddr.reads - r0),
+                    (unsigned long long) (tb->ddr.writes - w0));
+    };
+    const uint32_t dbase = 0x10000, sbase = 0x200000;
+    for (int bpp = 0; bpp < 3; bpp++) {
+        int bytes = bpp + 1;
+        uint32_t stride = 1024 * bytes, fmt = (uint32_t) bpp << 2;
+        char name[64];
+        // Rectangle fill, PATCOPY.
+        s3d_reg(0xa4f4, 0x123456);
+        s3d_reg(0xa4d8, dbase);
+        s3d_reg(0xa4e4, stride << 16 | 8);
+        s3d_reg(0xa504, 639u << 16 | 480);
+        s3d_reg(0xa50c, 0u << 16 | 0);
+        std::snprintf(name, sizeof name, "fill 640x480 %d bpp", 8 * bytes);
+        timed(name, 640 * 480, [&] { s3d_reg(0xa500, 0x20 | fmt | 0x100 | 0xf0u << 17 | 2u << 27 | 3u << 25); });
+        // Screen-to-screen copy, SRCCOPY and SRC XOR DST.
+        for (uint32_t rop : {0xccu, 0x66u}) {
+            s3d_reg(0xa4d4, sbase);
+            s3d_reg(0xa4d8, dbase);
+            s3d_reg(0xa4e4, stride << 16 | stride);
+            s3d_reg(0xa504, 639u << 16 | 480);
+            s3d_reg(0xa508, 0);
+            s3d_reg(0xa50c, 0);
+            std::snprintf(name, sizeof name, "copy 640x480 %d bpp rop %02x", 8 * bytes, rop);
+            timed(name, 640 * 480, [&] { s3d_reg(0xa500, 0x20 | fmt | rop << 17 | 3u << 25); });
+        }
+        // Lines: vertical, 45 degrees, shallow.
+        struct { const char *n; int x0, x1, cnt; uint64_t px; } lines[] = {
+            {"vertical", 300, 300, 480, 480}, {"diagonal", 100, 579, 480, 480}, {"shallow", 100, 739, 48, 640}};
+        for (auto &l : lines) {
+            int64_t ldx = ((int64_t) (l.x1 - l.x0) << 20) / (l.cnt - 1);
+            int64_t xs = ((int64_t) l.x0 << 20) + ldx / 2;
+            s3d_reg(0xa8f4, 0xabcdef);
+            s3d_reg(0xa8d8, dbase);
+            s3d_reg(0xa8e4, stride << 16 | 8);
+            s3d_reg(0xa96c, (uint32_t) l.x0 << 16 | (uint32_t) l.x1);
+            s3d_reg(0xa970, (uint32_t) ldx);
+            s3d_reg(0xa974, (uint32_t) xs);
+            s3d_reg(0xa978, 600);
+            s3d_reg(0xa97c, 0x80000000u | (uint32_t) l.cnt);
+            std::snprintf(name, sizeof name, "line %s %d bpp", l.n, 8 * bytes);
+            timed(name, l.px, [&] { s3d_reg(0xa900, 0x20 | fmt | 0xccu << 17 | 3u << 27); });
+        }
+        // Image transfer: colour, 256x64, from the host.
+        s3d_reg(0xa4d8, dbase);
+        s3d_reg(0xa4e4, stride << 16 | 8);
+        s3d_reg(0xa504, 255u << 16 | 64);
+        s3d_reg(0xa508, 0);
+        s3d_reg(0xa50c, 0);
+        std::snprintf(name, sizeof name, "image 256x64 %d bpp (host)", 8 * bytes);
+        timed(name, 256 * 64, [&] {
+            s3d_reg(0xa500, 0x20 | fmt | 0x80 | 0xccu << 17 | 3u << 25 | 2u << 10);
+            int n = image_dwords(256, 64, bytes, false, 2, 0);
+            for (int k = 0; k < n; k++) mem_write(mmio_addr(4 * (uint32_t) (k & 0x1fff)), 4, rng());
+        });
+        CHECK(vram_mismatches("perf") == 0, "VRAM differs from the reference at %d bpp", 8 * bytes);
+    }
+}
+
 void test_memory(int steps) {
     enable_card();
     open_locks();
@@ -2041,6 +2516,8 @@ int main(int argc, char **argv) {
     else if (test == "mapping") test_mapping(150);
     else if (test == "status") test_status();
     else if (test == "s3d") test_s3d(6000);
+    else if (test == "blit") test_blit(400);
+    else if (test == "perf") test_perf();
     else if (test == "memory") test_memory(30000);
     else if (test == "rom") test_rom();
     else if (test == "vga") test_vga(20000);

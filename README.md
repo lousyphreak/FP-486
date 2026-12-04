@@ -10,20 +10,21 @@ The core follows the chip's documented internal organisation:
 
 Emulators are used only as test references. Where they are known approximations, the core follows the databook, and the testbench lists each deviation.
 
-Phases 1 and 2 are built and tested:
+Phases 1 to 3 are built and tested:
 - phase 1: the host interface, PCI configuration, the extended registers, the address decode, both FIFOs, status and interrupts, the S3d register file and the CPU's path to video memory through the MIU;
-- phase 2: VGA (registers, graphics controller, CRTC timing, DAC), the display with the RAMDAC modes and the primary stream, and the S3 banking and memory mapping.
+- phase 2: VGA (registers, graphics controller, CRTC timing, DAC), the display with the RAMDAC modes and the primary stream, and the S3 banking and memory mapping;
+- phase 3: the S3d 2D unit (BitBLT from the screen or by image transfer, rectangle fill, line, polygon).
 
-[Status](#status) lists what exists and how it is tested. The 2D and 3D units are still design; the rest of this document records the research and the agreed design.
+[Status](#status) lists what exists and how it is tested. The 3D unit is still design; the rest of this document records the research and the agreed design.
 
 ## Scope
 
 | Block | Status |
 |---|---|
-| S3d 2D unit (BitBLT, rectangle fill, line, polygon, image transfer) | To build (phase 3); the register file exists |
+| S3d 2D unit (BitBLT, rectangle fill, line, polygon, image transfer) | Built (phase 3) |
 | S3d 3D unit (lines, triangles, texturing, Z, MUX buffering, fog, alpha) | To build (phase 4); the register file exists |
 | S3 extended registers (CR2D–CR6F, CR81–CR91, SR08–SR1C), PCI configuration, MMIO map | Built (phase 1) |
-| Interrupts: vertical retrace, S3d engine and FIFO conditions (MM8504), PCI INTA | Built (phase 1); the engine-done sources arrive with the engine |
+| Interrupts: vertical retrace, S3d engine and FIFO conditions (MM8504), PCI INTA | Built (phase 1); S3d done comes from the 2D unit (phase 3), the 3D unit adds its own |
 | Primary stream of the Streams Processor (needed for 32 bpp, and used by drivers for 16 and 24 bpp) | Built (phase 2) |
 | VGA (sequencer, graphics controller, attribute controller, CRTC, DAC) | Built (phase 2): a copy of the board's `rtl/video/vga_*` core with the S3 registers, banking and display formats |
 | Clock synthesizer (SR10–SR18), RAMDAC sense, DPMS, memory timing (CR68, MM8204) | Registers only: they store and read back what software writes |
@@ -185,7 +186,7 @@ Behaviour follows databook section 19.3. The points below are the ones an implem
 
 **ROP datapath**
 - All 256 ternary ROPs, evaluated per bit as the minterm mux of source, pattern and destination (Appendix A). The decoder derives which operands the ROP uses, so source and destination are fetched only when needed.
-- Only BitBLT has a source. Rectangle fill, line and polygon use the source-less ROPs, and when the ROP has a pattern term, the hardware forces it to PAT_FG_CLR whatever the mono pattern registers hold. 86Box patterns polygons with the mono pattern. This is a deviation to verify.
+- Only BitBLT has a source. Rectangle fill, line and polygon use the source-less ROPs, and when the ROP has a pattern term, the hardware forces it to PAT_FG_CLR whatever the mono pattern registers hold. A source term reads PAT_FG_CLR too, as in 86Box. 86Box patterns polygons with the colour or mono pattern; the reference is patched.
 - The mono pattern is 8×8 with the leftmost pixel in the most significant bit of each byte, rows 0–3 in MONO_PAT_0 and rows 4–7 in MONO_PAT_1. The colour pattern at A100–A1BC is packed at the destination depth: 16, 32 or 48 dwords, with 24 bpp pixels crossing dwords.
 - The pattern is aligned to the screen: pixel (x, y) uses pattern entry (x mod 8, y mod 8). There is no pattern origin register.
 
@@ -202,25 +203,39 @@ Behaviour follows databook section 19.3. The points below are the ones an implem
 - TP only acts on image transfers (IDS = 1).
 - Mono: only pixels whose source bit is 1 are written.
 - Colour: a pixel is skipped when it equals SRC_FG_CLR. This works only at 8 and 16 bpp, never at 24 bpp. At 8 bpp, software must put the key in both bytes 0 and 1 of SRC_FG_CLR, which suggests the comparator works on 16-bit lanes. The core compares each byte lane against the matching byte.
-- 86Box also applies the colour key to screen-to-screen blits and at 24 bpp. Both are deviations.
+- 86Box also applies the colour key to screen-to-screen blits and at 24 bpp, and compares the whole rest of the image dword, so a key only matched a dword's last pixel. The reference is patched for all three.
 - XFree86 marks mono transparency as unreliable on every ViRGE (`MONO_TRANS_BUG`, "which aren't broken?") and never uses it. No description of the failure exists, so the core implements the documented behaviour.
 
 **Image transfer**
 - Data arrives as dwords through the S3d FIFO, from writes anywhere in 100_0000–100_7FFF or the alternate port at 100_D000–100_EFFF. A full FIFO stalls the host write; on PCI that would be a retry.
-- FDO (command bits 13–12) skips 0–3 leading bytes of the first dword. 86Box ignores FDO, which is a deviation.
-- ITA (bits 11–10) sets the line-end rule: dword-aligned lines discard the rest of the dword; word-aligned lines start the next line in a remaining upper word; byte-aligned lines (mono only) continue in the next byte.
-- Mono data is consumed in address order, MSB first within each byte, for 8-, 16- and 32-bit writes alike.
+- "All image transfers are doublewords" (ITA, 19.3): the core takes all four bytes of every write, whatever its byte enables. 86Box takes byte and word writes as 8 or 16 bits, which the tests do not use.
+- FDO (command bits 13–12) skips 0–3 leading bytes of the command's first dword. 86Box ignores FDO; the reference is patched.
+- ITA (bits 11–10) sets the line-end rule: dword-aligned lines discard the rest of the dword; word-aligned lines start the next line in a remaining upper word; byte-aligned lines continue in the next byte. The next line starts with what is left even when that is less than a pixel, and a colour pixel may straddle two dwords. 86Box drops bits a colour pixel left over at a line end and mishandles a remainder smaller than a pixel; the reference is patched.
+- Colour data is little-endian. Mono data is consumed in address order, MSB first within each byte.
 - The data is consumed in order across lines and clipping, so the transfer count always matches what software sends.
 
 **Lines and polygons**
 - A 2D line is drawn bottom to top as one horizontal run per scan line. The run is stepped by an S11.20 X accumulator with LdX, clamped to LXEND0 on the first line and LXEND1 on the last, and its direction comes from LYCNT bit 31.
 - A polygon is a sequence of trapezoids drawn bottom to top. Each scan line is filled from the left edge's X to the right edge's X. PYCNT bits 28 and 29 reload the right and left edge starts, so software can chain trapezoids.
-- Because both are span-based, they use the same span write path and line combining as BitBLT. The run endpoints and the rounding of the 20 fraction bits must match exactly, so the C++ unit model of the line and polygon DDAs comes from the databook formulas (19-17 to 19-23) and is checked against 86Box.
+- Because both are span-based, they use the same span write path and line combining as BitBLT. The run endpoints follow 86Box's per-scan-line loop, which the databook formulas (19-17 to 19-23) describe, and are compared with it directly.
+- A line's X is 12 bits signed (LXSTART's integer part), so a scan line can be up to 4096 pixels; it goes out as two spans. Pixels at negative X are drawn (and clipped by HC), at the row's base address minus the offset. A polygon's edges use X bits 30–20 (0–2047), and PYSTART wraps at 2048.
+- PYSTART is written back when a polygon ends, one above its last scan line, so a chained trapezoid starts where the last one stopped. The polygon's edge accumulators persist between commands until PYCNT bits 29/28 reload them.
 
 **Engine control**
 - The engine is reset through CR66 bit 1 (or the MM8504 reset bits). XFree86 saves the FIFO control, MIU control and both timeout registers (MM8200, MM8204, MM8208, MM820C) before a reset and restores them afterwards, so the reset clears them too. The core reproduces that.
 - MM8504 must read as engine idle with an empty FIFO (bits 13–8 = 110000b) once the last command's writes have reached memory, not merely when the engine's last pixel leaves the pipeline. Drivers read video memory directly after polling this.
 - XFree86 applies a `BLT_BUG` workaround to the ViRGE and VX but not to the DX/GX. The DX needs no equivalent.
+- Autoexecute stays armed: with AE left set in CMD_SET, writing a command's last register launches that command again. A driver ends autoexecute with a CMD_SET write with AE clear (a NOP draws nothing). A command that waits for image data holds the S3d FIFO, so register writes behind it wait too, as on the chip.
+
+**Implementation (`virge_s2d.sv`)**
+
+The unit works in spans: one row of a BitBLT or rectangle (split where X wraps at 2048), or one scan line of a line or polygon. Three units run concurrently, joined by small queues:
+
+- **Walker.** Steps the command's coordinates, one span per clock, into a registered 4-entry span queue. Row addresses come from one multiply per command (Y × stride, a DSP), then ± stride per row. It keeps the line's X accumulator and the polygon edges.
+- **Fetch.** Reads a span's source (screen BitBLT whose ROP uses S) and destination (ROP uses D) lines into one of two span slots, as runs of up to 16 lines that never cross a 2 KiB DDR3 row. It runs a span ahead of the pixel unit, unless that span's reads overlap lines the span before it, or the write queue, have not yet written. Each slot has source and destination line buffers of 512 lines, split into even and odd banks so a 24 bpp pixel crossing a line reads both halves at once (8 RAMB36 in all).
+- **Pixel unit.** One pixel per clock in drawing order, over four stages: buffer read and image data; operand select (source from the screen, image data or mono expansion; pattern from a per-span pattern row; destination); ROP, clip, transparency and line masks; then two line accumulators (one per line parity) that hand whole lines with byte enables to a 16-entry write queue. The destination is never read just to merge into it.
+
+Busy runs from the launch pulse until every span is drawn and every write acknowledged by the MIU, so MM8504 reads idle only once video memory holds the result. An engine reset drops the reads still due and waits for them before the unit reads idle. Throughput is one pixel per clock inside a span, measured at 98.7 Mpixels/s for 640×480 fills and copies at every depth. Each span (row or scan line) also costs about 9 clocks to start and drain the pixel unit, so steep lines run at about 11 Mpixels/s and shallow ones at about 60. Overlapping spans in the pixel unit, and a wider pixel unit for solid fills, are possible later.
 
 ### Display
 
@@ -268,7 +283,7 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
    - Its bilinear filter is a user option and ignores the filter field, with no M2TPP, M8TPP or V2TPP.
    - Texel formats 3–7 fall back to ARGB1555, and there is no 8 bpp destination.
    - Z compare 000 and Z scaling differ.
-   - 2D: 86Box applies the colour key to screen-to-screen blits and at 24 bpp, ignores FDO, and patterns polygon fills with the mono pattern instead of forcing PAT_FG_CLR.
+   - 2D: 86Box applies the colour key to screen-to-screen blits and at 24 bpp, ignores FDO and DE, drops image bits at line ends, and patterns polygon fills instead of forcing PAT_FG_CLR.
    - Each disputed point is compared against the databook text, DOSBox-X, or a masked tolerance stated in the test.
 4. **Trace replay.** An 86Box patch logs I/O and MMIO from DOS S3D programs, the S3 BIOS and Windows drivers. The testbench replays the trace into the RTL and the reference.
 5. **Memory stress.** Every run uses a DDR3 model with random stalls, latency from idle up to 400 clocks, and competing traffic in the board arbiter's 16-line turns. Results must not change with latency. The tests report lines requested against bytes used for each client, and stall cycles for each pipeline stage.
@@ -294,6 +309,7 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | `virge_regs.sv` | SR08–SR1F, CR19–CR9F with the unlock keys, PCI configuration, streams, MPC (MM8200–MM8224) and LPB registers |
 | `virge_status.sv` | MM8504 status and interrupt enables, MM850C, the DMA registers, INTA# |
 | `virge_s3d_regs.sv` | The S3d register file (A000–B57C) and colour pattern RAM, autoexecute launch, the hand-off to the engine |
+| `virge_s2d.sv` | The 2D unit: span walker, span fetch with read-after-write check, line buffers, image data unpacker, pixel pipeline (ROP, clip, transparency, line masks), line write combining |
 | `virge_fifo.sv` | First-word-fall-through FIFO |
 | `virge_cpu_port.sv` | The CPU's linear path: write-combining line, a one-line read buffer kept coherent with the CPU's writes and invalidated by other clients' writes |
 | `virge_miu.sv` | Memory interface unit: priority grant with per-client timeouts (MM8208, MM820C), line runs, up to 64 lines outstanding, in-order tagged replies |
@@ -340,11 +356,26 @@ Where the emulators and the databook part ways, the core follows the databook. T
 - **DAC.** 6-bit components expand as c·255/63 (5-bit ones as c·255/31), rounded down. The mask starts at FFh. 3C1h reads FFh above index 14h.
 - **Display memory traffic.** A source row is fetched once per row change, sized to what the scan line shows. The MIU keeps up to 64 lines in flight: with 32, a 32 bpp 640-pixel row ran late under 400-clock DDR3 latency.
 
+### Behaviour decided in phase 3
+
+The 2D unit follows databook 19.3; [2D unit](#2d-unit) has the details. The reference is patched where 86Box takes shortcuts:
+- **Transparency.** Only for image transfers, colour only at 8 and 16 bpp, comparing the pixel (86Box: every source, 24 bpp too, the whole remaining dword).
+- **FDO** skips leading bytes of the first image dword; **DE** clear draws nothing (86Box: both ignored).
+- **ITA.** The next line starts with what is left after the alignment, even less than a pixel (86Box drops or garbles it).
+- **Polygon** fills use PAT_FG_CLR (86Box: the pattern).
+- **Image data is doublewords**: byte enables are ignored.
+
+86Box behaviour the tests stay clear of, because the chip's is unknown or 86Box has no defined result:
+- BitBLTs whose source overlaps the destination in the wrong scan direction (86Box reads pixel by pixel what it has just written; the core reads each span before writing it).
+- Line X beyond 12 bits signed, and polygon edges outside X 1–2046 (86Box's span loop never ends at 0 or 2047 in the wrong direction).
+- Rows that run past the end of video memory (86Box does not wrap a 24 bpp pixel there).
+- Byte and word image writes, and the alternate image port at D000–EFFF, which 86Box does not decode.
+
 ### Tests
 
 ```
-make -C rtl/video/virge test      # 8 tests x 4 seeds x 3 DDR3 latency modes
-make -C rtl/video/virge mutate    # break the RTL 102 ways; every one must be caught
+make -C rtl/video/virge test      # 9 tests x 4 seeds x 3 DDR3 latency modes
+make -C rtl/video/virge mutate    # break the RTL 144 ways; every one must be caught
 make -C rtl/video/virge synth     # Vivado out-of-context, XC7K325T at 100 and 74.25 MHz
 make -C rtl/video/virge lint
 ```
@@ -356,15 +387,24 @@ make -C rtl/video/virge lint
 | `regs` | Random traffic on SR/CR through ports and the MMIO VGA alias, including the unlock keys, SR09 bit 7, mono/colour port moves and I/O decode off. Also PCI configuration reads and writes, and streams registers against the databook model. A final sweep reads every register. |
 | `mapping` | 150 random window configurations: CR53, CR58–CR5A, BAR0, MM850C, the ROM BAR and PCI memory decode. Each is probed at window edges and inside, across every MMIO region. Linear reads are compared with 86Box, 64 KiB windows with video memory. |
 | `status` | MM8504 events, clears and enables, INTA# with CR32 bit 4, both engine resets (MPC restored, S3d writes dropped), MM850C, the DMA registers and the PCI mirror. |
-| `s3d` | Dword writes to the 2D blocks compared with 86Box. Byte-enable writes to every block and the pattern RAM against the shared-register model, with an exact launch count. |
+| `s3d` | Dword writes to the 2D blocks compared with 86Box. Byte-enable writes to every block and the pattern RAM against the shared-register model, with an exact launch count. Commands stay NOP. |
+| `blit` | 400 random 2D commands against 86Box: BitBLTs from the screen (including scrolls that overlap in the driver's scan direction, and rows wrapping at X 2048), mono and colour image transfers with every ITA and FDO and colour keys, rectangles, lines (driver-style and arbitrary DDA values) and chained polygons. Random ROPs, colour and mono patterns, 8/16/24 bpp (and reserved formats), clipping, DE and autoexecute. Up to four commands queue behind each other; then all of video memory, PYSTART and the MM8504 done bit are checked. Now and then the engine is reset mid-command and must recover. |
 | `memory` | 30,000 random CPU accesses (bytes, words, dwords, runs, read-modify-write) in a hot region and across all 4 MiB, interleaved with register and S3d traffic. Every read is compared with 86Box, then all of video memory. |
 | `rom` | The expansion ROM through the PCI ROM BAR: the image compared with 86Box, the mirrored upper half, the enable bit. |
 | `vga` | 20,000 random steps on the VGA ports and the VGA aperture against 86Box: every write mode, ALU function, rotation, set/reset, bit mask and read mode in chain 4 and planar, all four windows, the CPU bank (CR31, CR35, CR51, CR6A), enhanced mapping, the CR11/CR33/CR35 locks, DAC and monitor sense, latches (GRF8h–FBh), then all of video memory. Then odd/even at B8000h, comparing reads. 3C3h is checked on the core alone. |
+| `perf` | Not part of `make test`: times fixed fills, copies, lines and image transfers at 8/16/24 bpp from launch to idle, prints pixels per clock and checks the result against 86Box. Run `build/tb/Vvirge_tb perf 1 typical`. |
 | `display` | 25 pictures compared pixel by pixel with 86Box's renderer through the 1280×720 viewport: text with cursor and blink in both phases, planar 640×480 and 320×200, split screen with start address and byte and pixel panning, rows wrapping at 256 KiB, CGA, VGA 256-colour with a DAC mask, enhanced 8/15/16/24/32 bpp up to 1600×1200, double scan, start address from CR69 and from CR31/CR51, CR43 bit 7, and the primary stream in every format with both frame buffers. The display must never run out of data. |
 
 The DDR3 model stalls at random, takes the bus away in another master's 16-line turns, and has a latency of up to 400 clocks in the slow mode. Results must be identical in all three modes.
 
 `VIRGE_ONLY=<text>` limits the display test to the pictures whose names contain the text, and `VIRGE_DUMP=<file>` writes a failing picture and its reference as one PPM.
+
+`VIRGE_TRACE=1` prints every register write of the blit test, and `VIRGE_WATCH=<line>` every write the memory model takes for one 16-byte line.
+
+Phase 3 results (2026-12-04, Vivado 2026.2):
+- All 108 test runs pass, and all 144 mutations are caught.
+- Out of context on the XC7K325T, routed: WNS +0.79 ns at 100 MHz and +0.38 ns at 74.25 MHz, WHS +0.05 ns. The 74.25 MHz worst path is the display's row-start arithmetic, unchanged since phase 2 but placed tighter in the larger design. A register between the 2D walker and its span queue keeps the 2D unit out of the 20 worst paths.
+- Size: 15,089 LUTs, 13,134 flip-flops, 29 block RAM tiles, 4 DSPs. The 2D unit is 3,744 LUTs, 1,780 flip-flops, 8 RAMB36 (its line buffers) and 2 DSPs. The S3d register file grew to 3,884 LUTs now that the engine reads every register.
 
 Phase 2 results (2026-12-03, Vivado 2026.2):
 - All 96 test runs pass, and all 102 mutations are caught.

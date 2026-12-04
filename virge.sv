@@ -345,15 +345,26 @@ module virge #(
     wire launch, data_valid;
     wire [31:0] engine_data;
     wire [3:0] engine_data_sel;
-    // Phase 3/4 connect the 2D and 3D units here.
-    wire engine_busy = 1'b0;
+    wire engine_busy, engine_data_ready, engine_update, s3d_done_event;
+    s3d_regs_t engine_regs;
     virge_s3d_regs s3d (
         .clk, .reset,
         .fifo_empty(s3d_empty), .fifo_head(s3d_head), .fifo_pop(s3d_pop),
         .rd_addr(host_addr[12:2]), .rd_data(s3d_rdata),
-        .engine_busy, .engine_data_ready(1'b0), .launch, .data_valid, .data(engine_data),
+        .engine_busy, .engine_data_ready, .launch, .data_valid, .data(engine_data),
         .data_sel(engine_data_sel), .regs(s3d_regs), .pattern,
-        .engine_update(1'b0), .engine_regs('0)
+        .engine_update, .engine_regs
+    );
+
+    // 2D unit (phase 4 adds the 3D unit beside it).
+    virge_s2d s2d (
+        .clk, .reset, .engine_reset, .launch, .regs(s3d_regs), .pattern,
+        .busy(engine_busy), .done_event(s3d_done_event),
+        .regs_update(engine_update), .regs_out(engine_regs),
+        .data_valid, .data(engine_data), .data_sel(engine_data_sel), .data_ready(engine_data_ready),
+        .req_valid(miu_req_valid[CLIENT_S3D]), .req_ready(miu_req_ready[CLIENT_S3D]),
+        .req(miu_req[CLIENT_S3D]), .rsp_valid(miu_rsp_valid[CLIENT_S3D]), .rsp_data(miu_rsp_data),
+        .write_done(miu_write_done[CLIENT_S3D])
     );
 
     // ---------------------------------------------------------------- status
@@ -364,7 +375,7 @@ module virge #(
         .clk, .reset,
         .write(status_write), .addr(state == H_IDLE ? host_addr[7:2] : rd_offset[7:2]),
         .sel(host_sel), .wdata(host_wdata), .rdata(status_rdata),
-        .vsync_event, .s3d_done_event(1'b0), .command_empty_event(cmd_empty_event),
+        .vsync_event, .s3d_done_event, .command_empty_event(cmd_empty_event),
         .s3d_empty_event, .s3d_free(5'd16 - s3d_count), .command_free(4'd8 - cmd_count),
         .s3d_idle(s3d_empty && !engine_busy), .int_enable(cfg.cr32[4]), .vga_irq, .irq,
         .engine_hold, .enhanced(), .linear_enable(linear_enable_850c)
@@ -414,8 +425,6 @@ module virge #(
         .rsp_valid(miu_rsp_valid[CLIENT_CPU]), .rsp_data(miu_rsp_data), .write_done(miu_write_done[CLIENT_CPU]),
         .snoop_valid, .snoop_client, .snoop_line
     );
-    assign miu_req_valid[CLIENT_S3D] = 1'b0;
-    assign miu_req[CLIENT_S3D] = '0;
 
     // ================================================================ display
     wire stream_urgent;

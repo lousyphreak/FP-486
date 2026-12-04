@@ -19,13 +19,77 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 RTL = ["virge_pkg.sv", "virge_cdc.sv", "virge_fifo.sv", "virge_miu.sv", "virge_cpu_port.sv", "virge_regs.sv",
-       "virge_status.sv", "virge_s3d_regs.sv", "virge_vga_regs.sv", "virge_vga_mem.sv", "virge_display.sv", "virge.sv"]
+       "virge_status.sv", "virge_s3d_regs.sv", "virge_s2d.sv", "virge_vga_regs.sv", "virge_vga_mem.sv", "virge_display.sv", "virge.sv"]
 # The display test takes minutes, so it runs last and once.
-RUNS = [[t, "1", "typical"] for t in ("regs", "mapping", "status", "s3d", "memory", "rom", "vga")] + \
-       [[t, "2", "slow"] for t in ("regs", "mapping", "memory", "vga")] + [["display", "1", "fast"]]
+RUNS = [["blit", "1", "typical"], ["blit", "3", "fast"]] + \
+       [[t, "1", "typical"] for t in ("regs", "mapping", "status", "s3d", "memory", "rom", "vga")] + \
+       [[t, "2", "slow"] for t in ("blit", "regs", "mapping", "memory", "vga")] + [["display", "1", "fast"]]
 
 # (name, file, original text, mutated text)
 MUTATIONS = [
+    # S3d 2D unit (databook 19.3, Appendix A).
+    ("2D: ROP operands P and S swapped", "virge_s2d.sv", "o[b] = r[{p[b], s[b], d[b]}];", "o[b] = r[{s[b], p[b], d[b]}];"),
+    ("2D: destination use misread", "virge_s2d.sv", "((rop ^ (rop >> 1)) & 8'h55)", "((rop ^ (rop >> 1)) & 8'h05)"),
+    ("2D: source use misread", "virge_s2d.sv", "((rop ^ (rop >> 2)) & 8'h33)", "((rop ^ (rop >> 2)) & 8'h03)"),
+    ("2D: clip right exclusive", "virge_s2d.sv", "b_x >= clip_lx && b_x <= clip_rx", "b_x >= clip_lx && b_x < clip_rx"),
+    ("2D: clip ignores Y", "virge_s2d.sv", "!(y_inside && b_x >= clip_lx", "!(1'b1 && b_x >= clip_lx"),
+    ("2D: HC ignored", "virge_s2d.sv", "wire clip_masked = hc &&", "wire clip_masked = 1'b0 &&"),
+    ("2D: DE ignored", "virge_s2d.sv", "c_mask <= !de ||", "c_mask <= 1'b0 ||"),
+    ("2D: 16 bpp colour key off", "virge_s2d.sv", "bpp == 2'd2 && b_img[15:0] == regs.src_fg[15:0]", "1'b0"),
+    ("2D: 16 bpp colour key on 8 bits", "virge_s2d.sv", "bpp == 2'd2 && b_img[15:0] == regs.src_fg[15:0]",
+     "bpp == 2'd2 && b_img[7:0] == regs.src_fg[7:0]"),
+    ("2D: 24 bpp colour key on", "virge_s2d.sv", "bpp == 2'd2 && b_img[15:0] == regs.src_fg[15:0]",
+     "bpp != 2'd1 && b_img[15:0] == regs.src_fg[15:0]"),
+    ("2D: mono transparency inverted", "virge_s2d.sv", "(ms ? !b_mono :", "(ms ? b_mono :"),
+    ("2D: mono pattern bit order", "virge_s2d.sv", "mono_row[3'd7 - pat_col]", "mono_row[pat_col]"),
+    ("2D: mono pattern halves swapped", "virge_s2d.sv", "mono_row <= ps.y[2] ? regs.mono1", "mono_row <= !ps.y[2] ? regs.mono1"),
+    ("2D: 16 bpp pattern rows 8 bytes", "virge_s2d.sv", "bpp == 2'd2 ? {3'b000, ps.y[2:0]} << 2 :",
+     "bpp == 2'd2 ? {3'b000, ps.y[2:0]} << 1 :"),
+    ("2D: rectangle uses the pattern", "virge_s2d.sv", "!is_blit ? regs.pat_fg[23:0] :\n        mp ?",
+     "1'b0 ? regs.pat_fg[23:0] :\n        mp ?"),
+    ("2D: ITA word as doubleword", "virge_s2d.sv", "ita == 2'd1 ? {left[5:4], 4'b0000}", "ita == 2'd1 ? {left[5], 5'b00000}"),
+    ("2D: FDO ignored", "virge_s2d.sv", "img_first ? {1'b0, fdo, 3'b000} : 6'd0", "6'd0"),
+    ("2D: mono bytes in register order", "virge_s2d.sv", "{data[7:0], data[15:8], data[23:16], data[31:24]}", "data"),
+    ("2D: no colour carry", "virge_s2d.sv", "img_carried <= img_carried + 5'(img_bits);", "img_carried <= img_carried;"),
+    ("2D: mono row end keeps the rest", "virge_s2d.sv", "if (ms) img_word <= (img_word << 1) << (left - kept);",
+     "if (ms) img_word <= img_word << 1;"),
+    ("2D: line start not clamped", "virge_s2d.sv", "? end0 : acc_x;", "? acc_x : acc_x;"),
+    ("2D: line ends on LXEND1", "virge_s2d.sv", "(line_dir ? end1 + 13'sd1 : end1 - 13'sd1)", "end1"),
+    ("2D: line first pixel masked like the rest", "virge_s2d.sv",
+     "(b_first ? (ps.first_line && before0) || (ps.last_line && after1)", "(1'b0 ? (ps.first_line && before0) || (ps.last_line && after1)"),
+    ("2D: backward scan lines drawn", "virge_s2d.sv", "lskip <= line_dir ? clamped_x > new_x : clamped_x < new_x;", "lskip <= 1'b0;"),
+    ("2D: negative X wraps in 13 bits", "virge_s2d.sv", "walk_span.d_lo = row_d + x_bytes(line_low, bpp);",
+     "walk_span.d_lo = row_d + 22'(times_bpp(line_low, bpp));"),
+    ("2D: long scan lines in one span", "virge_s2d.sv", "wire line_chunk = line_n > 13'd2048;", "wire line_chunk = 1'b0;"),
+    ("2D: polygon left edge always reloaded", "virge_s2d.sv", "if (regs.pycnt[29]) edge_l <= regs.plxstart;",
+     "edge_l <= regs.plxstart;"),
+    ("2D: polygon Y does not wrap", "virge_s2d.sv", "poly_y == 11'd0 ? row_d - 22'(dest_stride) + 22'({dest_stride, 11'h000})",
+     "1'b0 ? row_d - 22'(dest_stride) + 22'({dest_stride, 11'h000})"),
+    ("2D: PYSTART not written back", "virge_s2d.sv", "assign regs_update = finish && command == C_POLY;",
+     "assign regs_update = 1'b0;"),
+    ("2D: X does not wrap", "virge_s2d.sv", "wire [11:0] dist_d = xp ? 12'd2048 - {1'b0, xd} : {1'b0, xd} + 12'd1;",
+     "wire [11:0] dist_d = 12'd2048;"),
+    ("2D: YP ignored", "virge_s2d.sv", "yd <= yp ? yd + 13'sd1 : yd - 13'sd1;", "yd <= yd - 13'sd1;"),
+    ("2D: source rows at the destination stride", "virge_s2d.sv",
+     "row_s <= yp ? row_s + 22'(src_stride) : row_s - 22'(src_stride);",
+     "row_s <= yp ? row_s + 22'(dest_stride) : row_s - 22'(dest_stride);"),
+    ("2D: line pair halves swapped", "virge_s2d.sv", "pair = off[4] ? {even_q, odd_q} : {odd_q, even_q};",
+     "pair = off[4] ? {odd_q, even_q} : {even_q, odd_q};"),
+    ("2D: no read-after-write check", "virge_s2d.sv", "!slot_busy[fetch_slot] && !hazard;", "!slot_busy[fetch_slot];"),
+    ("2D: write queue never stops the pixels", "virge_s2d.sv", "wire adv = wq_count <= 5'd11;", "wire adv = 1'b1;"),
+    ("2D: accumulators take both parities", "virge_s2d.sv", "if (l[0] == k[0]) begin", "if (l == d_l0 || l == d_l1) begin"),
+    ("2D: last odd line not flushed", "virge_s2d.sv", "assign pixel_free = flush_step && acc_used == 2'b00;",
+     "assign pixel_free = flush_step && !acc_used[0];"),
+    ("2D: backward span starts one pixel late", "virge_s2d.sv",
+     "doff <= {9'h0, ps.d_lo[3:0]} + (ps.dir ? 13'd0 : ps.bytes - 13'(bpp));",
+     "doff <= {9'h0, ps.d_lo[3:0]} + (ps.dir ? 13'd0 : ps.bytes);"),
+    ("2D: done never reported", "virge_s2d.sv", "                    done_event <= 1'b1;\n", "                    done_event <= 1'b0;\n"),
+    ("2D: idle before the launch is taken", "virge_s2d.sv", "assign busy = launch || running ||", "assign busy = running ||"),
+    ("2D: responses taken after a reset", "virge_s2d.sv", "wire rsp_take = rsp_valid && !route_empty;",
+     "wire rsp_take = rsp_valid;"),
+    ("2D: idle with reads still due", "virge_s2d.sv", "assign busy = launch || running || reads_out != '0 ||",
+     "assign busy = launch || running ||"),
+
     # Extended registers and locks (databook 17, 18).
     ("chip ID", "virge_regs.sv", "CHIP_ID = 8'hE1;", "CHIP_ID = 8'hE0;"),
     ("CR38 key", "virge_regs.sv", "(cr[8'h38] & 8'hCC) == 8'h48", "(cr[8'h38] & 8'h0C) == 8'h08"),

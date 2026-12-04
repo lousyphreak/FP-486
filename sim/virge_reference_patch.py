@@ -267,6 +267,98 @@ EDITS = [
      "    if ((addr == 0x3cf) && (svga->gdcaddr == 6))\n"
      "        s3_virge_updatemapping(virge);\n}\n"),
 
+    # Databook 19.3, CMD_SET bit 9: transparency applies only to image
+    # transfers (bit 7), and for colour data only at 8 and 16 bpp, where the
+    # pixel is compared. 86Box also compares screen sources and 24 bpp
+    # colour, and compares the whole rest of the image doubleword, so a key
+    # matches only in a doubleword's last pixel.
+    ("                        READ(src_addr, source);\n"
+     "                        if ((virge->s3d.cmd_set & CMD_SET_TP) && (source == src_fg_clr))\n"
+     "                            update = 0;\n",
+     "                        READ(src_addr, source);\n"),
+    ("                        if ((virge->s3d.cmd_set & CMD_SET_TP) && (source == src_fg_clr))\n"
+     "                            update = 0;\n"
+     "                        break;\n"
+     "                    case CMD_SET_IDS | CMD_SET_MS:",
+     "                        if ((virge->s3d.cmd_set & CMD_SET_TP) && (bpp != 2) &&\n"
+     "                            ((source & (bpp ? 0xffff : 0xff)) == src_fg_clr))\n"
+     "                            update = 0;\n"
+     "                        break;\n"
+     "                    case CMD_SET_IDS | CMD_SET_MS:"),
+
+    # Databook 19.3, CMD_SET bits 11-10 (ITA): at the end of a line the
+    # rest of the doubleword is aligned and the next line starts with what
+    # is left, even when that is less than a pixel. 86Box drops bits a
+    # colour pixel left over, and treats fewer bits than a pixel after the
+    # alignment as a whole pixel.
+    ("                        case CMD_SET_IDS:\n"
+     "                            cpu_dat >>= (count - (count & count_mask));\n"
+     "                            count &= count_mask;\n"
+     "                            virge->s3d.data_left_count = 0;\n"
+     "                            break;\n",
+     "                        case CMD_SET_IDS:\n"
+     "                            if (virge->s3d.data_left_count) {\n"
+     "                                cpu_dat                    = virge->s3d.data_left;\n"
+     "                                count                      = virge->s3d.data_left_count;\n"
+     "                                virge->s3d.data_left_count = 0;\n"
+     "                            }\n"
+     "                            cpu_dat >>= (count - (count & count_mask));\n"
+     "                            count &= count_mask;\n"
+     "                            if (count && (count < cpu_dat_shift)) {\n"
+     "                                virge->s3d.data_left       = cpu_dat;\n"
+     "                                virge->s3d.data_left_count = count;\n"
+     "                                count                      = 0;\n"
+     "                            }\n"
+     "                            break;\n"),
+
+    # Databook 19.3, CMD_SET bits 13-12 (FDO): the first doubleword of an
+    # image transfer starts FDO bytes in. 86Box ignores the field.
+    ("                virge->s3d.data_left_count = 0;\n\n"
+     "                if (virge->s3d.cmd_set & CMD_SET_IDS)\n"
+     "                    return;\n",
+     "                virge->s3d.data_left_count = 0;\n"
+     "                tb_fdo = (virge->s3d.cmd_set >> 12) & 3;\n\n"
+     "                if (virge->s3d.cmd_set & CMD_SET_IDS)\n"
+     "                    return;\n"),
+    ("            if (!virge->s3d.h)\n"
+     "                return;\n"
+     "            while (count) {\n",
+     "            if (!virge->s3d.h)\n"
+     "                return;\n"
+     "            if (tb_fdo && (count > 0)) {\n"
+     "                if (virge->s3d.cmd_set & CMD_SET_MS)\n"
+     "                    cpu_dat <<= tb_fdo * 8;\n"
+     "                else\n"
+     "                    cpu_dat >>= tb_fdo * 8;\n"
+     "                count -= tb_fdo * 8;\n"
+     "                tb_fdo = 0;\n"
+     "                if (!(virge->s3d.cmd_set & CMD_SET_MS) && (count < cpu_dat_shift)) {\n"
+     "                    virge->s3d.data_left       = cpu_dat;\n"
+     "                    virge->s3d.data_left_count = count;\n"
+     "                    count                      = 0;\n"
+     "                }\n"
+     "            }\n"
+     "            while (count) {\n"),
+    ("static void\ns3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)\n{",
+     "static int tb_fdo;\n\nstatic void\ns3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)\n{"),
+
+    # Databook 19.3, CMD_SET bit 5 (DE): with it clear the command runs but
+    # draws nothing. 86Box does not implement the bit.
+    ("#define WRITE(addr, val)                                                         \\\n"
+     "    do {                                                                         \\\n"
+     "        switch (bpp) {",
+     "#define WRITE(addr, val)                                                         \\\n"
+     "    do {                                                                         \\\n"
+     "        if (virge->s3d.cmd_set & (1 << 5)) switch (bpp) {"),
+    ("    if ((virge->s3d.cmd_set & (CMD_SET_IDS | CMD_SET_TP)) || (virge->s3d.rop != 0xcc)",
+     "    if ((virge->s3d.cmd_set & (CMD_SET_IDS | CMD_SET_TP)) || !(virge->s3d.cmd_set & (1 << 5)) ||\n"
+     "        (virge->s3d.rop != 0xcc)"),
+
+    # Databook 19.3, CMD_SET bits 24-17: rectangle fill, line and polygon
+    # force the pattern to PAT_FG_CLR. 86Box's polygon uses the pattern.
+    ("                        source = pattern = pattern_data[(y & 7) * 8 + (x & 7)];\n",
+     "                        source = pattern = virge->s3d.pat_fg_clr;\n"),
+
     # PCI 2.1: the DX has no capability list (status bit 4 clear, no
     # capabilities pointer), so nothing is decoded above the header. 86Box
     # answers its AGP and power-management capability bytes for every ViRGE.
