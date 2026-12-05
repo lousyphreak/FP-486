@@ -335,6 +335,8 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | `sim/virge_ref_env.c`, `sim/virge_ref.h` | The stub environment 86Box's ViRGE runs in |
 | `sim/virge_reference_patch.py`, `sim/reference.sha256` | Patches and checksums for the pinned 86Box sources |
 | `sim/virge_mutate.py` | Mutation tests |
+| `sim/virge_capture.py`, `sim/virge_capture_patch.py`, `sim/virge_capture.c`, `sim/virge_capture_mbr.asm` | Real-program capture on a patched 86Box: machine and disks, the patch, the bus capture with its snapshot, the game disk's boot sector |
+| `sim/virge_replay_pictures.py` | Side-by-side pictures from a replay |
 | `synth/virge_ooc.tcl` | Vivado out-of-context run for the XC7K325T at 100 MHz and 74.25 MHz |
 
 ### Behaviour decided in phase 1
@@ -469,6 +471,43 @@ make -C rtl/video/virge lint
 The DDR3 model stalls at random, takes the bus away in another master's 16-line turns, and has a latency of up to 400 clocks in the slow mode. Results must be identical in all three modes.
 
 `VIRGE_ONLY=<text>` limits the display test to the pictures whose names contain the text, and `VIRGE_DUMP=<file>` writes a failing picture and its reference as one PPM.
+
+### Real-program replay
+
+```
+make -C rtl/video/virge capture   # run a real S3D program on a patched 86Box and record it
+make -C rtl/video/virge replay    # play the recording into the core, picture by picture
+```
+
+The random tests cover what the databook allows. The replay shows what a real program does with it. `capture` runs the DOS version of Terminal Velocity 3D from S3's Game Pak (shareware, [archive.org](https://archive.org/details/S3GAMEPAK)) on 86Box's ViRGE/DX, through its attract mode, which draws perspective-textured, fogged 640×480×15 scenes through the primary stream:
+- The machine is an ASUS P/I-P55T2P4 with a Pentium 133 and 16 MiB. The ViRGE/DX runs S3's generic BIOS (`bios/86c375_1.bin`). FreeDOS 1.3 boots from its official boot floppy, and the game sits on a FAT16 disk built with mtools. S3DRUN lets the game, written for the ViRGE 325, find the DX.
+- 86Box builds from the pinned reference commit, with the capture patched in: `sim/virge_capture_patch.py` adds `sim/virge_capture.c`. It runs without a window, held under its automation socket. The script answers the BIOS and the game's setup with keystrokes, so every run captures the same thing.
+- 86Box's option to dither 15 and 16 bpp 3D output is off: the databook has no dithering, and neither has the core.
+- The patch wraps every bus handler of the card: PCI configuration, ports, the VGA window, the linear window and both MMIO windows. From the chosen frame on, every access goes into `trace.bin` in bus order, reads with their values. Every finished 86Box frame is marked, and every sixth one is saved in `frames.bin`.
+- The trace starts from a snapshot taken with the engine idle: video memory goes into `vram.bin`, and register writes restore the card's state.
+  - The VGA, sequencer, CRTC (with the S3 extensions) and DAC values come from 86Box's registers.
+  - The MMIO registers and PCI configuration are what software last wrote there, recorded from power-on.
+  - CMD_SET goes in as a NOP first, so restoring the other registers launches nothing.
+  - The VGA enable (3C3h), which the BIOS sets at POST and 86Box does not keep, is set.
+  - Everything before the snapshot is left out. The title and menu screens alone write the VGA window 180 million times.
+
+The `replay` test loads `vram.bin` into the DDR3 model and plays the trace into the core in order:
+- **Writes** go in as captured.
+- **Reads** go in once (a driver's run of identical polls is one read), except reads of the DAC data port, which step its index.
+- **Engine polls:** a read of MM8504 that found the S3d engine idle waits until the core's engine is idle too.
+- **Pictures:** for every saved 86Box picture, the core's display shows one frame, which is compared with the picture as `compare_frame` scales it. The core's frame is taken where the trace reaches the frame record before the saved picture, because 86Box saves a picture after scanning it, with the frame buffer it took at the start of that frame.
+- **Output:** `sim/virge_replay_pictures.py` writes each pair side by side, with the differing pixels in red, to `build/capture/replay/<frame>.png`, plus a contact sheet `sheet.png`.
+- **Pass rule:** differences are reported, not failures. The test fails only on a hang or a broken check.
+- **Narrowing it down:** `VIRGE_REPLAY_EVERY=<n>` takes every n-th saved picture, and `VIRGE_REPLAY_PICTURES=<n>` stops after n.
+
+What the first capture showed (2026-12-05, 100 pictures from 86Box frames 5706–6300):
+- **Every difference is a known deviation or a race in the game.** With V2TPP sampled the way 86Box does (in a throwaway build), the first pictures match bit for bit; what remains is listed below.
+- **V2TPP:** about a quarter of the triangles use it, on the more distant ground. The core filters the texel and the one below it; 86Box takes the nearest texel. This accounts for nearly all differing pixels (up to 225,909 in one picture).
+- **The border:** the game writes a 1-pixel border into the back buffer with the CPU right after its last triangles, without waiting for the engine to idle. 86Box's 3D, which runs in its own thread, then paints over the top row and the left column; the core has finished by then.
+- **Stars:** they are Gouraud triangles with the fog bit set; 86Box fogs them.
+- **Speed:** a game frame is a 2D clear of the 638×480 back buffer (about 306,000 clocks) and then the triangles. The game feeds them faster than the engine draws, so the engine sets the pace. Top-down scenes draw about 305,000 textured pixels at 0.98–0.99 pixels per clock, 6.15 ms a frame at 100 MHz. Flying scenes draw 630 triangles and about 140,000 pixels at 0.79–0.86 pixels per clock, 4.75 ms a frame.
+
+`capture` needs git, cmake, ninja and 86Box's build dependencies, plus 7z, mtools, sfdisk, nasm and network access. It downloads the Game Pak ISO (405 MiB), S3DRUN, the FreeDOS floppy and the board's BIOS into `build/capture/dl`. A 10-second capture is about 170 MiB of trace and 117 MiB of pictures.
 
 `VIRGE_TRACE=1` prints every register write of the blit test, and `VIRGE_WATCH=<line>` every write the memory model takes for one 16-byte line.
 

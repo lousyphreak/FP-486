@@ -4000,6 +4000,189 @@ void test_display() {
     set_cr(0x45, 0x00);
 }
 
+// A real program captured on 86Box (sim/virge_capture.py, sim/virge_capture.c),
+// played into the core: video memory as it was at the snapshot goes into
+// the DDR3 model, then every bus access of the trace goes to the core in
+// order, starting with the register writes that restore the card's state.
+// Writes go in as captured. Reads go in once (a driver's run of identical
+// polls is one read), except reads of the DAC data port, which step its
+// index each time. A read of MM8504 that found the S3d engine idle waits
+// until the core's is too, so the program never runs ahead of the engine as
+// it did not on 86Box. At each frame whose picture 86Box saved, the core's
+// display shows one frame and the picture is compared with 86Box's, scaled
+// as compare_frame() scales it; the core's goes to <out>/core_<frame>.ppm.
+// Differences are counted, not failures: they are what this is for.
+//
+// VIRGE_REPLAY=<capture dir> (trace.bin, vram.bin, frames.bin),
+// VIRGE_REPLAY_OUT=<dir> (default <capture dir>/replay),
+// VIRGE_REPLAY_EVERY=<n> grabs every n-th saved picture (default 1),
+// VIRGE_REPLAY_PICTURES=<n> stops after n pictures.
+struct CapRec { uint8_t type, size; uint16_t count; uint32_t addr, data; };
+static_assert(sizeof(CapRec) == 12, "capture record");
+enum { CAP_MEM_W = 1, CAP_MEM_R, CAP_IO_W, CAP_IO_R, CAP_CFG_W, CAP_CFG_R, CAP_FRAME, CAP_MMIO_W, CAP_MMIO_R };
+
+uint32_t replay_access(Space space, uint32_t a, int size, bool we, uint32_t d) {
+    if ((a & 3) + size > 4) {
+        uint32_t r = 0;
+        for (int i = 0; i < size; i++) r |= replay_access(space, a + i, 1, we, d >> 8 * i & 0xff) << 8 * i;
+        return r;
+    }
+    uint32_t r = tb->access(space, a & ~3u, lane_mask(a, size), we, d << (a & 3) * 8);
+    return we ? 0 : (uint32_t) (((uint64_t) r >> (a & 3) * 8) & ((1ull << 8 * size) - 1));
+}
+
+void test_replay() {
+    const char *dir = std::getenv("VIRGE_REPLAY");
+    CHECK(dir, "VIRGE_REPLAY names no capture directory");
+    if (!dir) return;
+    std::string out = std::getenv("VIRGE_REPLAY_OUT") ? std::getenv("VIRGE_REPLAY_OUT") : std::string(dir) + "/replay";
+    int every = std::getenv("VIRGE_REPLAY_EVERY") ? std::atoi(std::getenv("VIRGE_REPLAY_EVERY")) : 1;
+    long limit = std::getenv("VIRGE_REPLAY_PICTURES") ? std::atol(std::getenv("VIRGE_REPLAY_PICTURES")) : -1;
+    auto open = [&](const char *name) {
+        FILE *f = std::fopen((std::string(dir) + "/" + name).c_str(), "rb");
+        CHECK(f, "%s/%s missing", dir, name);
+        return f;
+    };
+    FILE *f = open("vram.bin");
+    if (!f) return;
+    CHECK(std::fread(tb->ddr.mem.data(), 1, VRAM_BYTES, f) == VRAM_BYTES, "vram.bin short");
+    std::fclose(f);
+    f = open("trace.bin");
+    if (!f) return;
+    std::fseek(f, 0, SEEK_END);
+    std::vector<CapRec> trace(std::ftell(f) / sizeof(CapRec));
+    std::fseek(f, 0, SEEK_SET);
+    CHECK(std::fread(trace.data(), sizeof(CapRec), trace.size(), f) == trace.size(), "trace.bin short");
+    std::fclose(f);
+    FILE *frames = open("frames.bin");
+    if (!frames) return;
+    // 86Box saves a picture when it has scanned it, with the frame buffer
+    // it took at the start of that frame; a flip since then shows only in
+    // the next one. So the core shows its frame where the trace reaches the
+    // frame record before the saved one (the first saved one has none: it
+    // is the snapshot's own frame).
+    std::vector<size_t> grab_at(trace.size(), SIZE_MAX);
+    {
+        size_t prev = SIZE_MAX;
+        long n = 0;
+        for (size_t i = 0; i < trace.size(); i++)
+            if (trace[i].type == CAP_FRAME) {
+                if (trace[i].size == 1 && n++ % every == 0) grab_at[prev == SIZE_MAX ? i : prev] = i;
+                prev = i;
+            }
+    }
+    std::vector<uint32_t> core;
+    long pending = -1;     // the saved frame record the core's picture is for
+
+    uint64_t accesses = 0, waits = 0, wait_clocks = 0, read_differs[10] = {}, reads[10] = {};
+    long grabbed = 0;
+    std::vector<uint32_t> ref;
+    bool pixels_started = false;
+    uint64_t start_clock = tb->cycle;
+    for (size_t at = 0; at < trace.size(); at++) {
+        const CapRec &r = trace[at];
+        if (grab_at[at] != SIZE_MAX && (limit < 0 || grabbed < limit)) {
+            // The engine finishes what is queued, then the display shows a
+            // whole frame, from vertical blanking (where it takes its
+            // settings) on.
+            while (!tb->top->rootp->virge__DOT__s3d_empty || tb->top->rootp->virge__DOT__engine_busy) tb->tick();
+            if (!pixels_started) tb->start_pixels();
+            pixels_started = true;
+            tb->pixels = true;
+            // (Starting the raster at line 715 shows the same picture as
+            // running up to there, at half the cost: the display runs only
+            // for these frames, and starts each from the settings.)
+            tb->px = 0;
+            tb->py = 715;
+            tb->next_frame();
+            tb->next_frame();
+            tb->pixels = false;
+            core = tb->picture;
+            pending = (long) grab_at[at];
+            grabbed++;
+        }
+        Space space = r.type == CAP_IO_W || r.type == CAP_IO_R ? SPACE_IO
+                    : r.type == CAP_CFG_W || r.type == CAP_CFG_R ? SPACE_CONFIG : SPACE_MEMORY;
+        switch (r.type) {
+        case CAP_MEM_W: case CAP_MMIO_W: case CAP_IO_W: case CAP_CFG_W:
+            for (int i = 0; i < r.count; i++) replay_access(space, r.addr, r.size, true, r.data);
+            accesses += r.count;
+            break;
+        case CAP_MEM_R: case CAP_MMIO_R: case CAP_IO_R: case CAP_CFG_R: {
+            int n = r.type == CAP_IO_R && (r.addr == 0x3c9) ? r.count : 1;
+            uint32_t v = 0;
+            for (int i = 0; i < n; i++) v = replay_access(space, r.addr, r.size, false, 0);
+            accesses += n;
+            // MM8504 bit 13 (byte 8505 bit 5): S3d engine idle.
+            uint32_t off = r.addr & 0xffff;
+            if (r.type == CAP_MMIO_R && off <= 0x8505 && off + r.size > 0x8505) {
+                int sh = 8 * (0x8505 - off);
+                if (r.data >> sh & 0x20) {
+                    uint64_t t0 = tb->cycle;
+                    if (!(v >> sh & 0x20)) waits++;
+                    while (!(v >> sh & 0x20) && tb->cycle - t0 < 50000000) {
+                        tb->run(16);
+                        v = replay_access(space, r.addr, r.size, false, 0);
+                    }
+                    CHECK(v >> sh & 0x20, "S3d engine never idle at trace record %zu", (size_t) (&r - trace.data()));
+                    wait_clocks += tb->cycle - t0;
+                }
+                break;
+            }
+            reads[r.type]++;
+            if (v != r.data && ++read_differs[r.type] <= 5 && r.type != CAP_IO_R)
+                std::printf("  read %s %08x: core %x, 86Box %x\n", r.type == CAP_MEM_R ? "memory" : r.type == CAP_MMIO_R
+                            ? "MMIO" : "configuration", r.addr, v, r.data);
+            break;
+        }
+        case CAP_FRAME: {
+            if (r.size != 1) break;
+            uint32_t hdr[4];
+            CHECK(std::fread(hdr, 4, 4, frames) == 4 && hdr[0] == 0x31464356 && hdr[1] == r.addr,
+                  "frames.bin out of step at frame %u", r.addr);
+            int rw = hdr[2], rh = hdr[3];
+            ref.resize((size_t) rw * rh);
+            CHECK(std::fread(ref.data(), 4, ref.size(), frames) == ref.size(), "frames.bin short");
+            if (pending != (long) at) break;
+            pending = -1;
+            int view = rw == 1280 ? 1280 : 960, left = (VIEW_W - view) / 2;
+            long bad = 0;
+            char name[64];
+            std::snprintf(name, sizeof name, "/core_%06u.ppm", r.addr);
+            FILE *ppm = std::fopen((out + name).c_str(), "wb");
+            CHECK(ppm, "cannot write %s%s", out.c_str(), name);
+            if (ppm) std::fprintf(ppm, "P6 %d %d 255\n", view, VIEW_H);
+            for (int y = 0; y < VIEW_H; y++)
+                for (int x = left; x < left + view; x++) {
+                    uint32_t got = core[y * VIEW_W + x];
+                    int sx = (int) ((int64_t) (x - left) * rw / view), sy = (int) ((int64_t) y * rh / VIEW_H);
+                    bad += got != (ref[(size_t) sy * rw + sx] & 0xffffff);
+                    if (ppm) { std::fputc(got >> 16 & 255, ppm); std::fputc(got >> 8 & 255, ppm); std::fputc(got & 255, ppm); }
+                }
+            if (ppm) std::fclose(ppm);
+            std::printf("  frame %u (%dx%d): %ld of %d pixels differ, %llu clocks in\n", r.addr, rw, rh, bad,
+                        view * VIEW_H, (unsigned long long) (tb->cycle - start_clock));
+            std::fflush(stdout);
+            CHECK(!tb->top->underrun, "frame %u: the display ran out of data", r.addr);
+            break;
+        }
+        default:
+            CHECK(false, "trace record type %d", r.type);
+        }
+        if (limit >= 0 && grabbed >= limit && pending < 0) break;
+    }
+    std::fclose(frames);
+    std::printf("  %zu records, %llu accesses, %ld pictures compared; %llu waits for the S3d engine (%llu clocks)\n",
+                trace.size(), (unsigned long long) accesses, grabbed, (unsigned long long) waits,
+                (unsigned long long) wait_clocks);
+    std::printf("  reads that differ from 86Box: memory %llu of %llu, MMIO %llu of %llu, ports %llu of %llu, "
+                "configuration %llu of %llu\n",
+                (unsigned long long) read_differs[CAP_MEM_R], (unsigned long long) reads[CAP_MEM_R],
+                (unsigned long long) read_differs[CAP_MMIO_R], (unsigned long long) reads[CAP_MMIO_R],
+                (unsigned long long) read_differs[CAP_IO_R], (unsigned long long) reads[CAP_IO_R],
+                (unsigned long long) read_differs[CAP_CFG_R], (unsigned long long) reads[CAP_CFG_R]);
+}
+
 // The expansion ROM through the PCI ROM BAR.
 void test_rom() {
     enable_card();
@@ -4052,6 +4235,7 @@ int main(int argc, char **argv) {
     else if (test == "rom") test_rom();
     else if (test == "vga") test_vga(20000);
     else if (test == "display") test_display();
+    else if (test == "replay") test_replay();
     else { std::fprintf(stderr, "unknown test %s\n", test.c_str()); return 2; }
 
     std::printf("%s %s seed %llu: %s (%llu clocks, %llu line reads, %llu line writes)\n",

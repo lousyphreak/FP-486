@@ -35,12 +35,23 @@ TB_SEEDS ?= 1 2 3 4
 TB_LATENCIES ?= fast typical slow
 TB_TESTS ?= regs mapping status s3d memory rom vga display blit perf tri perf3d
 
-.PHONY: test lint mutate synth reference ref-selftest s3d-xcheck clean
+.PHONY: test lint mutate synth reference ref-selftest s3d-xcheck capture replay clean
 
 test: $(TB)
 	{ for t in $(TB_TESTS); do for s in $(TB_SEEDS); do for l in $(TB_LATENCIES); do \
 	  echo "$$t $$s $$l"; done; done; done; } | \
 	    VIRGE_BIOS_DIR=bios xargs -P $(TB_JOBS) -L 1 $(TB)
+
+# A real S3D program captured on a patched 86Box (sim/virge_capture.py),
+# then replayed into the core with its pictures compared (VIRGE_REPLAY_*
+# variables in the replay test narrow it down).
+capture:
+	python3 sim/virge_capture.py --build $(BUILD)
+
+replay: $(TB)
+	mkdir -p $(BUILD)/capture/replay
+	VIRGE_BIOS_DIR=bios VIRGE_REPLAY=$(BUILD)/capture $(TB) replay 1 typical
+	python3 sim/virge_replay_pictures.py $(BUILD)/capture
 
 lint:
 	$(VERILATOR) --lint-only -Wall -Wno-PINCONNECTEMPTY -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM --top-module virge $(RTL)
