@@ -68,6 +68,10 @@ module virge_s2d (
     wire is_blit = command == C_BITBLT;
     wire is_line = command == C_LINE;
     wire screen_source = is_blit && !ids && uses_s;
+    // Everything but lines and image transfers draws a destination line
+    // (16 bytes) a clock; those two go pixel by pixel.
+    wire need_data = ids && is_blit;
+    wire wide = !is_line && !need_data;
 
     wire [10:0] clip_l = regs.clip_lr[26:16], clip_r = regs.clip_lr[10:0];
     wire [10:0] clip_t = regs.clip_tb[26:16], clip_b = regs.clip_tb[10:0];
@@ -91,6 +95,7 @@ module virge_s2d (
         logic [12:0] bytes;        // n * bytes per pixel
         logic dir;                 // 1: X increases
         logic signed [12:0] x;     // first pixel drawn
+        logic signed [12:0] x_lo;  // lowest pixel
         logic signed [12:0] y;
         logic [21:0] d_lo;         // byte address of the lowest destination pixel
         logic [21:0] s_lo;         // and of the lowest source pixel
@@ -190,6 +195,7 @@ module virge_s2d (
                 walk_span.bytes = times_bpp({1'b0, blit_n}, bpp);
                 walk_span.dir = xp;
                 walk_span.x = $signed({2'b00, xd});
+                walk_span.x_lo = $signed({2'b00, blit_low_d});
                 walk_span.y = yd;
                 walk_span.d_lo = row_d + 22'(times_bpp({2'b00, blit_low_d}, bpp));
                 walk_span.s_lo = row_s + 22'(times_bpp({2'b00, blit_low_s}, bpp));
@@ -202,6 +208,7 @@ module virge_s2d (
                 walk_span.bytes = times_bpp(line_part, bpp);
                 walk_span.dir = line_up;
                 walk_span.x = lx;
+                walk_span.x_lo = line_low;
                 walk_span.y = yd;
                 walk_span.d_lo = row_d + x_bytes(line_low, bpp);
                 walk_span.first_line = first_scan;
@@ -215,6 +222,7 @@ module virge_s2d (
                 walk_span.bytes = times_bpp(poly_n, bpp);
                 walk_span.dir = poly_dir;
                 walk_span.x = px0;
+                walk_span.x_lo = poly_low;
                 walk_span.y = $signed({2'b00, poly_y});
                 walk_span.d_lo = row_d + x_bytes(poly_low, bpp);
                 walk_span.last = rows == 12'd1;
@@ -586,6 +594,17 @@ module virge_s2d (
     // the one before is drawn. A: address the line buffers, take the image
     // data and the pattern; B: pick the bytes out of the lines; C: ROP, clip
     // and transparency; D: collect the bytes into lines for the write queue.
+    //
+    // Wide commands (all but lines and image transfers) step a destination
+    // line at a time instead of a pixel, through the same stages: A takes
+    // the line's pattern bytes and which of its bytes the span and the clip
+    // rectangle cover; B shifts the 16 source bytes out of the line pair
+    // the span's ring holds (the span's whole source is in the ring before
+    // it draws, so the order of its lines does not matter); C applies the
+    // ROP to all 128 bits; D sends the line to the write queue. The pattern
+    // is screen aligned: a register of its row's bytes, turned at the start
+    // so that byte 0 falls on the first line's byte 0, and turned on by 16
+    // bytes a line (24 bpp; 8 and 16 bpp rows repeat within a line).
 
     // Setup of the next span: buffer offsets (ring byte offsets for the
     // buffers, the byte address for the writes), pattern row, clip row.
@@ -597,6 +616,10 @@ module virge_s2d (
     logic [7:0] nx_mono_row;
     logic nx_yin;
     ring_ptr_t nx_s_end, nx_d_end;
+    logic [191:0] nx_wrow;         // wide: the pattern row as bytes, 8 pixels
+    logic [4:0] nx_phase;          // its byte under the first line's byte 0
+    logic [11:0] nx_lines;         // destination lines
+    logic signed [13:0] nx_cl, nx_cr;  // clip left, right + 1, from the lowest pixel
 
     // The span being drawn.
     logic p_act;
@@ -609,20 +632,91 @@ module virge_s2d (
     logic [7:0] mono_row;
     logic p_yin;                   // the span's row is inside the clip rectangle
     ring_ptr_t p_s_end, p_d_end;
+    logic [11:0] p_lines;
+    logic [191:0] wpat;            // wide: the pattern bytes from this line's byte 0
+    // Wide: byte bounds of the span [r0, r1) and the clip rectangle [r2, r3)
+    // from this line's byte 0.
+    logic signed [15:0] r0, r1, r2, r3;
 
     // The write queue keeps room for what the pipeline holds; stage D stops
     // for a clock when two finished lines must leave at once.
     logic conflict;
     wire adv = wq_count <= 5'd11 && !conflict;
-    wire need_data = ids && is_blit;
     wire issue = p_act && adv && (!need_data || img_avail);
-    wire last_pixel = pi + 12'd1 == ps.n;
+    wire last_pixel = pi + 12'd1 == (wide ? p_lines : ps.n);
     wire span_end = issue && last_pixel;
     wire load_act = nx_valid && (!p_act || span_end);
     wire [15:0] ready_diff = rsp_total - flight_head.ready_at;
     wire head_ready = !flight_empty && !ready_diff[15];
     wire load_nx = head_ready && (!nx_valid || load_act);
     assign flight_pop = load_nx;
+
+    // The pattern row of the span at the queue's head (colour and mono).
+    wire signed [12:0] hy = flight_head.s.y;
+    logic [191:0] head_pat_row;
+    always_comb
+        for (int k = 0; k < 6; k++)
+            head_pat_row[k*32 +: 32] = pattern[6'(k) + (bpp == 2'd1 ? {3'b000, hy[2:0]} << 1 :
+                                                       bpp == 2'd2 ? {3'b000, hy[2:0]} << 2 :
+                                                       6'({hy[2:0], 1'b0}) + 6'({hy[2:0], 2'b00}))];
+    wire [7:0] head_mono_row = hy[2] ? regs.mono1[{hy[1:0], 3'b000} +: 8] : regs.mono0[{hy[1:0], 3'b000} +: 8];
+
+    // Wide: the row as bytes for 8 pixels (pixel k at byte k * bpp). A
+    // rectangle or polygon is solid in the foreground colour.
+    function automatic logic [191:0] pattern_bytes(input logic [191:0] colour, input logic [7:0] mono,
+                                                   input logic solid, input logic use_mono,
+                                                   input logic [23:0] fg, input logic [23:0] bg,
+                                                   input logic [1:0] b);
+        logic [191:0] o;
+        logic [23:0] c;
+        if (!solid && !use_mono) return colour;
+        o = '0;
+        for (int k = 0; k < 8; k++) begin
+            c = solid || mono[7 - k] ? fg : bg;
+            case (b)
+                2'd1: o[k*8 +: 8] = c[7:0];
+                2'd2: o[k*16 +: 16] = c[15:0];
+                default: o[k*24 +: 24] = c;
+            endcase
+        end
+        return o;
+    endfunction
+    // Byte j of the result is byte (j + ph) mod (8 * bpp) of the row.
+    function automatic logic [191:0] pattern_turn(input logic [191:0] row, input logic [4:0] ph,
+                                                  input logic [1:0] b);
+        logic [191:0] o;
+        logic [5:0] i;
+        for (int j = 0; j < 24; j++) begin
+            i = 6'(j) + 6'(ph);
+            if (b == 2'd1) i = {3'b000, i[2:0]};
+            else if (b == 2'd2) i = {2'b00, i[3:0]};
+            else if (i >= 6'd24) i = i - 6'd24;
+            o[j*8 +: 8] = row[{i[4:0], 3'b000} +: 8];
+        end
+        return o;
+    endfunction
+    // Bytes ((x_lo mod 8) * bpp - the first byte's place in its line) mod
+    // (8 * bpp): the pattern byte under the first line's byte 0.
+    function automatic logic [4:0] pattern_phase(input logic [2:0] x, input logic [3:0] lo,
+                                                 input logic [1:0] b);
+        logic signed [6:0] v;
+        v = 7'(times_bpp({10'd0, x}, b)) - 7'(lo);
+        if (b == 2'd1) return {2'b00, v[2:0]};
+        if (b == 2'd2) return {1'b0, v[3:0]};
+        return v < 0 ? 5'(v + 7'sd24) : 5'(v);
+    endfunction
+    // A signed pixel count in bytes.
+    function automatic logic signed [15:0] bytes_of(input logic signed [13:0] v, input logic [1:0] b);
+        logic signed [15:0] w;
+        w = 16'(v);
+        return b == 2'd1 ? w : b == 2'd2 ? w <<< 1 : (w <<< 1) + w;
+    endfunction
+    // Lane i lies in [lo, hi).
+    function automatic logic [15:0] lanes(input logic signed [15:0] lo, input logic signed [15:0] hi);
+        logic [15:0] o;
+        for (int i = 0; i < 16; i++) o[i] = lo <= $signed(16'(i)) && $signed(16'(i)) < hi;
+        return o;
+    endfunction
 
     // Buffer reads: ring lines l and l + 1 (even and odd banks).
     function automatic logic [17:0] pair_addr(input logic [13:0] off);
@@ -654,6 +748,13 @@ module virge_s2d (
     logic [3:0] c_dbyte;
     logic [23:0] c_s, c_p, c_d;
     logic c_key_hit;
+    // Wide stages.
+    logic [127:0] b_wpat;
+    logic [15:0] b_wsel;
+    logic [127:0] c_ws, c_wp, c_wd;
+    logic [15:0] c_wsel;
+    logic [127:0] d_wout;
+    logic [15:0] d_wsel;
     // Stage D inputs.
     logic d_valid, d_mask;
     line_t d_dline;
@@ -674,6 +775,19 @@ module virge_s2d (
         logic [23:0] o;
         for (int b = 0; b < 24; b++) o[b] = r[{p[b], s[b], d[b]}];
         return o;
+    endfunction
+    function automatic logic [127:0] rop3_line(input logic [7:0] r, input logic [127:0] p,
+                                               input logic [127:0] s, input logic [127:0] d);
+        logic [127:0] o;
+        for (int b = 0; b < 128; b++) o[b] = r[{p[b], s[b], d[b]}];
+        return o;
+    endfunction
+    // 16 bytes at a byte offset of the line pair, as window() takes three.
+    function automatic logic [127:0] window_line(input logic [127:0] even_q, input logic [127:0] odd_q,
+                                                 input logic [4:0] off);
+        logic [255:0] pair;
+        pair = off[4] ? {even_q, odd_q} : {odd_q, even_q};
+        return pair[{1'b0, off[3:0], 3'b000} +: 128];
     endfunction
 
     wire signed [12:0] clip_lx = $signed({2'b00, clip_l}), clip_rx = $signed({2'b00, clip_r});
@@ -723,7 +837,7 @@ module virge_s2d (
     always_comb
         for (int k = 0; k < 2; k++)
             stale[k] = acc_used[k] && acc_line[k] != d_l0 && acc_line[k] != d_l1;
-    assign conflict = d_valid && stale[0] && stale[1] && acc_sel[0] != '0 && acc_sel[1] != '0;
+    assign conflict = !wide && d_valid && stale[0] && stale[1] && acc_sel[0] != '0 && acc_sel[1] != '0;
     // Room for a line leaving outside the pipeline's own allowance.
     wire flush_room = wq_count <= 5'd13;
     wire dry = !p_act && !nx_valid && !b_valid && !c_valid && !d_valid;
@@ -747,14 +861,26 @@ module virge_s2d (
                 h = flight_head.s;
                 start = h.dir ? 13'd0 : h.bytes - 13'(bpp);
                 nx_s <= h;
-                nx_doff <= {flight_head.d_ring, h.d_lo[3:0]} + 14'(start);
-                nx_soff <= {flight_head.s_ring, h.s_lo[3:0]} + 14'(start);
-                nx_daddr <= h.d_lo + 22'(start);
-                for (int k = 0; k < 6; k++)
-                    nx_pat_row[k*32 +: 32] <= pattern[6'(k) + (bpp == 2'd1 ? {3'b000, h.y[2:0]} << 1 :
-                                                                bpp == 2'd2 ? {3'b000, h.y[2:0]} << 2 :
-                                                                6'({h.y[2:0], 1'b0}) + 6'({h.y[2:0], 2'b00}))];
-                nx_mono_row <= h.y[2] ? regs.mono1[{h.y[1:0], 3'b000} +: 8] : regs.mono0[{h.y[1:0], 3'b000} +: 8];
+                if (wide) begin
+                    // Whole lines from the one holding the lowest byte; the
+                    // source byte under its byte 0 (maybe before the ring's
+                    // first line: that lane is never drawn).
+                    nx_doff <= {flight_head.d_ring, 4'h0};
+                    nx_soff <= {flight_head.s_ring, h.s_lo[3:0]} - 14'(h.d_lo[3:0]);
+                    nx_daddr <= {h.d_lo[21:4], 4'h0};
+                end else begin
+                    nx_doff <= {flight_head.d_ring, h.d_lo[3:0]} + 14'(start);
+                    nx_soff <= {flight_head.s_ring, h.s_lo[3:0]} + 14'(start);
+                    nx_daddr <= h.d_lo + 22'(start);
+                end
+                nx_pat_row <= head_pat_row;
+                nx_mono_row <= head_mono_row;
+                nx_wrow <= pattern_bytes(head_pat_row, head_mono_row, !is_blit, mp,
+                                         regs.pat_fg[23:0], regs.pat_bg[23:0], bpp);
+                nx_phase <= pattern_phase(h.x_lo[2:0], h.d_lo[3:0], bpp);
+                nx_lines <= {2'b00, span_lines(h.d_lo, h.bytes)};
+                nx_cl <= $signed({3'b000, clip_l}) - 14'(h.x_lo);
+                nx_cr <= $signed({3'b000, clip_r}) + 14'sd1 - 14'(h.x_lo);
                 nx_yin <= h.y >= clip_ty && h.y <= clip_by;
                 nx_s_end <= flight_head.s_end;
                 nx_d_end <= flight_head.d_end;
@@ -781,9 +907,25 @@ module virge_s2d (
                 p_yin <= nx_yin;
                 p_s_end <= nx_s_end;
                 p_d_end <= nx_d_end;
+                p_lines <= nx_lines;
+                wpat <= pattern_turn(nx_wrow, nx_phase, bpp);
+                r0 <= 16'(nx_s.d_lo[3:0]);
+                r1 <= 16'(nx_s.d_lo[3:0]) + 16'(nx_s.bytes);
+                r2 <= bytes_of(nx_cl, bpp) + 16'(nx_s.d_lo[3:0]);
+                r3 <= bytes_of(nx_cr, bpp) + 16'(nx_s.d_lo[3:0]);
             end else if (span_end)
                 p_act <= 1'b0;
-            else if (issue) begin
+            else if (issue && wide) begin
+                pi <= pi + 12'd1;
+                doff <= doff + 14'd16;
+                soff <= soff + 14'd16;
+                daddr <= daddr + 22'd16;
+                r0 <= r0 - 16'sd16;
+                r1 <= r1 - 16'sd16;
+                r2 <= r2 - 16'sd16;
+                r3 <= r3 - 16'sd16;
+                if (bpp == 2'd3) wpat <= {wpat[127:0], wpat[191:128]};
+            end else if (issue) begin
                 pi <= pi + 12'd1;
                 px <= ps.dir ? px + 13'sd1 : px - 13'sd1;
                 doff <= ps.dir ? doff + 14'(bpp) : doff - 14'(bpp);
@@ -805,6 +947,8 @@ module virge_s2d (
                 b_img <= img_pixel & fmt_mask;
                 b_mono <= img_mono_bit;
                 b_pat <= pattern_pixel;
+                b_wpat <= wpat[127:0];   // at 8 bpp the turn already repeats the row
+                b_wsel <= de && (!hc || p_yin) ? lanes(r0, r1) & (hc ? lanes(r2, r3) : 16'hffff) : 16'h0000;
                 // B -> C
                 c_valid <= b_valid;
                 c_dline <= b_dline;
@@ -814,15 +958,27 @@ module virge_s2d (
                 c_d <= window(d_even_q, d_odd_q, b_doff) & fmt_mask;
                 c_key_hit <= key_hit;
                 c_mask <= !de || line_masked || clip_masked;
+                c_ws <= is_blit ? window_line(s_even_q, s_odd_q, b_soff) : b_wpat;
+                c_wp <= b_wpat;
+                c_wd <= b_doff[4] ? d_odd_q : d_even_q;
+                c_wsel <= b_wsel;
                 // C -> D
                 d_valid <= c_valid;
                 d_dline <= c_dline;
                 d_dbyte <= c_dbyte;
                 d_out <= rop3(rop, c_p, c_s, c_d);
                 d_mask <= c_mask || c_key_hit;
+                d_wout <= rop3_line(rop, c_wp, c_ws, c_wd);
+                d_wsel <= c_wsel;
             end
 
-            if (adv && d_valid) begin
+            if (adv && d_valid && wide) begin
+                // D: the line goes to memory, with the bytes drawn.
+                if (d_wsel != '0) begin
+                    wq_push <= 1'b1;
+                    wq_in <= '{line: d_dline, sel: d_wsel, data: d_wout};
+                end
+            end else if (adv && d_valid) begin
                 // D: lines the pixel does not touch are finished.
                 for (int k = 0; k < 2; k++)
                     if (stale[k]) begin

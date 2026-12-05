@@ -234,20 +234,31 @@ The unit works in spans: one row of a BitBLT or rectangle (split where X wraps a
 - **Walker.** Steps the command's coordinates, one span per clock (BitBLT rows, line and polygon scan lines alike), into a registered 4-entry span queue. Row addresses come from one multiply per command (Y × stride, a DSP), then ± stride per row. It keeps the line's X accumulator, one scan line ahead, and the polygon edges.
 - **Fetch.** Reads a span's source (screen BitBLT whose ROP uses S) and destination (ROP uses D) lines into ring buffers, as runs of up to 16 lines that never cross a 2 KiB DDR3 row. Source and destination rings hold 1024 lines each, split into even and odd banks so a 24 bpp pixel crossing a line reads both halves at once (8 RAMB36 in all). Spans take ring lines in order and give them back once their last pixel has read them, so up to 32 spans wait on memory at once: short rows and steep lines hide the DDR3 latency instead of waiting it out one by one. Spans that read nothing pass straight through. A span's reads wait while they overlap the destination lines of any span taken and not yet written to memory; that range only grows until the unit has written everything, which the scan direction a driver picks never runs into.
 - **Pixel unit.** One pixel per clock in drawing order, from span to span without a gap (the next span's buffer offsets, pattern row and clip row are set up while the one before is drawn), over four stages: buffer read, image data and pattern; operand select (source from the screen, image data or mono expansion; destination); ROP, clip, transparency and line masks; then two line accumulators (one per line parity, by memory address) that hand whole lines with byte enables to a 16-entry write queue. A line leaves once a pixel arrives that does not touch it, or once the unit runs dry, so a line two spans share goes out once. The destination is never read just to merge into it.
+- **Wide path.** Every command but lines and image transfers goes a destination line (16 bytes) a clock instead of a pixel, through the same four stages:
+  - A takes the line's pattern bytes, and the bytes the span and the clip rectangle cover (byte ranges kept relative to the line, stepped by 16).
+  - B shifts the 16 source bytes out of the line pair in the source ring.
+  - C applies the ROP to all 128 bits.
+  - D hands the line, with its byte enables, straight to the write queue.
 
-Busy runs from the launch pulse until every span is drawn and every write acknowledged by the MIU, so MM8504 reads idle only once video memory holds the result. An engine reset drops the reads still due and waits for them before the unit reads idle. Throughput is one pixel per clock, also across spans, so the 100 MHz core clock bounds it at 100 Mpixels/s. The `perf` test measures from launch until every write is acknowledged (Mpixels/s at 100 MHz, 8 bpp; 16 and 24 bpp are within a few percent except where noted):
+  A span's whole source and destination are in the rings before it draws, so its lines can go in address order whatever the X direction. The pattern is screen aligned: the row's bytes for 8 pixels (colour, mono expanded to the two colours, or the foreground for rectangles and polygons) are turned once per span so that byte 0 falls under the first line's byte 0. At 24 bpp they turn on by 16 bytes a line; at 8 and 16 bpp a row repeats within a line. Lines need their per-pixel end masks, and image transfers run at the rate the host supplies data, so both stay a pixel a clock.
 
-| Command | typical DDR3 | fast DDR3 |
-|---|---|---|
-| Fill 640×480; polygon (a triangle) | 99.9 | 100 |
-| Copy 640×480, ROP CC or 66 | 99.9 (95–97 at 24 bpp) | 100 |
-| Copy 16×480 (480 short rows) | 98.8 | 99.6 |
-| 64 copies of 16×16, one command each | 69 | 89 |
-| Line: vertical, 45°, shallow | 56, 66, 86 | 95 |
-| Vertical line, ROP reading the destination | 25 | 47 |
-| Colour image 256×64 from the host | 80, 66, 44 (8, 16, 24 bpp) | same |
+Busy runs from the launch pulse until every span is drawn and every write acknowledged by the MIU, so MM8504 reads idle only once video memory holds the result. An engine reset drops the reads still due and waits for them before the unit reads idle. Wide commands are bound by memory, not by the unit: the MIU takes one 16-byte line a clock, reads and writes together. A fill writes one line per 16 bytes, a copy reads and writes one each, and a copy whose ROP reads the destination reads two. Lines and image transfers stay one pixel per clock, so the 100 MHz core clock bounds them at 100 Mpixels/s. The `perf` test measures from launch until every write is acknowledged, in pixels per clock (8, 16 and 24 bpp):
 
-Steep lines write one line per pixel, so the memory model's stalls show; a line whose ROP reads the destination makes two requests per pixel against one request per clock. Short commands pay about 115 clocks each in the test, register writes included: the unit drains completely, writes acknowledged, before the next command launches, because it reads the registers live. Image transfers run at the rate the host supplies data. A wider pixel unit for solid fills is possible later.
+| Command | typical DDR3 | fast DDR3 | Before the wide path (typical, all bpp) |
+|---|---|---|---|
+| Fill 640×480 | 11.6, 5.8, 3.8 | 16.0, 8.0, 5.3 | 1.0 |
+| Polygon (a triangle) | 9.4, 5.3, 3.8 | 13.7, 7.5, 5.2 | 1.0 |
+| Copy 640×480, ROP CC | 5.9, 2.8, 1.9 | 8.0, 4.0, 2.7 | 0.95–1.0 |
+| Copy 640×480, ROP 66 (reads the destination) | 3.9, 1.9, 1.3 | 5.3, 2.7, 1.8 | 0.95–1.0 |
+| Copy 16×480 (480 short rows) | 4.2, 2.7, 1.8 | 7.5, 4.0, 2.6 | 1.0 |
+| 64 copies of 16×16, one command each | 1.4, 1.2, 1.1 | 3.8, 3.1, 2.1 | 0.67 |
+| Line: vertical, 45°, shallow | 0.56–0.89 | 0.85–0.96 | same |
+| Vertical line, ROP reading the destination | 0.23–0.26 | 0.43–0.46 | same |
+| Colour image 256×64 from the host | 0.80, 0.67, 0.44 | same | same |
+
+With fast memory every wide command reaches exactly one line a clock. With the typical model's stalls and competing traffic it gets about 73% of that. (Lines vary by ±10% between runs of the typical model: the stalls are random and shift with the traffic before them.)
+
+Steep lines write one line per pixel, so the memory model's stalls show; a line whose ROP reads the destination makes two requests per pixel against one request per clock. Short commands pay about 115 clocks each in the test, register writes included: the unit drains completely, writes acknowledged, before the next command launches, because it reads the registers live. Image transfers run at the rate the host supplies data. The per-command cost now dominates small copies: 64 copies of 16×16 spend most of their time between commands.
 
 ### Display
 
@@ -446,7 +457,7 @@ zSST's texture cache copies its data four times and takes 1/W from a table. Neit
 
 ```
 make -C rtl/video/virge test      # 12 tests x 4 seeds x 3 DDR3 latency modes
-make -C rtl/video/virge mutate    # break the RTL 291 ways; every one must be caught
+make -C rtl/video/virge mutate    # break the RTL 311 ways; every one must be caught
 make -C rtl/video/virge synth     # Vivado out-of-context, XC7K325T at 100 and 74.25 MHz
 make -C rtl/video/virge lint
 ```
@@ -505,7 +516,7 @@ What the first capture showed (2026-12-05, 100 pictures from 86Box frames 5706�
 - **V2TPP:** about a quarter of the triangles use it, on the more distant ground. The core filters the texel and the one below it; 86Box takes the nearest texel. This accounts for nearly all differing pixels (up to 225,909 in one picture).
 - **The border:** the game writes a 1-pixel border into the back buffer with the CPU right after its last triangles, without waiting for the engine to idle. 86Box's 3D, which runs in its own thread, then paints over the top row and the left column; the core has finished by then.
 - **Stars:** they are Gouraud triangles with the fog bit set; 86Box fogs them.
-- **Speed:** a game frame is a 2D clear of the 638×480 back buffer (about 306,000 clocks) and then the triangles. The game feeds them faster than the engine draws, so the engine sets the pace. Top-down scenes draw about 305,000 textured pixels at 0.98–0.99 pixels per clock, 6.15 ms a frame at 100 MHz. Flying scenes draw 630 triangles and about 140,000 pixels at 0.79–0.86 pixels per clock, 4.75 ms a frame.
+- **Speed:** a game frame is a 2D clear of the 638×480 back buffer (about 306,000 clocks) and then the triangles. The game feeds them faster than the engine draws, so the engine sets the pace. Top-down scenes draw about 305,000 textured pixels at 0.98–0.99 pixels per clock, 6.15 ms a frame at 100 MHz. Flying scenes draw 630 triangles and about 140,000 pixels at 0.79–0.86 pixels per clock, 4.75 ms a frame. With the wide 2D path the clear takes about 53,000 clocks: 3.62 ms a frame top-down, 2.22 ms flying.
 
 `capture` needs git, cmake, ninja and 86Box's build dependencies, plus 7z, mtools, sfdisk, nasm and network access. It downloads the Game Pak ISO (405 MiB), S3DRUN, the FreeDOS floppy and the board's BIOS into `build/capture/dl`. A 10-second capture is about 170 MiB of trace and 117 MiB of pictures.
 
@@ -571,3 +582,9 @@ Hardware cursor results (2026-12-04, Vivado 2026.2):
 - Out of context on the XC7K325T, routed: WNS +0.39 ns at 100 MHz and +0.26 ns at 74.25 MHz, WHS +0.05 ns.
 - Size: 39,985 LUTs, 31,433 flip-flops, 44 RAMB36 and 20 RAMB18, 76 DSPs. The cursor adds about 470 LUTs and 730 flip-flops: its settings, the position latch and colour stacks, and the 64-row pattern RAM in distributed memory.
 - The pattern costs at most 64 line reads a frame, in one run during vertical blanking.
+
+2D wide path results (2026-12-05, Vivado 2026.2):
+- All 144 test runs pass; the random `blit` runs compare every command with 86Box (with its patches) byte for byte.
+- All 311 mutations are caught (`make mutate`, 24 at a time). The 2D source ring's room check lost its mutation: with writes ahead of reads and a line a clock, the fetch stays within about two spans of the pixel unit (511 of 1024 lines at most, even with 2048-pixel 24 bpp rows), so the check is a safety net no test reaches.
+- Out of context on the XC7K325T, routed: WNS +0.28 ns at 100 MHz (the texture cache path as before) and +0.84 ns at 74.25 MHz, WHS +0.04 ns. The worst 2D path, +0.42 ns, is the walker's source address, not the wide path.
+- Size: 42,726 LUTs, 32,628 flip-flops, 44 RAMB36 and 20 RAMB18, 76 DSPs. The 2D unit grows from 3,835 to 5,960 LUTs and from 2,078 to 3,292 flip-flops: the source byte shifter, the pattern turn, the 128-bit ROP and the stage registers.
