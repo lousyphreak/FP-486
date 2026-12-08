@@ -98,7 +98,7 @@ module qmtech_486 #(
                  cpu_write, cpu_blast_n, cpu_lock_n, cpu_cache_n, cpu_hlda, cpu_hitm_n};
     end
 
-    wire mem_cyc, mem_stb, mem_lock, mem_we, mem_ack, mem_stall;
+    wire mem_cyc, mem_stb, mem_lock, mem_we, mem_addr_stable, mem_ack, mem_stall;
     wire [31:2] mem_addr;
     wire [3:0] mem_sel;
     wire [31:0] mem_wdata, mem_rdata;
@@ -146,7 +146,7 @@ module qmtech_486 #(
         .cpu_hitm_n(pin_hitm_n), .dma_snoop_req, .dma_snoop_write(dma_we),
         .dma_snoop_addr(dma_mem_addr), .dma_snoop_grant,
         .irq(irq_pending), .irq_vector, .cpu_intr, .inta_start, .inta_first, .inta_second,
-        .mem_cyc, .mem_stb, .mem_lock, .mem_we, .mem_addr, .mem_sel, .mem_wdata, .mem_rdata,
+        .mem_cyc, .mem_stb, .mem_lock, .mem_we, .mem_addr_stable, .mem_addr, .mem_sel, .mem_wdata, .mem_rdata,
         .mem_stall, .mem_ack,
         .io_cyc(), .io_stb(bridge_io_stb), .io_we(bridge_io_we), .io_addr(bridge_io_addr),
         .io_sel(bridge_io_sel), .io_wdata(bridge_io_wdata), .io_rdata, .io_stall(io_stb || io_waiting), .io_ack,
@@ -158,6 +158,8 @@ module qmtech_486 #(
     // I/O requests reach the devices one fabric clock after the bridge issues
     // them, from registers, so the 486 pins stay off the device decode. The
     // bridge waits for each I/O acknowledge, so one held request suffices.
+    // The port decode registers alongside the request.
+    wire io_load = bridge_io_stb && !io_stb && !io_waiting;
     always_ff @(posedge wb_clk) begin
         if (cpu_reset) begin
             io_stb <= 1'b0;
@@ -169,7 +171,7 @@ module qmtech_486 #(
             end
         end else if (io_waiting) begin
             if (io_ack) io_waiting <= 1'b0;
-        end else if (bridge_io_stb) begin
+        end else if (io_load) begin
             io_stb <= 1'b1;
             {io_we, io_addr, io_sel, io_wdata} <= {bridge_io_we, bridge_io_addr, bridge_io_sel, bridge_io_wdata};
         end
@@ -178,7 +180,7 @@ module qmtech_486 #(
     // Memory slaves.
     wire ram_cyc, ram_ack, ram_stall;
     wire [31:0] ram_rdata;
-    wire ram_slave_cyc, ram_slave_stb, ram_slave_we, ram_slave_lock, ram_slave_stall, ram_slave_ack;
+    wire ram_slave_cyc, ram_slave_stb, ram_slave_we, ram_slave_lock, ram_slave_addr_stable, ram_slave_stall, ram_slave_ack;
     wire [27:2] ram_slave_addr;
     wire [3:0] ram_slave_sel;
     wire dma_req, dma_busy, dma_mem_ack;
@@ -217,13 +219,14 @@ module qmtech_486 #(
 
     wb_ram_arbiter #(.DDR3_ENABLED(DDR3_ENABLED)) ram_access (
         .clk(wb_clk), .reset(cpu_reset),
-        .cpu_cyc(ram_cyc), .cpu_stb(mem_stb), .cpu_we(mem_we), .cpu_lock(mem_lock),
+        .cpu_cyc(ram_cyc), .cpu_stb(mem_stb), .cpu_we(mem_we), .cpu_lock(mem_lock), .cpu_addr_stable(mem_addr_stable),
         .cpu_addr(memory_location(mem_addr)), .cpu_sel(mem_sel), .cpu_wdata(mem_wdata), .cpu_stall(ram_stall), .cpu_ack(ram_ack),
         .dma_req, .dma_we, .dma_addr(dma_mem_addr), .dma_wdata(dma_mem_wdata), .dma_sel(dma_mem_sel),
         .dma_snoop_req, .dma_snoop_grant, .dma_busy, .dma_ack(dma_mem_ack), .dma_rdata(dma_mem_rdata),
         .copy_active(shadow_busy), .copy_stb(shadow_stb), .copy_addr(shadow_addr), .copy_wdata(shadow_wdata),
         .copy_stall(shadow_stall), .copy_ack(shadow_ack),
         .ram_cyc(ram_slave_cyc), .ram_stb(ram_slave_stb), .ram_we(ram_slave_we), .ram_lock(ram_slave_lock),
+        .ram_addr_stable(ram_slave_addr_stable),
         .ram_addr(ram_slave_addr), .ram_sel(ram_slave_sel), .ram_wdata(ram_slave_wdata), .ram_stall(ram_slave_stall),
         .ram_ack(ram_slave_ack), .ram_rdata
     );
@@ -235,6 +238,7 @@ module qmtech_486 #(
     ) ram (
         .wb_clk, .ddr_clk, .ref_clk, .clock_ready,
         .cyc(ram_slave_cyc), .stb(ram_slave_stb), .we(ram_slave_we), .lock(ram_slave_lock),
+        .addr_stable(ram_slave_addr_stable),
         .addr(ram_slave_addr), .sel(ram_slave_sel), .wdata(ram_slave_wdata),
         .stall(ram_slave_stall), .ack(ram_slave_ack), .rdata(ram_rdata),
         .video_cyc, .video_stb, .video_we, .video_addr, .video_sel, .video_wdata,
@@ -254,7 +258,8 @@ module qmtech_486 #(
     wire rtc_cyc, rtc_ack, rtc_irq;
     wire dma_cyc, dma_ack;
     wire [31:0] dma_rdata;
-    wire [7:0] dma_dreq, dma_dack;
+    logic [7:0] dma_dreq = '0;
+    wire [7:0] dma_dack;
     wire [15:0] dma_read_data, dma_write_data;
     wire mixer_cyc, mixer_ack, sbcfg_cyc, sbcfg_ack, pcm_filter, pcm_stereo;
     wire [31:0] mixer_rdata, sbcfg_rdata;
@@ -300,7 +305,8 @@ module qmtech_486 #(
     wire vga_io_cyc, vga_io_ack, vga_io_stall, vga_underrun, vga_frame_visible, vga_timing_port, vesa_port;
     wire [31:0] vga_io_rdata;
     wb_io_decode #(.VGA_ENABLED(DDR3_ENABLED)) io_bus (
-        .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb), .addr(io_addr), .sel(io_sel),
+        .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb),
+        .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel),
         .com_cyc, .com_baud_port, .pic_cyc, .pit_cyc, .pit_system_port, .rtc_cyc,
         .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc, .led_cyc,
         .com_ack, .pic_ack, .pit_ack, .rtc_ack, .kbd_ack, .sd_ack, .perf_ack, .led_ack,
@@ -340,11 +346,13 @@ module qmtech_486 #(
     wire [10:0] sb_irq = {dsp_irq && sb_irq_select == 4'd10, dsp_irq && sb_irq_select == 4'd2, 1'b0,
                           dsp_irq && sb_irq_select == 4'd7, 1'b0, dsp_irq && sb_irq_select == 4'd5, 5'b0};
     wire sb_dma16_separate = sb_dma16 != sb_dma8;
-    for (genvar channel = 0; channel < 8; channel++) begin : dma_request
-        assign dma_dreq[channel] = (dsp_dreq8 && sb_dma8 == 3'(channel)) ||
-                                   (dsp_dreq16 && sb_dma16_separate && sb_dma16 == 3'(channel)) ||
-                                   (fdc_dreq && channel == 2);
-    end
+    // The requests are registered; the controllers ignore DREQ for a few
+    // clocks after each DACK, which covers the clock this adds to its fall.
+    always_ff @(posedge wb_clk)
+        for (int channel = 0; channel < 8; channel++)
+            dma_dreq[channel] <= (dsp_dreq8 && sb_dma8 == 3'(channel)) ||
+                                 (dsp_dreq16 && sb_dma16_separate && sb_dma16 == 3'(channel)) ||
+                                 (fdc_dreq && channel == 2);
     // The floppy controller has channel 2, unless the Sound Blaster is set to it.
     wire fdc_dack = dma_dack[2] && sb_dma8 != 3'd2 && !(sb_dma16_separate && sb_dma16 == 3'd2);
     wire dsp_dack8 = dma_dack[sb_dma8];
@@ -524,11 +532,16 @@ module qmtech_486 #(
         .link_rx_valid(uart_rx_valid), .link_rx_ready(uart_rx_ready), .link_rx_data(uart_rx_data),
         .link_tx_valid(uart_tx_valid), .link_tx_ready(uart_tx_ready), .link_tx_data(uart_tx_data), .irq(com_irq)
     );
+    // The IRQ lines reach the PIC a fabric clock late, from registers, so
+    // that no device's status decode joins the PIC's priority logic.
+    logic [15:0] irq_lines = '0;
+    always_ff @(posedge wb_clk)
+        irq_lines <= {1'b0, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], fdc_irq,
+                      sb_irq[5], com_irq, 2'b0, kbd_irq, pit_irq};
     dual_pic interrupt_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),
-        .irq_inputs({1'b0, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], fdc_irq, sb_irq[5], com_irq, 2'b0,
-                     kbd_irq, pit_irq}),
+        .irq_inputs(irq_lines),
         .inta_start, .inta_second, .irq(irq_pending), .irq_vector
     );
 

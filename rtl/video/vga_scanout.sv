@@ -179,10 +179,20 @@ module vga_scanout (
     assign read_addr = {first_block[27:23],
                         first_block[23] ? block_offset[22:18] : first_block[22:18],
                         block_offset[17:4]};
+    // Each DDR3 reply is written a clock later from registers near the line
+    // RAM. The pixel side sees loaded only after the handshake synchronizes
+    // it, well after that write.
     (* ram_style = "block" *) logic [127:0] lines [1024];
-    always_ff @(posedge clk)
-        if (read_ack)
-            lines[{write_bank, returned}] <= read_data;
+    logic fill_we = 1'b0;
+    logic [9:0] fill_addr;
+    logic [127:0] fill_data;
+    always_ff @(posedge clk) begin
+        fill_we <= read_ack;
+        fill_addr <= {write_bank, returned};
+        fill_data <= read_data;
+        if (fill_we)
+            lines[fill_addr] <= fill_data;
+    end
     always_ff @(posedge clk) begin
         if (reset || !request_received) begin
             issued <= '0;

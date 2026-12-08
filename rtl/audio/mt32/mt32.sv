@@ -173,13 +173,15 @@ module mt32 #(
         end
     end
 
+    // One write port, so that the RAM fits block RAM.
+    wire ram_we = clearing || (cpu_bus_valid && cpu_bus_write && ram_access);
+    wire [14:0] ram_waddr = clearing ? clear_address[14:0] : ram_address;
+    wire [7:0] ram_wdata = clearing ? 8'h00 : cpu_bus_wdata;
     always_ff @(posedge clk) begin
         ram_pending <= cpu_bus_valid && ram_access && !cpu_bus_write && !ram_pending;
         ram_rdata <= ram[ram_address];
-        if (clearing)
-            ram[clear_address[14:0]] <= 8'h00;
-        else if (cpu_bus_valid && cpu_bus_write && ram_access)
-            ram[ram_address] <= cpu_bus_wdata;
+        if (ram_we)
+            ram[ram_waddr] <= ram_wdata;
     end
 
     always_ff @(posedge clk) begin

@@ -24,7 +24,7 @@ module cpu486_wishbone #(
     output wire         cpu_intr, inta_start, inta_first, inta_second,
     output logic        cpu_data_oe = 1'b0,
     output logic [31:0] cpu_data_out,
-    output wire         mem_cyc, mem_stb, mem_lock, mem_we,
+    output wire         mem_cyc, mem_stb, mem_lock, mem_we, mem_addr_stable,
     output wire [31:2]  mem_addr,
     output wire [3:0]   mem_sel,
     output wire [31:0]  mem_wdata,
@@ -164,7 +164,11 @@ module cpu486_wishbone #(
     wire capture_write = state == WRITE_DATA && sample_write;
     // Begin the next read when BLAST# is sampled at the acceptance boundary.
     // Keep the previous CPU data and ready stable until complete_reply.
-    wire first_read = cycle_start && cpu_mem && !cpu_write && !lock_held;
+    // The pins carry a stable address on the sample edge unless a snoop can
+    // float or drive the bus. A read that starts during a snoop goes
+    // through ISSUE from the captured address instead.
+    wire pins_steady = REGISTER_CPU_INPUTS || snoop_state == SNOOP_IDLE;
+    wire first_read = cycle_start && cpu_mem && !cpu_write && !lock_held && pins_steady;
     // Carry LOCK# alongside the request, outside the address and enable muxes.
     wire issue_lock = first_read ? !cpu_lock_n : request_locked;
     wire next_read = state == WAIT_CPU_EDGE && sample_address && burst && cpu_blast_n && !wb_we;
@@ -184,8 +188,14 @@ module cpu486_wishbone #(
     assign io_cyc = active_request && request_io;
     // Issue on the write-data sampling edge. Retain the sampled word if the slave stalls.
     wire [31:0] request_wdata = capture_write ? cpu_data_in : wb_wdata;
+    // mem_addr_stable comes from registers only. It tells the RAM cache when
+    // mem_addr meets the RAMs' setup: always when it comes from registers,
+    // and on the sample edge when it comes from steady pins. The cache may
+    // read its RAMs whenever it is high.
+    wire addr_from_pins = !REGISTER_CPU_INPUTS && !posted_busy && state == IDLE && !lock_held;
+    assign mem_addr_stable = !addr_from_pins || (sample_address && pins_steady);
     assign mem_addr = posted_busy ? posted_addr : (state == IDLE && !lock_held) ? cpu_addr :
-                      next_read ? {wb_addr[31:4], next_word} : wb_addr;
+                      state == WAIT_CPU_EDGE ? {wb_addr[31:4], next_word} : wb_addr;
     assign mem_sel = posted_busy ? posted_sel : first_read ? (cache_fill ? 4'hf : ~cpu_be_n) :
                      next_read ? 4'hf : wb_sel;
     assign mem_we = posted_busy || (!first_read && wb_we);

@@ -46,7 +46,7 @@ module dma_tb (
     wire dma_cyc, dma_ack;
     wire [31:0] dma_rdata;
     wb_io_decode #(.VGA_ENABLED(1'b0)) io_bus (
-        .clk, .reset, .cyc(io_cyc), .stb(io_stb), .addr(io_addr), .sel(io_sel),
+        .clk, .reset, .cyc(io_cyc), .stb(io_stb), .load(!io_cyc), .load_addr(io_addr), .load_sel(io_sel),
         .com_cyc(), .com_baud_port(), .pic_cyc(), .pit_cyc(), .pit_system_port(), .rtc_cyc(), .kbd_cyc(),
         .fast_a20_port(), .sd_cyc(), .perf_cyc(), .vga_cyc(), .dma_cyc, .dma_page_port(), .mixer_cyc(),
         .opl_cyc(), .dsp_cyc(), .vga_timing_port(), .vesa_port(), .mpu_cyc(), .sc55_cyc(), .sbcfg_cyc(), .led_cyc(),
@@ -87,19 +87,19 @@ module dma_tb (
     assign io_step = dut.step;
     assign io_port = dut.port;
 
-    wire ram_cyc, ram_lock, ram_ack;
+    wire ram_cyc, ram_lock, ram_addr_stable, ram_ack;
     wire [31:0] ram_rdata;
     wb_ram_arbiter arbiter (
         .clk, .reset,
-        .cpu_cyc, .cpu_stb, .cpu_we, .cpu_lock(1'b0), .cpu_addr, .cpu_sel, .cpu_wdata, .cpu_stall, .cpu_ack,
+        .cpu_cyc, .cpu_stb, .cpu_we, .cpu_lock(1'b0), .cpu_addr_stable(1'b1), .cpu_addr, .cpu_sel, .cpu_wdata, .cpu_stall, .cpu_ack,
         .dma_req(mem_req), .dma_we(mem_we), .dma_addr(mem_addr), .dma_wdata(mem_wdata), .dma_sel(mem_sel),
         .dma_snoop_req, .dma_snoop_grant, .dma_busy, .dma_ack(mem_ack), .dma_rdata(mem_rdata),
         .copy_active(1'b0), .copy_stb(1'b0), .copy_addr('0), .copy_wdata('0), .copy_stall(), .copy_ack(),
-        .ram_cyc, .ram_stb, .ram_we, .ram_lock, .ram_addr, .ram_sel, .ram_wdata, .ram_stall, .ram_ack, .ram_rdata
+        .ram_cyc, .ram_stb, .ram_we, .ram_lock, .ram_addr_stable, .ram_addr, .ram_sel, .ram_wdata, .ram_stall, .ram_ack, .ram_rdata
     );
     assign cpu_rdata = ram_rdata;
     ram_cache #(.LINES(64), .WAYS(2), .COMBINE_WRITES(1'b1)) cache (
-        .clk, .reset, .cyc(ram_cyc), .stb(ram_stb), .we(ram_we), .lock(ram_lock),
+        .clk, .reset, .cyc(ram_cyc), .stb(ram_stb), .we(ram_we), .lock(ram_lock), .addr_stable(ram_addr_stable),
         .addr(ram_addr), .sel(ram_sel), .wdata(ram_wdata), .stall(ram_stall), .ack(ram_ack), .rdata(ram_rdata),
         .ddr_cyc(), .ddr_stb, .ddr_offer(), .ddr_we, .ddr_id, .ddr_addr, .ddr_sel, .ddr_wdata,
         .ddr_stall, .ddr_ack, .ddr_ack_id, .ddr_rdata,

@@ -44,17 +44,20 @@ module pico_frame_io #(
     wire from_pico = state == START_RX || state == RX;
     wire tx_step, rx_step, phy_busy;
     wire [3:0] rx_data;
-    wire [7:0] tx_data = tx_ram[nibble[8:1]];
+    // The nibble counter moves only on PHY steps, at least four ticks
+    // apart, so the next nibble can be read one tick ahead.
+    logic [3:0] tx_nibble;
     pico_link_phy phy (
         .clk(ref_clk), .reset(ref_reset[1] || state == RECOVER),
         .start(state == START_TX || state == START_RX), .from_pico,
         .period_ticks(8'd4), .sample_delay(4'd8), .tx_phase(2'd1), .nibble_count(16'(2*BYTES)),
-        .tx_data(nibble[0] ? tx_data[7:4] : tx_data[3:0]), .tx_step, .rx_step, .rx_data,
+        .tx_data(tx_nibble), .tx_step, .rx_step, .rx_data,
         .busy(phy_busy), .sck(pico_sck), .data(pico_data)
     );
 
     always_ff @(posedge ref_clk) begin
         request_sync <= {request_sync[0], request};
+        tx_nibble <= nibble[0] ? tx_ram[nibble[8:1]][7:4] : tx_ram[nibble[8:1]][3:0];
         if (tx_step || rx_step)
             nibble <= nibble + 1'b1;
         if (rx_step) begin

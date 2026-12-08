@@ -2,7 +2,7 @@ module wb_ram_arbiter #(
     parameter bit DDR3_ENABLED = 1'b1
 ) (
     input  wire        clk, reset,
-    input  wire        cpu_cyc, cpu_stb, cpu_we, cpu_lock,
+    input  wire        cpu_cyc, cpu_stb, cpu_we, cpu_lock, cpu_addr_stable,
     input  wire [27:2] cpu_addr,
     input  wire [3:0]  cpu_sel,
     input  wire [31:0] cpu_wdata,
@@ -24,7 +24,7 @@ module wb_ram_arbiter #(
     input  wire [27:2] copy_addr,
     input  wire [31:0] copy_wdata,
     output wire        copy_stall, copy_ack,
-    output wire        ram_cyc, ram_stb, ram_we, ram_lock,
+    output wire        ram_cyc, ram_stb, ram_we, ram_lock, ram_addr_stable,
     output wire [27:2] ram_addr,
     output wire [3:0]  ram_sel,
     output wire [31:0] ram_wdata,
@@ -50,6 +50,7 @@ module wb_ram_arbiter #(
     assign ram_stb = copy_active ? copy_stb : dma_busy ? dma_issue != 0 : cpu_stb;
     assign ram_we = copy_active || (dma_busy ? dma_we : cpu_we);
     assign ram_lock = !copy_active && !dma_busy && cpu_lock;
+    assign ram_addr_stable = copy_active || dma_busy || cpu_addr_stable;
     assign ram_addr = copy_active ? copy_addr : dma_busy ? {4'b0, dma_addr, dma_word} : cpu_addr;
     assign ram_sel = copy_active ? 4'hf : dma_busy ? (dma_we ? dma_sel[4 * dma_word +: 4] : 4'hf) : cpu_sel;
     assign ram_wdata = copy_active ? copy_wdata : dma_busy ? dma_wdata[32 * dma_word +: 32] : cpu_wdata;

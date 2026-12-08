@@ -6,7 +6,7 @@ module ddr3_ram #(
     parameter bit REGISTER_REPLY = 1'b0
 ) (
     input  wire         wb_clk, ddr_clk, ref_clk, clock_ready,
-    input  wire         cyc, stb, we, lock,
+    input  wire         cyc, stb, we, lock, addr_stable,
     input  wire [27:2]  addr,
     input  wire [3:0]   sel,
     input  wire [31:0]  wdata,
@@ -80,7 +80,7 @@ module ddr3_ram #(
             end
             ram_cache #(.LINES(RAM_CACHE_LINES), .WAYS(RAM_CACHE_WAYS), .COMBINE_WRITES(RAM_COMBINE_WRITES)) cache (
                 .clk(wb_clk), .reset(!clock_ready),
-                .cyc(cyc), .stb(stb), .we(we), .lock(lock),
+                .cyc(cyc), .stb(stb), .we(we), .lock(lock), .addr_stable,
                 .addr, .sel, .wdata,
                 .stall(stall), .ack(cache_ack), .rdata(cache_rdata),
                 .ddr_cyc, .ddr_stb, .ddr_offer, .ddr_we, .ddr_id, .ddr_addr, .ddr_sel, .ddr_wdata,

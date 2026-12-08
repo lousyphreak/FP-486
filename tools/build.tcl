@@ -61,6 +61,13 @@ set_max_delay -datapath_only $wb_period -from $pixel_clock -to $wb_clock
 set_max_delay -datapath_only $wb_period -from $wb_clock -to $opl_clock
 set_max_delay -datapath_only $wb_period -from $opl_clock -to $wb_clock
 set_max_delay -datapath_only [get_property PERIOD $pixel_clock] -from $opl_clock -to $pixel_clock
+# The Pico link is the only logic on the 200 MHz reference clock. It hands
+# buffers to and from the fabric with toggles synchronized in two registers,
+# and the data that goes with a toggle holds until the next one. Bound each
+# crossing by one period of the receiving clock.
+set ref_clock [get_clocks -of_objects [get_pins clocks/generate_ref_clock.ref_clock_buffer/O]]
+set_max_delay -datapath_only $wb_period -from $ref_clock -to $wb_clock
+set_max_delay -datapath_only [get_property PERIOD $ref_clock] -from $wb_clock -to $ref_clock
 opt_design
 write_checkpoint -force opt.dcp
 
@@ -72,10 +79,19 @@ proc timing_met {} {
     }
     return 1
 }
-proc place_and_route {} {
-    place_design -directive WLDrivenBlockPlacement
-    phys_opt_design -directive AggressiveExplore
-    route_design -directive Explore
+# The default directives close timing in one pass while the design keeps its
+# margin. The exploring directives take about twice as long and run only
+# when the default pass misses.
+proc place_and_route {effort} {
+    if {$effort eq "default"} {
+        place_design
+        phys_opt_design
+        route_design
+    } else {
+        place_design -directive WLDrivenBlockPlacement
+        phys_opt_design -directive AggressiveExplore
+        route_design -directive Explore
+    }
     if {[llength [get_timing_paths -quiet -delay_type max -slack_lesser_than 0 -max_paths 1]] != 0} {
         phys_opt_design -directive AggressiveExplore
     }
@@ -83,8 +99,8 @@ proc place_and_route {} {
 
 # Incremental place and route reuses the previous routed design where the
 # netlist matches. Vivado falls back to the full algorithms when the reuse
-# would be low; if the incremental result misses timing, the full flow runs
-# from the optimized netlist.
+# would be low; if the result misses timing, the exploring flow runs from
+# the optimized netlist.
 set incremental 0
 if {[file exists reference/routed.dcp]} {
     if {[catch {read_checkpoint -auto_incremental -directive TimingClosure reference/routed.dcp} message]} {
@@ -93,12 +109,12 @@ if {[file exists reference/routed.dcp]} {
         set incremental 1
     }
 }
-place_and_route
-if {$incremental && ![timing_met]} {
-    puts "The incremental result missed timing, running the full flow."
+place_and_route default
+if {![timing_met]} {
+    puts "The default pass missed timing, running the exploring flow."
     close_design
     open_checkpoint opt.dcp
-    place_and_route
+    place_and_route explore
 }
 report_timing_summary -file timing.rpt
 report_utilization -file utilization.rpt

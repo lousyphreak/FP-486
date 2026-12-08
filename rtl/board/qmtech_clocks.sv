@@ -53,7 +53,13 @@ module qmtech_clocks #(
     always_ff @(posedge wb_clk or negedge clocks_locked)
         if (!clocks_locked) clock_start <= '0;
         else clock_start <= {clock_start[2:0], 1'b1};
-    assign clock_ready = clock_start[3];
+    // clock_ready and cpu_reset reach most of the design. Both come straight
+    // from registers that synthesis may replicate, a clock after the
+    // synchronizer for clock_ready.
+    (* max_fanout = 64 *) logic ready_q = 1'b0;
+    always_ff @(posedge wb_clk)
+        ready_q <= clock_start[3];
+    assign clock_ready = ready_q;
 
     localparam int PHASE_BITS = $clog2(CPU_DIV);
     logic [PHASE_BITS-1:0] phase = '0;
@@ -81,12 +87,20 @@ module qmtech_clocks #(
     // Keep the CPU clock running for 10 ms before releasing reset, and longer
     // while hold_reset is high.
     localparam int RESET_TICKS = WB_HZ / 100;
-    logic [$clog2(RESET_TICKS+1)-1:0] reset_ticks = RESET_TICKS;
-    assign cpu_reset = !clock_ready || reset_ticks != 0;
-    always_ff @(posedge wb_clk) begin
-        if (!clock_ready || restart_cpu)
-            reset_ticks <= RESET_TICKS;
+    // cpu_reset is registered from the next count, so it changes on the same
+    // edge as the count it reflects.
+    logic [$clog2(RESET_TICKS+1)-1:0] reset_ticks = RESET_TICKS, next_ticks;
+    (* max_fanout = 64 *) logic reset_q = 1'b1;
+    assign cpu_reset = reset_q;
+    always_comb begin
+        next_ticks = reset_ticks;
+        if (!clock_start[3] || restart_cpu)
+            next_ticks = RESET_TICKS;
         else if (reset_ticks > 1 || (reset_ticks == 1 && launch_reply && !hold_reset))
-            reset_ticks <= reset_ticks - 1'b1;
+            next_ticks = reset_ticks - 1'b1;
+    end
+    always_ff @(posedge wb_clk) begin
+        reset_ticks <= next_ticks;
+        reset_q <= !clock_start[2] || next_ticks != 0;
     end
 endmodule

@@ -44,6 +44,15 @@ struct Cpu { bool ack, stall; uint32_t rdata; };
 static Cpu clock_edge()
 {
     t.ddr_stall = int(rng() % 100) < stall_percent;
+    // Like the bridge, mark the address stable with every request. Between
+    // requests the address wanders and is stable at random, so the RAMs
+    // also read addresses that no request uses.
+    if (t.stb) {
+        t.addr_stable = 1;
+    } else {
+        t.addr_stable = rng() & 1;
+        t.addr = uint32_t(rng());
+    }
     const bool ack = !queue.empty() && queue.front().ready <= now;
     t.ddr_ack = ack;
     t.ddr_ack_id = ack ? queue.front().id : 0;

@@ -478,10 +478,12 @@ static uint32_t io(bool write, int dword, uint8_t sel, uint32_t wdata = 0)
     io_wdata = wdata;
     io_expect = 0xffffffff;
     io_ack_seen = false;
-    t->io_cyc = t->io_stb = 1;
-    t->io_we = write;
+    // The decoder registers the port a clock before the strobe.
     t->io_addr = dword >> 2;
     t->io_sel = sel;
+    clock_edge();
+    t->io_cyc = t->io_stb = 1;
+    t->io_we = write;
     t->io_wdata = wdata;
     clock_edge();
     t->io_stb = 0;

@@ -149,6 +149,9 @@ module ide_disk #(
     logic [15:0] wbuf_odd [0:127];
     logic [31:0] data_lba;            // sector the host transfers
     logic [31:0] win_lo, win_hi, target;
+    // win_hi - win_lo, at most 32, kept separately to spare the window
+    // checks their 32-bit subtractions.
+    logic [5:0] win_size;
     logic [4:0] fetch_lo;
     logic [4:0] fetch_k;
     logic inflight, stale, read_fault, active_read, drop_pending;
@@ -158,9 +161,9 @@ module ide_disk #(
     logic [8:0] format_left;
     logic format_failed;
     logic [1:0] div_post;
-    wire [31:0] fetch_end = win_hi + (inflight && !stale ? {27'b0, fetch_k} : 32'd0);
-    wire available = data_lba - win_lo < win_hi - win_lo;
-    wire in_reach = data_lba - win_lo <= fetch_end - win_lo;
+    wire [31:0] into_window = data_lba - win_lo;
+    wire available = into_window < 32'(win_size);
+    wire in_reach = into_window <= 32'(win_size) + (inflight && !stale ? 32'(fetch_k) : 32'd0);
 
     // Host side: read the word at pos and the one after it.
     wire [6:0] host_index = pos[7:1];
@@ -348,6 +351,7 @@ module ide_disk #(
             drop_pending <= 0;
             win_lo <= 0;
             win_hi <= 0;
+            win_size <= 0;
             target <= 0;
         end else begin
             // ---- Card port and read window ----
@@ -361,8 +365,10 @@ module ide_disk #(
                     if (!stale && !drop_pending) begin
                         if (sd_error != 0)
                             read_fault <= 1;
-                        else
+                        else begin
                             win_hi <= win_hi + 32'(fetch_k);
+                            win_size <= win_size + 6'(fetch_k);
+                        end
                     end
                 end else if (write_owned && phase == P_WRITE) begin
                     write_owned <= 0;
@@ -393,6 +399,7 @@ module ide_disk #(
                 drop_pending <= 0;
                 win_lo <= drop_at;
                 win_hi <= drop_at;
+                win_size <= 0;
                 read_fault <= 0;
                 if (inflight && !(sd_done && port_busy && !port_write))
                     stale <= 1;
@@ -415,8 +422,10 @@ module ide_disk #(
                     sd_count <= fetch_now;
                     fetch_lo <= win_hi[4:0];
                     fetch_k <= fetch_now[4:0];
-                    if (win_hi + 32'(fetch_now) - win_lo > 32)
+                    if (win_size + fetch_now > 32) begin
                         win_lo <= win_hi + 32'(fetch_now) - 32;
+                        win_size <= 6'd32 - fetch_now;
+                    end
                 end
             end
 

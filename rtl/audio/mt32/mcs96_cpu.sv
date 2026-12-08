@@ -536,12 +536,14 @@ module mt32_mcs96_cpu (
                         write_reg(1'b1, dec.three ? op3 : op2, mul_p[15:0],
                                   dec.a_word ? X_WRITE_HIGH : post_next);
                     end
-                // Restoring division of magnitudes, four quotient bits per
-                // clock. div_n turns into the quotient.
+                // Restoring division of magnitudes, two quotient bits per
+                // clock. div_n turns into the quotient. Instruction timing
+                // comes from the state count, so the clocks spent here only
+                // use the CPU's share of fabric time.
                 X_DIV: begin
                     lv = div_n;
                     rr = div_r;
-                    for (int k = 0; k < 4; ++k) begin
+                    for (int k = 0; k < 2; ++k) begin
                         rr = {rr[15:0], lv[31]};
                         lv = {lv[30:0], 1'b0};
                         if (rr >= {1'b0, div_d}) begin
@@ -552,7 +554,7 @@ module mt32_mcs96_cpu (
                     div_n <= lv;
                     div_r <= rr;
                     div_count <= div_count + 1'b1;
-                    if (div_count == 5'd7) state <= X_DIV_SIGNED;
+                    if (div_count == 5'd15) state <= X_DIV_SIGNED;
                 end
                 X_DIV_SIGNED: begin
                     neg_n = dec.a_word ? vb_high[15] : vb[15];

@@ -19,13 +19,15 @@ module pico_link_phy (
     (* ASYNC_REG = "TRUE" *) logic [1:0] ready_n = '1;
     logic [7:0] ticks;
     logic [15:0] remaining, sample_strobes = 0;
+    // remaining == 0, registered for the 200 MHz step decode.
+    logic finished = 1;
     (* IOB = "TRUE" *) logic [3:0] output_bits = '1;
     (* IOB = "TRUE" *) logic [3:0] input_bits;
     logic drive = 0;
     logic launch_q = 0;
 
-    wire launch = state == TRANSFER && ticks == 0 && remaining != 0;
-    wire prepare = state == TRANSFER && remaining != 0 && ticks == {6'b0, tx_phase};
+    wire launch = state == TRANSFER && ticks == 0 && !finished;
+    wire prepare = state == TRANSFER && !finished && ticks == {6'b0, tx_phase};
     assign busy = state != IDLE;
     // Phase 1/2 launch data 5/10 ns ahead of SCK. Phase 3 launches data
     // one tick after SCK. The full nibble period is held at every phase.
@@ -57,6 +59,7 @@ module pico_link_phy (
         end else case (state)
             IDLE: if (start) begin
                 remaining <= nibble_count;
+                finished <= nibble_count == 0;
                 state <= READY;
             end
             READY: if (!ready_n[1]) begin
@@ -78,10 +81,11 @@ module pico_link_phy (
                     sck <= 1;
                     ticks <= period_ticks - 1'b1;
                     remaining <= remaining - 1'b1;
+                    finished <= remaining == 1;
                 end
                 if (ticks == period_ticks - 2)
                     sck <= 0;
-                if (ticks == 0 && remaining == 0) begin
+                if (ticks == 0 && finished) begin
                     ticks <= 15;
                     state <= TAIL;
                 end

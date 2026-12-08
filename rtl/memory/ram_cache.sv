@@ -5,6 +5,9 @@ module ram_cache #(
 ) (
     input  wire         clk, reset,
     input  wire         cyc, stb, we, lock,
+    // addr meets the RAMs' setup in this clock. It comes from registers and
+    // must be high whenever stb is.
+    input  wire         addr_stable,
     input  wire [27:2]  addr,
     input  wire [3:0]   sel,
     input  wire [31:0]  wdata,
@@ -46,6 +49,10 @@ module ram_cache #(
     wire clearing = !clear_index[INDEX_BITS];
     wire hit = |way_hit;
     wire access = cyc && stb && !stall;
+    // The tag and data RAMs read on every idle clock with a stable address,
+    // so their enables stay off the request decode. A read without a
+    // request only replaces outputs that no lookup is using.
+    wire read_rams = addr_stable && state == IDLE && !clearing;
     wire fill_way;
     wire [31:0] cache_word;
 
@@ -211,7 +218,7 @@ module ram_cache #(
         assign cache_word = way_hit[1] ? way_word[1] : way_word[0];
 
         always_ff @(posedge clk) begin
-            if (access)
+            if (read_rams)
                 last_way <= recent[new_index];
             if (fill_line || read_hit || (store_line && hit))
                 recent[index] <= fill_line ? fill_way : way_hit[1];
@@ -234,7 +241,7 @@ module ram_cache #(
         assign pf_way_hit[way] = pf_tag[TAG_BITS] && pf_tag[TAG_BITS-1:0] == pf_addr[27:4+INDEX_BITS];
 
         always_ff @(posedge clk) begin
-            if (access)
+            if (read_rams)
                 lookup_tag <= cache_tags[new_index];
             // Give lookahead its own tag read port without delaying demand.
             if (pf_probe)
@@ -251,13 +258,13 @@ module ram_cache #(
             logic [BANKS-1:0] lookup_bank;
             logic [31:0] data_word;
 
-            // The live CPU address is timed only on request acceptance.
+            // The live CPU address meets setup only when addr_stable is high.
             // An enabled BRAM port can corrupt data if its address misses setup or hold.
             for (genvar bank = 0; bank < BANKS; bank++) begin : banks
                 wire read_bank = new_index[INDEX_BITS-1:10] == (INDEX_BITS-10)'(bank);
                 wire write_bank = index[INDEX_BITS-1:10] == (INDEX_BITS-10)'(bank);
                 always_ff @(posedge clk)
-                    if (access)
+                    if (read_rams)
                         lookup_bank[bank] <= read_bank;
                 xpm_memory_sdpram #(
                     .MEMORY_SIZE(1024 * 128), .MEMORY_PRIMITIVE("block"),
@@ -267,7 +274,7 @@ module ram_cache #(
                     .READ_DATA_WIDTH_B(32), .ADDR_WIDTH_B(12), .READ_LATENCY_B(1)
                 ) data_ram (
                     .clka(clk), .ena(write_bank), .wea(write_mask), .addra(index[9:0]), .dina(update_data),
-                    .clkb(clk), .enb(access), .addrb({new_index[9:0], addr[3:2]}),
+                    .clkb(clk), .enb(read_rams), .addrb({new_index[9:0], addr[3:2]}),
                     .doutb(bank_word[bank]), .regceb(1'b1), .rstb(1'b0), .sleep(1'b0),
                     .injectsbiterra(1'b0), .injectdbiterra(1'b0), .sbiterrb(), .dbiterrb()
                 );
@@ -282,7 +289,7 @@ module ram_cache #(
             logic [127:0] cache_data [0:SETS-1];
             logic [127:0] lookup_data;
             always_ff @(posedge clk) begin
-                if (access)
+                if (read_rams)
                     lookup_data <= cache_data[new_index];
                 for (int lane = 0; lane < 16; lane++)
                     if (write_mask[lane])
