@@ -23,7 +23,20 @@ module sd_disk #(
     output wire [31:0]  ide_buf_wdata,
     input  wire [31:0]  ide_buf_rdata,
     output logic        ide_mount, ide_invalidate,
-    output wire [31:0]  ide_sectors
+    output wire [31:0]  ide_sectors,
+    // The floppy controller (fdc) shares the card the same way, one sector
+    // at a time in slot 1 (FDD.IMG). Mounting slot 1 pulses fdc_mount with
+    // fdc_sectors; it keeps no cache. The drives take turns.
+    input  wire         fdc_req, fdc_write,
+    input  wire [31:0]  fdc_lba,
+    output logic        fdc_accept, fdc_done,
+    output logic [7:0]  fdc_error,
+    output wire [11:0]  fdc_buf_addr,
+    output wire         fdc_buf_we,
+    output wire [31:0]  fdc_buf_wdata,
+    input  wire [31:0]  fdc_buf_rdata,
+    output logic        fdc_mount,
+    output wire [31:0]  fdc_sectors
 );
     localparam logic [2:0] CONTROL = 0, LBA = 1, COUNT = 2, DATA = 3, LAST_LBA = 4, CLOCK_HZ = 5;
     localparam logic [2:0] READ_CARD = 1, READ_IMAGE = 2, MOUNT_IMAGE = 3, WRITE_IMAGE = 4;
@@ -39,10 +52,12 @@ module sd_disk #(
     logic [11:0] cpu_ptr, card_ptr;
     logic [12:0] read_words;
     logic host_start;
-    // The card's owner: host_busy from a start until its done, host_ide when
-    // the IDE drive started it. bios_started marks a FETCH or PROGRAM that
-    // has its transfer under way.
-    logic host_busy, host_ide, bios_started, ide_reject, ide_write_r;
+    // The card's owner: host_busy from a start until its done, host_ide or
+    // host_fdc when a drive started it. bios_started marks a FETCH or PROGRAM
+    // that has its transfer under way. fdc_turn gives the floppy the next
+    // turn when both drives ask.
+    logic host_busy, host_ide, host_fdc, bios_started, ide_reject, fdc_reject, ide_write_r, fdc_write_r, fdc_turn;
+    logic [31:0] fdc_physical;
     logic [31:0] ide_physical;
     logic [5:0] ide_transfer_count;
     wire card_ready, host_done, card_buffer_we;
@@ -61,18 +76,24 @@ module sd_disk #(
     wire [32:0] ide_end = {1'b0, ide_lba} + 33'(ide_count);
     wire ide_valid = ide_count != 0 && ide_count <= 32 && (!ide_write || ide_count == 1) &&
                      ide_end <= {1'b0, image_count[0]};
+    wire fdc_valid = fdc_lba < image_count[1];
     wire bios_want = (state == FETCH || state == PROGRAM) && !bios_started;
+    wire host_drive = host_ide || host_fdc;
     assign ide_sectors = image_count[0];
     assign ide_buf_addr = card_ptr;
     assign ide_buf_we = card_buffer_we && host_ide;
     assign ide_buf_wdata = card_buffer_wdata;
+    assign fdc_sectors = image_count[1];
+    assign fdc_buf_addr = card_ptr;
+    assign fdc_buf_we = card_buffer_we && host_fdc;
+    assign fdc_buf_wdata = card_buffer_wdata;
 
     (* ram_style = "block" *) logic [31:0] buffer [0:4095];
     logic [31:0] cpu_buffer_rdata, card_buffer_rdata;
     wire cpu_read = access && addr == DATA && !we && read_words != 0;
     wire cpu_write = access && addr == DATA && we && state == LOAD_WRITE;
     always_ff @(posedge clk) begin
-        if (card_buffer_we && !host_ide)
+        if (card_buffer_we && !host_drive)
             buffer[card_ptr] <= card_buffer_wdata;
         card_buffer_rdata <= buffer[card_ptr];
     end
@@ -86,10 +107,12 @@ module sd_disk #(
     sd_host #(.WB_HZ(WB_HZ)) host (
         .clk, .reset, .sd_clk, .sd_cmd, .sd_dat0, .ready(card_ready),
         .last_sector(last_lba), .clock_hz(sd_clock_hz),
-        .start(host_start), .write(host_ide ? ide_write_r : state == PROGRAM),
-        .sector(host_ide ? ide_physical : physical_lba), .count(host_ide ? ide_transfer_count : transfer_count),
+        .start(host_start), .write(host_ide ? ide_write_r : host_fdc ? fdc_write_r : state == PROGRAM),
+        .sector(host_ide ? ide_physical : host_fdc ? fdc_physical : physical_lba),
+        .count(host_ide ? ide_transfer_count : host_fdc ? 6'd1 : transfer_count),
         .done(host_done), .error(host_error), .buffer_addr(card_ptr), .buffer_we(card_buffer_we),
-        .buffer_wdata(card_buffer_wdata), .buffer_rdata(host_ide ? ide_buf_rdata : card_buffer_rdata)
+        .buffer_wdata(card_buffer_wdata),
+        .buffer_rdata(host_ide ? ide_buf_rdata : host_fdc ? fdc_buf_rdata : card_buffer_rdata)
     );
 
     always_comb begin
@@ -112,11 +135,17 @@ module sd_disk #(
         ide_done <= 0;
         ide_mount <= 0;
         ide_invalidate <= 0;
+        fdc_accept <= 0;
+        fdc_done <= 0;
+        fdc_mount <= 0;
         if (reset) begin
             host_busy <= 0;
             host_ide <= 0;
+            host_fdc <= 0;
             bios_started <= 0;
             ide_reject <= 0;
+            fdc_reject <= 0;
+            fdc_turn <= 0;
             state <= IDLE;
             lba <= 0;
             count <= 0;
@@ -138,22 +167,44 @@ module sd_disk #(
                 end
             end
 
-            // ---- Card arbitration: the BIOS engine first, then the drive ----
+            // ---- Card arbitration: the BIOS engine first, then the drives ----
             if (ide_reject) begin
                 ide_reject <= 0;
                 host_busy <= 0;
                 host_ide <= 0;
                 ide_done <= 1;
                 ide_error <= 8;
+            end else if (fdc_reject) begin
+                fdc_reject <= 0;
+                host_busy <= 0;
+                host_fdc <= 0;
+                fdc_done <= 1;
+                fdc_error <= 8;
             end else if (!host_busy && card_ready && bios_want) begin
                 host_busy <= 1;
                 host_ide <= 0;
+                host_fdc <= 0;
                 bios_started <= 1;
                 host_start <= 1;
+            end else if (!host_busy && fdc_req && (fdc_turn || !ide_req)) begin
+                host_busy <= 1;
+                host_fdc <= 1;
+                fdc_accept <= 1;
+                fdc_turn <= 0;
+                if (!card_ready || !fdc_valid)
+                    fdc_reject <= 1;
+                else begin
+                    fdc_physical <= image_base[1] + fdc_lba;
+                    fdc_write_r <= fdc_write;
+                    host_start <= 1;
+                    if (fdc_write)
+                        cache_count <= 0;
+                end
             end else if (!host_busy && ide_req) begin
                 host_busy <= 1;
                 host_ide <= 1;
                 ide_accept <= 1;
+                fdc_turn <= 1;
                 if (!card_ready || !ide_valid)
                     ide_reject <= 1;
                 else begin
@@ -171,7 +222,13 @@ module sd_disk #(
                 ide_done <= 1;
                 ide_error <= host_error;
             end
-            if (host_done && !host_ide) begin
+            if (host_done && host_fdc) begin
+                host_busy <= 0;
+                host_fdc <= 0;
+                fdc_done <= 1;
+                fdc_error <= host_error;
+            end
+            if (host_done && !host_drive) begin
                 host_busy <= 0;
                 bios_started <= 0;
                 state <= IDLE;
@@ -198,6 +255,8 @@ module sd_disk #(
                         end
                         if (image_slot == 0)
                             ide_mount <= 1;
+                        else
+                            fdc_mount <= 1;
                     end
                     READ_CARD, READ_IMAGE: begin
                         if (count == 0 || count > 32 || !(command == READ_CARD ? card_range : image_range))

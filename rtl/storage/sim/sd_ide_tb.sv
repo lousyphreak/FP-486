@@ -1,14 +1,18 @@
-// sd_disk and ide_disk wired as on the board, with sd_host_model as the card,
-// for sd_ide_tb.cpp.
+// sd_disk, ide_disk and fdc wired as on the board, with sd_host_model as the
+// card, for sd_ide_tb.cpp. The floppy controller's DMA channel is the bench's.
 module sd_ide_tb (
     input  wire         clk, reset,
-    input  wire         sd_cyc, ide_cyc, ide_ctrl_cyc, stb, we,
+    input  wire         sd_cyc, ide_cyc, ide_ctrl_cyc, fdc_cyc, stb, we,
     input  wire [4:2]   addr,
     input  wire [3:0]   sel,
     input  wire [31:0]  wdata,
     output wire         ack,
     output wire [31:0]  rdata,
-    output wire         irq
+    output wire         irq, fdc_irq,
+    output wire         fdc_dreq,
+    input  wire         fdc_dack, fdc_terminal,
+    input  wire [7:0]   fdc_dma_rdata,
+    output wire [7:0]   fdc_dma_wdata
 );
     wire sd_ack, ide_ack, sd_clk, sd_cmd, sd_dat0;
     wire [31:0] sd_rdata, ide_rdata;
@@ -17,15 +21,30 @@ module sd_ide_tb (
     wire [5:0] ide_count;
     wire [7:0] ide_error;
     wire [11:0] ide_buf_addr;
-    assign ack = sd_ack || ide_ack;
-    assign rdata = sd_cyc ? sd_rdata : ide_rdata;
+    wire fdc_ack, fdc_req, fdc_write, fdc_accept, fdc_done, fdc_buf_we, fdc_mount;
+    wire [31:0] fdc_rdata, fdc_lba, fdc_buf_wdata, fdc_buf_rdata, fdc_sectors;
+    wire [7:0] fdc_error;
+    wire [11:0] fdc_buf_addr;
+    assign ack = sd_ack || ide_ack || fdc_ack;
+    assign rdata = sd_cyc ? sd_rdata : fdc_cyc ? fdc_rdata : ide_rdata;
 
     sd_disk storage (
         .clk, .reset, .cyc(sd_cyc), .stb, .we, .addr, .sel, .wdata, .ack(sd_ack), .rdata(sd_rdata),
         .sd_clk, .sd_cmd, .sd_dat0,
         .ide_req, .ide_write, .ide_lba, .ide_count, .ide_accept, .ide_done, .ide_error,
         .ide_buf_addr, .ide_buf_we, .ide_buf_wdata, .ide_buf_rdata,
-        .ide_mount, .ide_invalidate, .ide_sectors
+        .ide_mount, .ide_invalidate, .ide_sectors,
+        .fdc_req, .fdc_write, .fdc_lba, .fdc_accept, .fdc_done, .fdc_error,
+        .fdc_buf_addr, .fdc_buf_we, .fdc_buf_wdata, .fdc_buf_rdata, .fdc_mount, .fdc_sectors
+    );
+    fdc floppy (
+        .clk, .reset, .cyc(fdc_cyc), .stb, .we, .addr(addr[2]), .sel, .wdata, .ack(fdc_ack), .rdata(fdc_rdata),
+        .irq(fdc_irq), .dreq(fdc_dreq), .dack(fdc_dack), .terminal(fdc_terminal), .dma_rdata(fdc_dma_rdata),
+        .dma_wdata(fdc_dma_wdata), .mount(fdc_mount), .read_only(1'b0), .image_sectors(fdc_sectors),
+        .sd_req(fdc_req), .sd_write(fdc_write), .sd_lba(fdc_lba), .sd_accept(fdc_accept), .sd_done(fdc_done),
+        .sd_error(fdc_error), .sd_buf_addr(fdc_buf_addr), .sd_buf_we(fdc_buf_we), .sd_buf_wdata(fdc_buf_wdata),
+        .sd_buf_rdata(fdc_buf_rdata), .busy(), .dbg_msr(), .dbg_dor(), .dbg_phase(), .dbg_dir(), .dbg_pos(),
+        .dbg_len(), .dbg_timer(), .dbg_drives()
     );
     ide_disk hard_disk (
         .clk, .reset, .cmd_cyc(ide_cyc), .ctrl_cyc(ide_ctrl_cyc), .stb, .we,

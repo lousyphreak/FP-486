@@ -1,11 +1,10 @@
 // FAT32 discovery and BIOS disk I/O for the QMTECH Wishbone SD controller.
 // HDD.IMG is mounted here and served by the board's IDE drive (see ata.c);
-// FDD.IMG is a BIOS drive of its own.
+// FDD.IMG is served by the board's floppy controller (see floppy.c).
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-#include "block.h"
+#include "block.h" // DISK_SECTOR_SIZE
 #include "fw/qmtech486.h"
-#include "malloc.h"
 #include "output.h"
 #include "std/disk.h"
 #include "string.h"
@@ -154,6 +153,16 @@ qmtech_find_image(struct qmtech_fat *fat, u32 root, const char *name,
     return "Invalid FAT32 directory chain";
 }
 
+int QmtechFloppyType;
+
+// The CMOS drive type for a floppy image: 720 KB, 1.44 MB or 2.88 MB 3.5".
+static int
+qmtech_floppy_type(u32 sectors)
+{
+    int type = find_floppy_type(sectors * DISK_SECTOR_SIZE);
+    return type >= 3 && type <= 5 ? type : -1;
+}
+
 static const char *
 qmtech_mount_image(struct qmtech_fat *fat, u32 root, const char *name,
                    u32 slot, u32 *sectors)
@@ -166,8 +175,9 @@ qmtech_mount_image(struct qmtech_fat *fat, u32 root, const char *name,
         return "invalid image size or first cluster";
 
     *sectors = bytes / DISK_SECTOR_SIZE;
-    if (slot == SD_FLOPPY && *sectors != 80 * 2 * 18)
-        return "expected an 80-cylinder, 1.44 MB floppy image";
+    // The controller takes any size, but SeaBIOS needs a 3.5" drive type.
+    if (slot == SD_FLOPPY && qmtech_floppy_type(*sectors) < 0)
+        return "expected a 720 KB, 1.44 MB or 2.88 MB floppy image";
     u32 clusters = DIV_ROUND_UP(*sectors, fat->cluster_sectors);
     if (clusters > fat->last_cluster - first + 1)
         return "image extends beyond the FAT32 data area";
@@ -210,28 +220,15 @@ qmtech_register_image(struct qmtech_fat *fat, u32 root, const char *name,
         printf("%s: %s\n", label, error);
         return;
     }
-    if (slot != SD_FLOPPY) {
+    if (slot == SD_FLOPPY) {
+        QmtechFloppyType = qmtech_floppy_type(sectors);
+        printf("Mounted %s (%u sectors) as floppy drive A\n", label, sectors);
+    } else if (sectors < 16 * 63) {
         // The IDE drive takes whole 16-head, 63-sector cylinders.
-        if (sectors < 16 * 63)
-            printf("%s: too small for the IDE drive (%u sectors)\n", label, sectors);
-        else
-            printf("Mounted %s (%u sectors) as the IDE primary master\n", label, sectors);
-        return;
+        printf("%s: too small for the IDE drive (%u sectors)\n", label, sectors);
+    } else {
+        printf("Mounted %s (%u sectors) as the IDE primary master\n", label, sectors);
     }
-    struct drive_s *drive = malloc_fseg(sizeof(*drive));
-    if (!drive) {
-        warn_noalloc();
-        return;
-    }
-    memset(drive, 0, sizeof(*drive));
-    drive->type = DTYPE_QMTECH_SD;
-    drive->blksize = DISK_SECTOR_SIZE;
-    drive->sectors = sectors;
-    drive->cntl_id = slot;
-    drive->floppy_type = 4;
-    drive->lchs = (struct chs_s){.head = 2, .cylinder = 80, .sector = 18};
-    printf("Mounted %s (%u sectors)\n", label, sectors);
-    boot_add_floppy(drive, label, 101);
 }
 
 void
@@ -253,41 +250,3 @@ qmtech_sd_setup(void)
     qmtech_register_image(&fat, root, "FDD     IMG", "FDD.IMG", SD_FLOPPY);
 }
 
-int
-qmtech_sd_process_op(struct disk_op_s *op)
-{
-    if (op->command != CMD_READ && op->command != CMD_WRITE)
-        return default_process_op(op);
-    if (op->lba >= op->drive_fl->sectors
-        || op->count > op->drive_fl->sectors - op->lba)
-        return DISK_RET_EADDRNOTFOUND;
-
-    u32 *buf = op->buf_fl;
-    u32 lba = op->lba;
-    u32 slot = op->drive_fl->cntl_id;
-    u16 total = op->count;
-    op->count = 0;
-
-    while (op->count < total) {
-        if (op->command == CMD_READ) {
-            u32 count = total - op->count;
-            count = count > SD_MAX_READ ? SD_MAX_READ : count;
-            if (!(qmtech_sd_request(SD_READ_IMAGE | slot, lba, count) & SD_READ_DATA))
-                return DISK_RET_ECONTROLLER;
-            insl(SD_DATA, buf, count * SD_SECTOR_WORDS);
-            buf += count * SD_SECTOR_WORDS;
-            lba += count;
-            op->count += count;
-        } else {
-            if (!(qmtech_sd_request(SD_WRITE_IMAGE | slot, lba, 1) & SD_WRITE_DATA))
-                return DISK_RET_ECONTROLLER;
-            outsl(SD_DATA, buf, SD_SECTOR_WORDS);
-            if (qmtech_sd_wait() & SD_ERROR)
-                return DISK_RET_ECONTROLLER;
-            buf += SD_SECTOR_WORDS;
-            lba++;
-            op->count++;
-        }
-    }
-    return DISK_RET_SUCCESS;
-}

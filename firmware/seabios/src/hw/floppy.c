@@ -14,6 +14,7 @@
 #include "pcidevice.h" // pci_find_class
 #include "pci_ids.h" // PCI_CLASS_BRIDGE_ISA
 #include "pic.h" // pic_eoi1
+#include "fw/qmtech486.h" // QmtechFloppyType
 #include "romfile.h" // romfile_loadint
 #include "rtc.h" // rtc_read
 #include "stacks.h" // yield
@@ -155,7 +156,10 @@ floppy_setup(void)
         return;
     dprintf(3, "init floppy drives\n");
 
-    if (CONFIG_QEMU) {
+    if (CONFIG_QMTECH_486) {
+        if (QmtechFloppyType)
+            addFloppy(0, QmtechFloppyType);
+    } else if (CONFIG_QEMU) {
         u8 type = rtc_read(CMOS_FLOPPY_DRIVE_TYPE);
         if (type & 0xf0)
             addFloppy(0, type >> 4);
@@ -379,7 +383,7 @@ floppy_drive_pio(u8 floppyid, int command, u8 *param)
     floppy_dor_write(motor_mask | FLOPPY_DOR_IRQ | FLOPPY_DOR_RESET | floppyid);
 
     // If the motor was just started, wait for it to get up to speed
-    if (!motor_already_running && !CONFIG_QEMU)
+    if (!motor_already_running && !CONFIG_QEMU && !CONFIG_QMTECH_486)
         msleep(FLOPPY_STARTUP_TIME * 125);
 
     // Send command.

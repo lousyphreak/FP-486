@@ -809,7 +809,7 @@ init_drive_ata(struct atadrive_s *dummy, u16 *buffer)
     int prio = bootprio_find_ata_device(adrive->chan_gf->pci_tmp,
                                         adrive->chan_gf->chanid,
                                         adrive->slave);
-    // The QMTECH 486 board boots its hard disk before FDD.IMG.
+    // The QMTECH 486 board boots its hard disk before the floppy.
     if (CONFIG_QMTECH_486 && prio < 0)
         prio = 100;
     boot_lchs_find_ata_device(adrive->chan_gf->pci_tmp,

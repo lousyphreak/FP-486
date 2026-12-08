@@ -11,8 +11,10 @@
 void qmtech_memory_setup(void);
 void qmtech_uart_setup(void);
 
-struct disk_op_s;
+// qmtech_sd_setup mounts HDD.IMG for the IDE drive and FDD.IMG for the
+// floppy controller, and sets QmtechFloppyType to the CMOS type of FDD.IMG
+// (0 when none is mounted) for floppy_setup.
+extern int QmtechFloppyType;
 void qmtech_sd_setup(void);
-int qmtech_sd_process_op(struct disk_op_s *op);
 
 #endif

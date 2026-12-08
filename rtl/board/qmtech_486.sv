@@ -292,6 +292,10 @@ module qmtech_486 #(
     wire [5:0] ide_count;
     wire [7:0] ide_error;
     wire [11:0] ide_buf_addr;
+    wire fdc_cyc, fdc_ack, fdc_irq, fdc_dreq, fdc_req, fdc_write, fdc_accept, fdc_done, fdc_buf_we, fdc_mount;
+    wire [31:0] fdc_rdata, fdc_lba, fdc_buf_wdata, fdc_buf_rdata, fdc_sectors;
+    wire [7:0] fdc_error, fdc_dma_wdata, dma_terminal;
+    wire [11:0] fdc_buf_addr;
     wire [7:0] led_brightness [0:1];
     wire vga_io_cyc, vga_io_ack, vga_io_stall, vga_underrun, vga_frame_visible, vga_timing_port, vesa_port;
     wire [31:0] vga_io_rdata;
@@ -313,7 +317,7 @@ module qmtech_486 #(
         .sc55_cyc(sc55_io_cyc), .sc55_ack(sc55_io_ack), .sc55_rdata(sc55_io_rdata),
         .sbcfg_cyc, .sbcfg_ack, .sbcfg_rdata,
         .pico_cyc, .pico_ack, .pico_rdata,
-        .ide_cyc, .ide_ctrl_cyc, .ide_ack, .ide_rdata,
+        .ide_cyc, .ide_ctrl_cyc, .ide_ack, .ide_rdata, .fdc_cyc, .fdc_ack, .fdc_rdata,
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );
 
@@ -338,13 +342,17 @@ module qmtech_486 #(
     wire sb_dma16_separate = sb_dma16 != sb_dma8;
     for (genvar channel = 0; channel < 8; channel++) begin : dma_request
         assign dma_dreq[channel] = (dsp_dreq8 && sb_dma8 == 3'(channel)) ||
-                                   (dsp_dreq16 && sb_dma16_separate && sb_dma16 == 3'(channel));
+                                   (dsp_dreq16 && sb_dma16_separate && sb_dma16 == 3'(channel)) ||
+                                   (fdc_dreq && channel == 2);
     end
+    // The floppy controller has channel 2, unless the Sound Blaster is set to it.
+    wire fdc_dack = dma_dack[2] && sb_dma8 != 3'd2 && !(sb_dma16_separate && sb_dma16 == 3'd2);
     wire dsp_dack8 = dma_dack[sb_dma8];
     wire dsp_dack16 = sb_dma16_separate && dma_dack[sb_dma16];
     // At most one DACK is high per clock, and the controller samples the
     // write data with it.
-    assign dma_write_data = |dma_dack[7:5] ? dsp_dma16_wdata : {8'h00, dsp_dma8_wdata};
+    assign dma_write_data = |dma_dack[7:5] ? dsp_dma16_wdata : fdc_dack ? {8'h00, fdc_dma_wdata} :
+                            {8'h00, dsp_dma8_wdata};
 
     // General MIDI. The DSP's MIDI commands and the MPU-401 share one
     // 31,250-baud port, which paces the bytes to the SC-55. The board has no
@@ -463,7 +471,9 @@ module qmtech_486 #(
         .sd_clk, .sd_cmd, .sd_dat0,
         .ide_req, .ide_write, .ide_lba, .ide_count, .ide_accept, .ide_done, .ide_error,
         .ide_buf_addr, .ide_buf_we, .ide_buf_wdata, .ide_buf_rdata,
-        .ide_mount, .ide_invalidate, .ide_sectors
+        .ide_mount, .ide_invalidate, .ide_sectors,
+        .fdc_req, .fdc_write, .fdc_lba, .fdc_accept, .fdc_done, .fdc_error,
+        .fdc_buf_addr, .fdc_buf_we, .fdc_buf_wdata, .fdc_buf_rdata, .fdc_mount, .fdc_sectors
     );
     // The primary IDE hard disk, backed by HDD.IMG in the SD engine's slot 0.
     ide_disk #(.CLOCK_HZ(WB_HZ)) hard_disk (
@@ -474,6 +484,18 @@ module qmtech_486 #(
         .sd_accept(ide_accept), .sd_done(ide_done), .sd_error(ide_error),
         .sd_buf_addr(ide_buf_addr), .sd_buf_we(ide_buf_we), .sd_buf_wdata(ide_buf_wdata),
         .sd_buf_rdata(ide_buf_rdata), .busy(), .resetting()
+    );
+    // The floppy controller, drive A: backed by FDD.IMG in slot 1, on IRQ 6
+    // and DMA channel 2.
+    fdc #(.CLOCK_HZ(WB_HZ)) floppy (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(fdc_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[2]),
+        .sel(io_sel), .wdata(io_wdata), .ack(fdc_ack), .rdata(fdc_rdata), .irq(fdc_irq),
+        .dreq(fdc_dreq), .dack(fdc_dack), .terminal(dma_terminal[2]), .dma_rdata(dma_read_data[7:0]),
+        .dma_wdata(fdc_dma_wdata), .mount(fdc_mount), .read_only(1'b0), .image_sectors(fdc_sectors),
+        .sd_req(fdc_req), .sd_write(fdc_write), .sd_lba(fdc_lba), .sd_accept(fdc_accept), .sd_done(fdc_done),
+        .sd_error(fdc_error), .sd_buf_addr(fdc_buf_addr), .sd_buf_we(fdc_buf_we), .sd_buf_wdata(fdc_buf_wdata),
+        .sd_buf_rdata(fdc_buf_rdata), .busy(), .dbg_msr(), .dbg_dor(), .dbg_phase(), .dbg_dir(), .dbg_pos(),
+        .dbg_len(), .dbg_timer(), .dbg_drives()
     );
     wire uart_tx_valid, uart_tx_ready, uart_rx_valid, uart_rx_ready;
     wire [7:0] uart_tx_data, uart_rx_data;
@@ -505,7 +527,7 @@ module qmtech_486 #(
     dual_pic interrupt_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),
-        .irq_inputs({1'b0, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], 1'b0, sb_irq[5], com_irq, 2'b0,
+        .irq_inputs({1'b0, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], fdc_irq, sb_irq[5], com_irq, 2'b0,
                      kbd_irq, pit_irq}),
         .inta_start, .inta_second, .irq(irq_pending), .irq_vector
     );
@@ -543,7 +565,7 @@ module qmtech_486 #(
     isa_dma #(.WB_HZ(WB_HZ)) dma_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(dma_cyc), .stb(io_stb), .we(io_we),
         .addr(io_addr[7:2]), .sel(io_sel), .wdata(io_wdata), .ack(dma_ack), .rdata(dma_rdata),
-        .dreq(dma_dreq), .dack(dma_dack), .terminal(), .read_data(dma_read_data), .write_data(dma_write_data),
+        .dreq(dma_dreq), .dack(dma_dack), .terminal(dma_terminal), .read_data(dma_read_data), .write_data(dma_write_data),
         .mem_req(dma_req), .mem_we(dma_we), .mem_addr(dma_mem_addr), .mem_wdata(dma_mem_wdata),
         .mem_sel(dma_mem_sel), .mem_ack(dma_mem_ack), .mem_rdata(dma_mem_rdata)
     );

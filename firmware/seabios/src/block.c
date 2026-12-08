@@ -576,10 +576,6 @@ process_op_32(struct disk_op_s *op)
 {
     ASSERT32FLAT();
     switch (op->drive_fl->type) {
-    case DTYPE_QMTECH_SD:
-        if (CONFIG_QMTECH_486)
-            return qmtech_sd_process_op(op);
-        return DISK_RET_EPARAM;
     case DTYPE_VIRTIO_BLK:
         return virtio_blk_process_op(op);
     case DTYPE_AHCI:

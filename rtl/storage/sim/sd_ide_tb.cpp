@@ -1,8 +1,10 @@
-// sd_disk sharing the card between the BIOS engine (port 500h) and the IDE
-// drive. The card is a sparse image here (sd_host_model.sv reaches it through
-// DPI); BIOS and IDE commands run interleaved, word by word, and every sector
-// either side reads must match the image as the bench has written it. At the
-// end the card itself must hold exactly what the bench wrote.
+// sd_disk sharing the card between the BIOS engine (port 500h), the IDE
+// drive and the floppy controller. The card is a sparse image here
+// (sd_host_model.sv reaches it through DPI); BIOS, IDE and floppy commands
+// run interleaved, word by word, and every sector any side reads must match
+// the image as the bench has written it. At the end the card itself must hold
+// exactly what the bench wrote. The floppy moves single sectors of FDD.IMG
+// (slot 1) by DMA, which the bench serves.
 //
 // Usage: Vsd_ide_tb [SEED] [STEPS]
 #include "Vsd_ide_tb.h"
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -93,8 +96,26 @@ svBit card_gap() { return chance(20); }
 unsigned card_finish(svBit) { return transfer_fails ? 0x11 : 0; }
 }
 
+// ---- The floppy's DMA channel ----------------------------------------------------
+struct Dma {
+    bool to_memory = false;
+    int pos = 0, count = 0, holdoff = 0;
+    uint8_t buffer[512];
+} dma;
+
 // ---- The bus -------------------------------------------------------------------
 static void tick() {
+    t->fdc_dack = 0;
+    t->fdc_terminal = 0;
+    if (dma.holdoff > 0) dma.holdoff--;
+    else if (t->fdc_dreq && dma.pos < dma.count && chance(50)) {
+        t->fdc_dack = 1;
+        t->fdc_terminal = dma.pos == dma.count - 1;
+        t->fdc_dma_rdata = dma.buffer[dma.pos];
+        if (dma.to_memory) dma.buffer[dma.pos] = t->fdc_dma_wdata;
+        dma.pos++;
+        dma.holdoff = 5;
+    }
     t->clk = 1;
     t->eval();
     now++;
@@ -102,11 +123,12 @@ static void tick() {
     t->eval();
 }
 
-enum Target { SD, IDE, IDE_CTRL };
+enum Target { SD, IDE, IDE_CTRL, FDC };
 static uint32_t bus(Target target, unsigned addr, unsigned sel, bool we, uint32_t wdata = 0) {
     t->sd_cyc = target == SD;
     t->ide_cyc = target == IDE;
     t->ide_ctrl_cyc = target == IDE_CTRL;
+    t->fdc_cyc = target == FDC;
     t->stb = 1;
     t->we = we;
     t->addr = addr;
@@ -114,9 +136,17 @@ static uint32_t bus(Target target, unsigned addr, unsigned sel, bool we, uint32_
     t->wdata = wdata;
     tick();
     t->stb = 0;
+    // The floppy controller answers once it is done with the card.
+    for (long n = 0; !t->ack && target == FDC; n++) {
+        if (n > 2000000) {
+            fail("no acknowledge from the floppy controller");
+            std::exit(1);
+        }
+        tick();
+    }
     if (!t->ack) fail("no acknowledge");
     uint32_t value = t->rdata;
-    t->sd_cyc = t->ide_cyc = t->ide_ctrl_cyc = 0;
+    t->sd_cyc = t->ide_cyc = t->ide_ctrl_cyc = t->fdc_cyc = 0;
     tick();
     return value;
 }
@@ -167,12 +197,25 @@ struct IdeOp {
 };
 static IdeOp ide;
 
+// ---- Floppy controller ---------------------------------------------------------
+// Ports by number: 3F0h-3F3h are 0-3, 3F4h-3F7h are 4-7.
+static uint8_t fdc_in(int port) { return bus(FDC, port >> 2, 1u << (port & 3), false) >> (8 * (port & 3)); }
+static void fdc_out(int port, uint8_t value) { bus(FDC, port >> 2, 1u << (port & 3), true, (uint32_t)value << (8 * (port & 3))); }
+
+struct FdcOp {
+    bool active = false, write = false;
+    uint32_t lba = 0;
+};
+static FdcOp fdc;
+static long n_fdc_reads, n_fdc_writes;
+
 // Sector ranges must not overlap between a BIOS and an IDE command in flight:
 // which data either side sees would depend on the card's order. An IDE read
 // also covers its read-ahead.
 static bool overlaps(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) { return a < b + bn && b < a + an; }
 static bool clashes(int slot, uint32_t lba, uint32_t n) {
-    if (!ide.active || slot != 0) return false;
+    if (slot == 1) return fdc.active && overlaps(lba, n, fdc.lba, 1);
+    if (!ide.active) return false;
     return overlaps(lba, n, ide.lba, ide.n + (ide.write ? 0 : 8));
 }
 static bool clashes_bios(uint32_t lba, uint32_t n) {
@@ -278,6 +321,75 @@ static void bios_step() {
     } else if (bios_control() & 4)
         fail("BIOS read has data left");
     bios.active = false;
+}
+
+// One sector of FDD.IMG (18 sectors, 2 heads) by DMA.
+static void fdc_issue(bool write, uint32_t lba) {
+    fdc.active = true;
+    fdc.write = write;
+    fdc.lba = lba;
+    dma.to_memory = !write;
+    dma.pos = 0;
+    dma.count = 512;
+    for (auto &b : dma.buffer) b = rng();
+    uint8_t c = lba / 36, h = lba / 18 % 2, sect = lba % 18 + 1;
+    const uint8_t command[] = {(uint8_t)(write ? 0x45 : 0x46), (uint8_t)(h << 2), c, h, sect, 2, sect, 0x1b, 0xff};
+    for (uint8_t b : command) fdc_out(5, b);
+    (write ? n_fdc_writes : n_fdc_reads)++;
+}
+
+static void fdc_start() {
+    bool write = chance(40);
+    for (int tries = 0; tries < 50; tries++) {
+        uint32_t lba = chance(60) ? rnd(160) : rnd(count[1]);
+        if (chance(30)) lba = inside(recent_bios_read.slot == 1 ? recent_bios_read : recent_write, 1, 0, 1);
+        if (bios.active && bios.slot == 1 && overlaps(lba, 1, bios.lba, bios.n)) continue;
+        if (write) recent_write = {1, lba, 1};
+        fdc_issue(write, lba);
+        return;
+    }
+}
+
+static void fdc_step() {
+    if ((fdc_in(4) & 0xc0) != 0xc0) {
+        for (int i = rnd(300); i > 0; i--) tick();
+        return;
+    }
+    uint8_t result[7];
+    for (auto &b : result) b = fdc_in(5);
+    if (result[0] & 0xc0) fail("floppy %s at %u: ST0 %02x ST1 %02x", fdc.write ? "write" : "read", fdc.lba, result[0],
+                               result[1]);
+    if (dma.pos != 512) fail("floppy %s at %u moved %d bytes", fdc.write ? "write" : "read", fdc.lba, dma.pos);
+    uint32_t sector = base[1] + fdc.lba;
+    uint32_t words[128];
+    std::memcpy(words, dma.buffer, 512);
+    if (fdc.write)
+        expect(sector, words);
+    else {
+        bool zero = true, same = true;
+        for (int w = 0; w < 128; w++) {
+            zero &= words[w] == 0;
+            same &= words[w] == expected_word(sector, w);
+        }
+        // A failed card read reads as zeros, as an image read past its end
+        // does in QEMU.
+        if (!same && zero && n_failures < n_injected) n_failures++;
+        else if (!same) fail("floppy read of sector %u differs", fdc.lba);
+    }
+    fdc.active = false;
+}
+
+static void fdc_setup() {
+    fdc_out(2, 0x08);
+    fdc_out(2, 0x0c);
+    for (int i = 0; i < 4; i++) {
+        fdc_out(5, 0x08);
+        fdc_in(5);
+        fdc_in(5);
+    }
+    const uint8_t specify[] = {0x03, 0xaf, 0x02};
+    for (uint8_t b : specify) fdc_out(5, b);
+    fdc_out(7, 0);
 }
 
 static void ide_command(uint32_t lba, uint32_t n, uint8_t cmd) {
@@ -395,7 +507,14 @@ static long n_directed;
 static void directed() {
     n_directed++;
     uint32_t lba = rnd(count[0] - 64);
-    if (chance(50)) {
+    if (chance(30)) {
+        // A floppy write into what the BIOS engine cached from FDD.IMG.
+        uint32_t f = rnd(count[1] - 32);
+        run_bios(false, 1, f, 8 + rnd(25));
+        fdc_issue(true, f + rnd(8));
+        while (fdc.active) fdc_step();
+        run_bios(false, 1, fdc.lba, 1);
+    } else if (chance(50)) {
         run_bios(false, 0, lba, 8 + rnd(25));
         uint32_t x = lba + rnd(8);
         run_ide(true, x, 1);
@@ -447,21 +566,26 @@ int main(int argc, char **argv) {
     uint32_t identify[128];
     for (int w = 0; w < 128; w++) identify[w] = bus(IDE, 0, 0xf, false);
     if ((identify[0] >> 16) != count[0] / 1008) fail("IDENTIFY cylinders %u", identify[0] >> 16);
+    fdc_setup();
 
     for (long step = 0; step < steps; step++) {
         if (step % 100 == 99) {
             while (bios.active) bios_step();
             while (ide.active) ide_step();
+            while (fdc.active) fdc_step();
             directed();
         }
         if (!bios.active && chance(30)) bios_start();
         if (!ide.active && chance(40)) ide_start();
-        if (bios.active && (!ide.active || chance(40))) bios_step();
+        if (!fdc.active && chance(30)) fdc_start();
+        if (fdc.active && chance(30)) fdc_step();
+        else if (bios.active && (!ide.active || chance(40))) bios_step();
         else if (ide.active) ide_step();
         else for (int i = rnd(200); i > 0; i--) tick();
     }
     while (bios.active) bios_step();
     while (ide.active) ide_step();
+    while (fdc.active) fdc_step();
     for (int n = 0; n < 5000; n++) tick();
     for (auto &[sector, data] : expected)
         for (int w = 0; w < 128; w++)
@@ -472,10 +596,11 @@ int main(int argc, char **argv) {
     for (auto &[sector, data] : written)
         if (!expected.count(sector)) fail("card sector %u written behind the bench's back", sector);
 
-    std::printf("%s seed %llu: %ld steps, BIOS %ld reads %ld writes, IDE %ld reads %ld writes, %ld words, "
+    std::printf("%s seed %llu: %ld steps, BIOS %ld reads %ld writes, IDE %ld reads %ld writes, floppy %ld reads %ld "
+                "writes, %ld words, "
                 "%ld directed, %ld card transfers, %ld/%ld card errors seen, %llu clocks, %d errors\n",
                 errors ? "FAILED" : "PASSED", (unsigned long long)seed, steps, n_bios_reads, n_bios_writes,
-                n_ide_reads, n_ide_writes, n_words, n_directed, n_transfers, n_failures, n_injected, (unsigned long long)now,
+                n_ide_reads, n_ide_writes, n_fdc_reads, n_fdc_writes, n_words, n_directed, n_transfers, n_failures, n_injected, (unsigned long long)now,
                 errors);
     delete t;
     return errors != 0;

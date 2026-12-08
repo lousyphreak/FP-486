@@ -21,7 +21,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech
 	memory/rom_shadow.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv io/media_keys.sv \
 	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
-	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv \
+	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv io/fdc.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
 	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv \
@@ -39,7 +39,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test synth-test ide-test ide-mutate
+.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test synth-test ide-test ide-mutate fdc-test fdc-mutate
 .PHONY: pico-link program flash
 
 all: bios
@@ -213,8 +213,8 @@ IDE_TB_RTL := rtl/storage/ide_disk.sv rtl/storage/sim/ide_tb.sv
 IDE_SCENARIOS := absent tiny small hdd big huge
 IDE_SEEDS ?= 1 2 3 4
 IDE_STEPS ?= 3000
-# sd_disk sharing the card between the BIOS engine and the drive.
-SD_IDE_TB_RTL := rtl/storage/sim/sd_host_model.sv rtl/storage/sd_disk.sv rtl/storage/ide_disk.sv \
+# sd_disk sharing the card between the BIOS engine, the IDE drive and the floppy controller.
+SD_IDE_TB_RTL := rtl/storage/sim/sd_host_model.sv rtl/storage/sd_disk.sv rtl/storage/ide_disk.sv rtl/io/fdc.sv \
 	rtl/storage/sim/sd_ide_tb.sv
 
 ide-test: build/ide-tb/Vide_tb build/sd-ide-tb/Vsd_ide_tb
@@ -252,6 +252,59 @@ build/sd-ide-tb/Vsd_ide_tb: $(SD_IDE_TB_RTL) rtl/storage/sim/sd_ide_tb.cpp
 	+verilator --cc --exe --build -j 8 --top-module sd_ide_tb --Mdir $(@D)/obj -CFLAGS "-O2 -std=c++20" \
 	    $(SD_IDE_TB_RTL) $(abspath rtl/storage/sim/sd_ide_tb.cpp)
 	cp $(@D)/obj/Vsd_ide_tb $@
+
+# The floppy controller against QEMU's (MIT licence) at release v9.2.0:
+# fdc.c and the headers it needs, each fetched and checked, compiled as
+# fetched with fdc_qemu.c, which stands in for the rest of QEMU. fdc_qemu_stub.h
+# replaces qemu/osdep.h; the other headers fdc.c includes are left empty.
+# Every scenario (image sizes, read-only, no disk at first) runs random
+# accesses with each seed, in parallel. fdc-mutate breaks the RTL on purpose
+# and checks that the testbench notices each change.
+FDC_REF_TAG := v9.2.0
+FDC_REF_DIR := build/fdc-tb/reference
+FDC_REF_FILES := \
+	hw/block/fdc.c:1d900e1a7dc9e12fb2c9b5e7b7aec7a44f9d3dce961985a9c52a49ea2fe9e69d \
+	hw/block/fdc-internal.h:a8de567e7c578260194bf2c0eaf4766c069164c8673b066daf6b343c7c594c2c \
+	include/hw/block/fdc.h:f91896f9fdfaf0eac5687bdd0ced98955c6042fe986cc173e6c4a261725a970a
+FDC_REF_STUBS := trace.h exec/hwaddr.h hw/block/block.h hw/irq.h hw/isa/isa.h hw/qdev-properties.h \
+	hw/qdev-properties-system.h migration/vmstate.h qapi/error.h qapi/qapi-types-block.h qemu/error-report.h \
+	qemu/log.h qemu/main-loop.h qemu/memalign.h qemu/module.h qemu/timer.h qom/object.h \
+	sysemu/block-backend.h sysemu/blockdev.h sysemu/sysemu.h
+
+FDC_TB_RTL := rtl/io/fdc.sv
+FDC_SCENARIOS := 144 ro 720 ss 288 odd tiny empty
+FDC_SEEDS ?= 1 2 3 4
+FDC_STEPS ?= 4000
+
+fdc-test: build/fdc-tb/Vfdc_tb
+	for scenario in $(FDC_SCENARIOS); do printf "$$scenario %s $(FDC_STEPS)\n" $(FDC_SEEDS); done | \
+	    xargs -P $(MPU_JOBS) -L 1 $<
+
+fdc-mutate: $(FDC_REF_DIR)/fdc_qemu.o
+	python3 rtl/io/sim/fdc_mutate.py --build build/fdc-tb --reference $<
+
+build/fdc-tb/Vfdc_tb: $(FDC_TB_RTL) rtl/io/sim/fdc_tb.cpp rtl/io/sim/fdc_ref.h $(FDC_REF_DIR)/fdc_qemu.o
+	mkdir -p $(@D)/obj
+	+verilator --cc --exe --build -j 8 --top-module fdc -GREADID_CLOCKS=3000 --Mdir $(@D)/obj \
+	    -CFLAGS "-O2 -std=c++20 -I$(abspath rtl/io/sim)" $(FDC_TB_RTL) $(abspath rtl/io/sim/fdc_tb.cpp) \
+	    $(abspath $(FDC_REF_DIR)/fdc_qemu.o)
+	cp $(@D)/obj/Vfdc $@
+
+$(FDC_REF_DIR)/fetched:
+	mkdir -p $(addprefix $(@D)/,src/hw/block src/include/hw/block) $(addprefix $(@D)/stub/,$(sort $(dir $(FDC_REF_STUBS))))
+	touch $(addprefix $(@D)/stub/,$(FDC_REF_STUBS))
+	set -e; for entry in $(FDC_REF_FILES); do \
+	    file=$${entry%%:*}; \
+	    curl -sSfL -o $(@D)/src/$$file.tmp https://raw.githubusercontent.com/qemu/qemu/$(FDC_REF_TAG)/$$file; \
+	    echo "$${entry##*:}  $(@D)/src/$$file.tmp" | sha256sum -c --quiet; \
+	    mv $(@D)/src/$$file.tmp $(@D)/src/$$file; \
+	done
+	touch $@
+
+$(FDC_REF_DIR)/fdc_qemu.o: rtl/io/sim/fdc_qemu.c rtl/io/sim/fdc_qemu_stub.h rtl/io/sim/fdc_ref.h $(FDC_REF_DIR)/fetched
+	cp rtl/io/sim/fdc_qemu_stub.h $(FDC_REF_DIR)/stub/qemu/osdep.h
+	$(CC) -std=gnu11 -D_GNU_SOURCE -O2 -w -c -o $@ -I$(FDC_REF_DIR)/stub -I$(FDC_REF_DIR)/src/include \
+	    -I$(FDC_REF_DIR)/src/hw/block -Irtl/io/sim $<
 
 # A 64-line cache forces evictions. 16,384 lines in two ways matches the board.
 CACHE_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/sim/xpm_memory_sdpram.sv rtl/memory/ddr_write_buffer.sv \

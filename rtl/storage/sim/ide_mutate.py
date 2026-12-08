@@ -25,7 +25,8 @@ BENCHES = {
     IDE: ("ide_tb", [IDE, "rtl/storage/sim/ide_tb.sv"], "ide_tb.cpp", True,
           [["errors", "1", "0"]] + [[scenario, str(seed), "10000"] for seed, scenario in
                                     enumerate(["hdd", "small", "huge", "big", "hdd", "small", "huge", "big"], 1)]),
-    SD: ("sd_ide_tb", ["rtl/storage/sim/sd_host_model.sv", SD, IDE, "rtl/storage/sim/sd_ide_tb.sv"], "sd_ide_tb.cpp",
+    SD: ("sd_ide_tb", ["rtl/storage/sim/sd_host_model.sv", SD, IDE, "rtl/io/fdc.sv", "rtl/storage/sim/sd_ide_tb.sv"],
+         "sd_ide_tb.cpp",
          False, [[str(seed), "4000"] for seed in range(1, 5)]),
 }
 
@@ -90,13 +91,17 @@ MUTATIONS = [
     ("write error ignored", "                    if (sd_error != 0)\n                        fail(UNC_ERR);\n", ""),
 ]
 MUTATIONS = [(IDE, *m) for m in MUTATIONS] + [(SD, *m) for m in [
-    ("IDE fetch writes the BIOS buffer", "if (card_buffer_we && !host_ide)", "if (card_buffer_we)"),
+    ("IDE fetch writes the BIOS buffer", "if (card_buffer_we && !host_drive)", "if (card_buffer_we && !host_fdc)"),
     ("IDE write keeps the BIOS cache", "                    if (ide_write)\n                        cache_count <= 0;\n", ""),
     ("BIOS write does not invalidate the drive",
      "                if (state == PROGRAM && image_slot == 0)\n                    ide_invalidate <= 1;\n", ""),
-    ("card reads the BIOS buffer for IDE writes", ".buffer_rdata(host_ide ? ide_buf_rdata : card_buffer_rdata)",
-     ".buffer_rdata(card_buffer_rdata)"),
+    ("card reads the BIOS buffer for IDE writes", ".buffer_rdata(host_ide ? ide_buf_rdata :",
+     ".buffer_rdata(1'b0 ? ide_buf_rdata :"),
     ("IDE ignores the image base", "ide_physical <= image_base[0] + ide_lba;", "ide_physical <= ide_lba;"),
+    ("floppy write keeps the BIOS cache", "                    if (fdc_write)\n                        cache_count <= 0;\n", ""),
+    ("floppy fetch writes the BIOS buffer", "if (card_buffer_we && !host_drive)", "if (card_buffer_we && !host_ide)"),
+    ("floppy uses the IDE image base", "fdc_physical <= image_base[1] + fdc_lba;", "fdc_physical <= image_base[0] + fdc_lba;"),
+    ("card reads the BIOS buffer for floppy writes", "host_fdc ? fdc_buf_rdata : card_buffer_rdata", "card_buffer_rdata"),
 ]]
 
 

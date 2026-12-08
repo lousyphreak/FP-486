@@ -5,15 +5,15 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     output wire         com_cyc, com_baud_port, pic_cyc, pit_cyc, pit_system_port, rtc_cyc, kbd_cyc, fast_a20_port, sd_cyc, perf_cyc, vga_cyc,
     output wire         dma_cyc, dma_page_port, mixer_cyc, opl_cyc, dsp_cyc, vga_timing_port, vesa_port,
     output wire         mpu_cyc, sc55_cyc, sbcfg_cyc,
-    output wire         pico_cyc, ide_cyc, ide_ctrl_cyc,
+    output wire         pico_cyc, ide_cyc, ide_ctrl_cyc, fdc_cyc,
     output wire [1:0]   led_cyc,
     input  wire         com_ack, pic_ack, pit_ack, rtc_ack, kbd_ack, sd_ack, perf_ack, vga_ack,
     input  wire         dma_ack, dma_busy, mixer_ack, opl_ack, dsp_ack, mpu_ack, sc55_ack, sbcfg_ack,
-    input  wire         pico_ack, ide_ack,
+    input  wire         pico_ack, ide_ack, fdc_ack,
     input  wire [1:0]   led_ack,
     input  wire [31:0]  com_rdata, pic_rdata, pit_rdata, rtc_rdata, kbd_rdata, sd_rdata, perf_rdata, vga_rdata,
     input  wire [31:0]  dma_rdata, mixer_rdata, opl_rdata, dsp_rdata, mpu_rdata, sc55_rdata, sbcfg_rdata,
-    input  wire [31:0]  pico_rdata, ide_rdata,
+    input  wire [31:0]  pico_rdata, ide_rdata, fdc_rdata,
     input  wire         vga_underrun, vga_frame_visible, vga_stall,
     input  wire [7:0]   led_brightness [0:1],
     output wire         ack, stall,
@@ -67,6 +67,13 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     wire ide_cmd_selected = port_addr == 16'h01f0 || port_addr == 16'h01f4;
     wire ide_ctrl_selected = port_addr == 16'h03f4 && sel[2];
     wire ide_selected = ide_cmd_selected || ide_ctrl_selected;
+    // The floppy controller at 3F0h-3F7h around 3F6h. In an access that also
+    // reaches 3F6h the floppy answers last, so its acknowledge ends it; the
+    // drive holds what it read.
+    wire fdc_selected = (port_addr == 16'h03f0 && |sel) || (port_addr == 16'h03f4 && |(sel & 4'b1011));
+    wire ide_fdc_ack = fdc_selected ? fdc_ack : ide_ack;
+    wire [31:0] ide_fdc_rdata = !fdc_selected ? ide_rdata :
+                                ide_ctrl_selected ? {fdc_rdata[31:24], ide_rdata[23:16], fdc_rdata[15:0]} : fdc_rdata;
     assign led_cyc = {2{cyc}} & led_selected;
     assign pic_cyc = cyc && pic_selected;
     assign pit_cyc = cyc && pit_selected;
@@ -85,6 +92,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     assign perf_cyc = cyc && perf_selected;
     assign ide_cyc = cyc && ide_cmd_selected;
     assign ide_ctrl_cyc = cyc && ide_ctrl_selected;
+    assign fdc_cyc = cyc && fdc_selected;
 
     logic unmapped_ack = 1'b0;
     always_ff @(posedge clk)
@@ -92,10 +100,10 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
                         !com_selected && !pic_selected && !pit_selected && !rtc_selected &&
                         !dma_selected && !sound_selected && !mpu_selected && !sc55_selected && !sbcfg_selected &&
                         !kbd_selected && !sd_selected && !perf_selected && !vga_selected && !pico_selected &&
-                        !ide_selected;
+                        !ide_selected && !fdc_selected;
 
     assign ack = |led_ack || com_ack || pic_ack || kbd_pit_ack || rtc_ack || dma_ack || sound_ack ||
-                 mpu_ack || sc55_ack || sbcfg_ack || sd_ack || perf_ack || vga_ack || pico_ack || ide_ack ||
+                 mpu_ack || sc55_ack || sbcfg_ack || sd_ack || perf_ack || vga_ack || pico_ack || ide_fdc_ack ||
                  unmapped_ack;
     assign stall = (dma_selected && dma_busy) || (vga_selected && vga_stall);
     assign rdata = vga_status ? {30'b0, vga_frame_visible, vga_underrun} :
@@ -113,6 +121,6 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
                    sc55_selected ? sc55_rdata :
                    sbcfg_selected ? sbcfg_rdata :
                    pico_selected ? pico_rdata :
-                   ide_selected ? ide_rdata :
+                   ide_selected || fdc_selected ? ide_fdc_rdata :
                    (pit_selected ? pit_rdata : 32'hffffffff) & (kbd_selected ? kbd_rdata : 32'hffffffff);
 endmodule
