@@ -15,8 +15,31 @@ read_xdc [file join $project_dir constraints ddr3_pins.xdc]
 read_xdc [file join $project_dir constraints hdmi_pins_pico.xdc]
 read_xdc [file join $project_dir constraints pico_link.xdc]
 
-set_param general.maxThreads 1
-synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic $clock_generics
+# Synthesis gets every thread, up to Vivado's limit of 32 on Linux.
+# Implementation keeps the default: more threads made phys_opt_design slower.
+set threads 8
+catch {set threads [exec nproc]}
+set_param general.maxThreads [expr {min($threads, 32)}]
+
+# The last completed checkpoints guide this run. A missing or unreadable
+# reference, such as in a fresh checkout or after a Vivado update, runs the
+# full flow.
+file mkdir reference
+foreach checkpoint {synth.dcp routed.dcp} {
+    if {[file exists $checkpoint]} {
+        file rename -force $checkpoint reference/$checkpoint
+    }
+}
+set synth_args {}
+if {[file exists reference/synth.dcp]} {
+    if {[catch {read_checkpoint -incremental reference/synth.dcp} message]} {
+        puts "Incremental synthesis unavailable: $message"
+    } else {
+        set synth_args {-incremental_mode default}
+    }
+}
+synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic $clock_generics {*}$synth_args
+write_checkpoint -force synth.dcp
 reset_param general.maxThreads
 set_false_path -from [get_ports {pico_data[*]}]
 set_false_path -to [get_ports {pico_sck pico_cs_n pico_data[*]}]
@@ -39,20 +62,51 @@ set_max_delay -datapath_only $wb_period -from $wb_clock -to $opl_clock
 set_max_delay -datapath_only $wb_period -from $opl_clock -to $wb_clock
 set_max_delay -datapath_only [get_property PERIOD $pixel_clock] -from $opl_clock -to $pixel_clock
 opt_design
-place_design -directive WLDrivenBlockPlacement
-phys_opt_design -directive AggressiveExplore
-route_design -directive Explore
-if {[llength [get_timing_paths -quiet -delay_type max -slack_lesser_than 0 -max_paths 1]] != 0} {
+write_checkpoint -force opt.dcp
+
+proc timing_met {} {
+    foreach check {max min} {
+        if {[llength [get_timing_paths -quiet -delay_type $check -slack_lesser_than 0 -max_paths 1]] != 0} {
+            return 0
+        }
+    }
+    return 1
+}
+proc place_and_route {} {
+    place_design -directive WLDrivenBlockPlacement
     phys_opt_design -directive AggressiveExplore
+    route_design -directive Explore
+    if {[llength [get_timing_paths -quiet -delay_type max -slack_lesser_than 0 -max_paths 1]] != 0} {
+        phys_opt_design -directive AggressiveExplore
+    }
+}
+
+# Incremental place and route reuses the previous routed design where the
+# netlist matches. Vivado falls back to the full algorithms when the reuse
+# would be low; if the incremental result misses timing, the full flow runs
+# from the optimized netlist.
+set incremental 0
+if {[file exists reference/routed.dcp]} {
+    if {[catch {read_checkpoint -auto_incremental -directive TimingClosure reference/routed.dcp} message]} {
+        puts "Incremental implementation unavailable: $message"
+    } else {
+        set incremental 1
+    }
+}
+place_and_route
+if {$incremental && ![timing_met]} {
+    puts "The incremental result missed timing, running the full flow."
+    close_design
+    open_checkpoint opt.dcp
+    place_and_route
 }
 report_timing_summary -file timing.rpt
 report_utilization -file utilization.rpt
-foreach check {max min} {
-    if {[llength [get_timing_paths -quiet -delay_type $check -slack_lesser_than 0 -max_paths 1]] != 0} {
-        error "The routed design failed $check timing. See timing.rpt."
-    }
+if {$incremental} {
+    report_incremental_reuse -file incremental_reuse.rpt
 }
-set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
-# The carrier pull-up holds Pico CS# inactive during bring-up.
-set_property BITSTREAM.CONFIG.UNUSEDPIN PULLNONE [current_design]
-write_bitstream -force qmtech_486.bit
+if {![timing_met]} {
+    error "The routed design failed timing. See timing.rpt."
+}
+write_checkpoint -force routed.dcp
+file delete -force opt.dcp

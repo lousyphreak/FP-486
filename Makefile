@@ -40,7 +40,7 @@ SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
 .PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test synth-test
-.PHONY: pico-link
+.PHONY: pico-link program flash
 
 all: bios
 
@@ -304,7 +304,29 @@ build/led_gamma.mem: Makefile
 	mkdir -p build
 	python3 -c 'for level in range(256): print(f"{round(4096 * (level / 255) ** 2.2):04x}")' > $@
 
-$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl
+OPENFPGALOADER ?= openFPGALoader
+JTAG_CABLE ?= dirtyJtag
+JTAG_FREQ ?= 16000000
+FPGALOADER := $(OPENFPGALOADER) -c $(JTAG_CABLE) --freq $(JTAG_FREQ)
+
+# Loads the bitstream into the FPGA until the next power cycle.
+program: $(BITSTREAM)
+	$(FPGALOADER) --write-sram $<
+
+# Writes the bitstream to the core board's configuration flash and verifies
+# it. The bitstream reads the flash four bits at a time, which needs the
+# flash's QE bit; QMTECH ships the board with it set.
+flash: $(BITSTREAM)
+	$(FPGALOADER) --fpga-part xc7k325tffg676 --write-flash --verify $<
+
+ROUTED := $(dir $(BITSTREAM))routed.dcp
+# tools/build.tcl reuses the previous checkpoints in the build directory for
+# incremental synthesis and implementation, so only the implementation needs
+# the RTL; configuration options are applied by tools/bitstream.tcl.
+$(BITSTREAM): $(ROUTED) tools/bitstream.tcl
+	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/bitstream.tcl
+
+$(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl
 	mkdir -p "$(@D)"
 	cp $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem "$(@D)/"
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

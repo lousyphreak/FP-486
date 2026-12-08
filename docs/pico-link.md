@@ -71,8 +71,10 @@ With the CPU, FPGA, SD card, and monitor installed, power J1 and connect J3. If 
 
 ```sh
 picotool load -v -x -f --vid 0x1209 --pid 0xc0ca build/pico/fp486.uf2
-openFPGALoader -c dirtyJtag --freq 16000000 --write-sram build/wb-100-div-3-cache-assoc/qmtech_486.bit
+make program
 ```
+
+`make program` loads the image only until the next power cycle. `make flash` writes it to the core board's configuration flash instead.
 
 1. On the first CDC interface (usually `/dev/ttyACM0`), enter `link` and check for `online=1` and increasing counts. Open the guest CDC interface (usually `/dev/ttyACM1`) for COM1. Confirm BIOS boot and a round trip through the DOS console.
 2. Check keyboard navigation and a DOS PS/2 mouse driver. Repeat with USB keyboard and mouse. An attached USB HID device takes over the matching input stream.
