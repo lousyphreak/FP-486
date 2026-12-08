@@ -24,7 +24,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech
 	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
 	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
-	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv \
+	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv \
 	debug/ram_counters.sv)
 SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
 RTL += $(SC55_RTL)
@@ -39,7 +39,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test synth-test
+.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test synth-test ide-test ide-mutate
 .PHONY: pico-link program flash
 
 all: bios
@@ -189,6 +189,69 @@ build/sb-tb/Vsb_tb: $(SB_TB_RTL) rtl/io/sim/sb_tb.cpp rtl/io/sim/sb_dosbox.h $(S
 	    -CFLAGS "-O2 -std=c++20 -DNDEBUG -DCLOCK_HZ=100000000 -I$(abspath rtl/io/sim) -I$(abspath $(SB_REF_DIR)) \
 	    -I$(abspath $(SB_REF_DIR))/stub" $(SB_TB_RTL) $(abspath rtl/io/sim/sb_tb.cpp)
 	cp $(@D)/obj/Vsb_tb $@
+
+# The IDE hard disk against 86Box's IDE controller (GPL-2.0-or-later) at
+# release v6.0: hdc_ide.c and the headers it needs, each fetched and checked,
+# compiled as fetched with ide_86box.c, which stands in for the rest of 86Box.
+# Every image size runs random accesses with each seed, in parallel.
+# ide-mutate breaks the RTL on purpose and checks that the testbench notices
+# each change.
+IDE_REF_TAG := 4fef696a4eead1d55a28d6ac0e5bd2864e5454da
+IDE_REF_DIR := build/ide-tb/reference
+IDE_REF_FILES := \
+	disk/hdc_ide.c:b97bc422d62b4f83c80a5bbd5357206975a2695359947ad03901f74b323b6480 \
+	include/86box/86box.h:fffcc646df84cf0b7ae948d140a8191d9f3d5f93f7975c2e337c8a82743610a1 \
+	include/86box/device.h:52057b63c3939a034ecee512ae8700668a3e69daa3516d066185506bd123a1d0 \
+	include/86box/hdc.h:a952431755534e309fc7e35206bcf9d22fcaaafae67f3d89b5e08a60f330319a \
+	include/86box/hdc_ide.h:99fe02932376a6c162b0f8b1aa16094b123927d3a936250b18e1087e3e915fd0 \
+	include/86box/hdd.h:3828225f3645468d6f048e5a0179299656173e1675b6c402f51b1c29ce2cdcb9 \
+	include/86box/scsi_device.h:8a896b9f0b2936211fe011a4f8463891acf4cad7321d77e09cb790628e0cf323 \
+	include/86box/timer.h:68cb966361fd1ff49b9251fd335b1bcc0cf394bddc0564978a61374420b9a224
+IDE_REF_STUBS := cpu.h $(addprefix 86box/,machine.h io.h mca.h mem.h pic.h rom.h pci.h isapnp.h cdrom.h plat.h ui.h \
+	rdisk.h version.h)
+IDE_TB_RTL := rtl/storage/ide_disk.sv rtl/storage/sim/ide_tb.sv
+IDE_SCENARIOS := absent tiny small hdd big huge
+IDE_SEEDS ?= 1 2 3 4
+IDE_STEPS ?= 3000
+# sd_disk sharing the card between the BIOS engine and the drive.
+SD_IDE_TB_RTL := rtl/storage/sim/sd_host_model.sv rtl/storage/sd_disk.sv rtl/storage/ide_disk.sv \
+	rtl/storage/sim/sd_ide_tb.sv
+
+ide-test: build/ide-tb/Vide_tb build/sd-ide-tb/Vsd_ide_tb
+	{ for scenario in $(IDE_SCENARIOS); do printf "$$scenario %s $(IDE_STEPS)\n" $(IDE_SEEDS); done; echo errors; } | \
+	    xargs -P $(MPU_JOBS) -L 1 $<
+	printf "%s $(IDE_STEPS)\n" $(IDE_SEEDS) | xargs -P $(MPU_JOBS) -L 1 build/sd-ide-tb/Vsd_ide_tb
+
+ide-mutate: $(IDE_REF_DIR)/ide_86box.o
+	python3 rtl/storage/sim/ide_mutate.py --build build/ide-tb --reference $<
+
+$(IDE_REF_DIR)/fetched:
+	mkdir -p $(@D)/src/disk $(@D)/src/include/86box $(addprefix $(@D)/stub/,$(sort $(dir $(IDE_REF_STUBS))))
+	touch $(addprefix $(@D)/stub/,$(IDE_REF_STUBS))
+	set -e; for entry in $(IDE_REF_FILES); do \
+	    file=$${entry%%:*}; \
+	    curl -sSfL -o $(@D)/src/$$file.tmp https://raw.githubusercontent.com/86Box/86Box/$(IDE_REF_TAG)/src/$$file; \
+	    echo "$${entry##*:}  $(@D)/src/$$file.tmp" | sha256sum -c --quiet; \
+	    mv $(@D)/src/$$file.tmp $(@D)/src/$$file; \
+	done
+	touch $@
+
+$(IDE_REF_DIR)/ide_86box.o: rtl/storage/sim/ide_86box.c rtl/storage/sim/ide_ref.h $(IDE_REF_DIR)/fetched
+	$(CC) -std=gnu11 -D_GNU_SOURCE -O2 -w -c -o $@ -I$(IDE_REF_DIR)/src/disk -I$(IDE_REF_DIR)/src/include \
+	    -I$(IDE_REF_DIR)/stub -Irtl/storage/sim $<
+
+build/ide-tb/Vide_tb: $(IDE_TB_RTL) rtl/storage/sim/ide_tb.cpp rtl/storage/sim/ide_ref.h $(IDE_REF_DIR)/ide_86box.o
+	mkdir -p $(@D)/obj
+	+verilator --cc --exe --build -j 8 --top-module ide_tb --Mdir $(@D)/obj \
+	    -CFLAGS "-O2 -std=c++20 -I$(abspath rtl/storage/sim)" $(IDE_TB_RTL) $(abspath rtl/storage/sim/ide_tb.cpp) \
+	    $(abspath $(IDE_REF_DIR)/ide_86box.o)
+	cp $(@D)/obj/Vide_tb $@
+
+build/sd-ide-tb/Vsd_ide_tb: $(SD_IDE_TB_RTL) rtl/storage/sim/sd_ide_tb.cpp
+	mkdir -p $(@D)/obj
+	+verilator --cc --exe --build -j 8 --top-module sd_ide_tb --Mdir $(@D)/obj -CFLAGS "-O2 -std=c++20" \
+	    $(SD_IDE_TB_RTL) $(abspath rtl/storage/sim/sd_ide_tb.cpp)
+	cp $(@D)/obj/Vsd_ide_tb $@
 
 # A 64-line cache forces evictions. 16,384 lines in two ways matches the board.
 CACHE_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/sim/xpm_memory_sdpram.sv rtl/memory/ddr_write_buffer.sv \

@@ -809,6 +809,9 @@ init_drive_ata(struct atadrive_s *dummy, u16 *buffer)
     int prio = bootprio_find_ata_device(adrive->chan_gf->pci_tmp,
                                         adrive->chan_gf->chanid,
                                         adrive->slave);
+    // The QMTECH 486 board boots its hard disk before FDD.IMG.
+    if (CONFIG_QMTECH_486 && prio < 0)
+        prio = 100;
     boot_lchs_find_ata_device(adrive->chan_gf->pci_tmp,
                               adrive->chan_gf->chanid,
                               adrive->slave,
@@ -1019,13 +1022,15 @@ static const struct pci_device_id pci_ata_tbl[] = {
 static void
 ata_scan(void)
 {
-    if (CONFIG_QEMU && hlist_empty(&PCIDevices)) {
-        // No PCI devices found - probably a QEMU "-M isapc" machine.
+    if ((CONFIG_QEMU || CONFIG_QMTECH_486) && hlist_empty(&PCIDevices)) {
+        // No PCI devices found - probably a QEMU "-M isapc" machine, or the
+        // QMTECH 486 board, whose SD image drive is the primary master.
         // Try using ISA ports for ATA controllers.
         init_controller(NULL, 0, IRQ_ATA1
                         , PORT_ATA1_CMD_BASE, PORT_ATA1_CTRL_BASE, 0);
-        init_controller(NULL, 1, IRQ_ATA2
-                        , PORT_ATA2_CMD_BASE, PORT_ATA2_CTRL_BASE, 0);
+        if (!CONFIG_QMTECH_486)
+            init_controller(NULL, 1, IRQ_ATA2
+                            , PORT_ATA2_CMD_BASE, PORT_ATA2_CTRL_BASE, 0);
         return;
     }
 

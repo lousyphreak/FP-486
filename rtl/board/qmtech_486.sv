@@ -285,6 +285,13 @@ module qmtech_486 #(
     wire perf_cyc, perf_ack;
     wire [1:0] led_cyc, led_ack;
     wire [31:0] com_rdata, pic_rdata, pit_rdata, rtc_rdata, kbd_rdata, sd_rdata, perf_rdata;
+    // The IDE drive's bus and its card transfers through the SD engine.
+    wire ide_cyc, ide_ctrl_cyc, ide_ack, ide_irq, ide_req, ide_write, ide_accept, ide_done, ide_buf_we;
+    wire ide_mount, ide_invalidate;
+    wire [31:0] ide_rdata, ide_lba, ide_buf_wdata, ide_buf_rdata, ide_sectors;
+    wire [5:0] ide_count;
+    wire [7:0] ide_error;
+    wire [11:0] ide_buf_addr;
     wire [7:0] led_brightness [0:1];
     wire vga_io_cyc, vga_io_ack, vga_io_stall, vga_underrun, vga_frame_visible, vga_timing_port, vesa_port;
     wire [31:0] vga_io_rdata;
@@ -306,6 +313,7 @@ module qmtech_486 #(
         .sc55_cyc(sc55_io_cyc), .sc55_ack(sc55_io_ack), .sc55_rdata(sc55_io_rdata),
         .sbcfg_cyc, .sbcfg_ack, .sbcfg_rdata,
         .pico_cyc, .pico_ack, .pico_rdata,
+        .ide_cyc, .ide_ctrl_cyc, .ide_ack, .ide_rdata,
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );
 
@@ -452,7 +460,20 @@ module qmtech_486 #(
     sd_disk #(.WB_HZ(WB_HZ)) storage (
         .clk(wb_clk), .reset(cpu_reset), .cyc(sd_cyc), .stb(io_stb), .we(io_we),
         .addr(io_addr[4:2]), .sel(io_sel), .wdata(io_wdata), .ack(sd_ack), .rdata(sd_rdata),
-        .sd_clk, .sd_cmd, .sd_dat0
+        .sd_clk, .sd_cmd, .sd_dat0,
+        .ide_req, .ide_write, .ide_lba, .ide_count, .ide_accept, .ide_done, .ide_error,
+        .ide_buf_addr, .ide_buf_we, .ide_buf_wdata, .ide_buf_rdata,
+        .ide_mount, .ide_invalidate, .ide_sectors
+    );
+    // The primary IDE hard disk, backed by HDD.IMG in the SD engine's slot 0.
+    ide_disk #(.CLOCK_HZ(WB_HZ)) hard_disk (
+        .clk(wb_clk), .reset(cpu_reset), .cmd_cyc(ide_cyc), .ctrl_cyc(ide_ctrl_cyc), .stb(io_stb), .we(io_we),
+        .addr(io_addr[2]), .sel(io_sel), .wdata(io_wdata), .ack(ide_ack), .rdata(ide_rdata), .irq(ide_irq),
+        .mount(ide_mount), .invalidate(ide_invalidate), .image_sectors(ide_sectors),
+        .sd_req(ide_req), .sd_write(ide_write), .sd_lba(ide_lba), .sd_count(ide_count),
+        .sd_accept(ide_accept), .sd_done(ide_done), .sd_error(ide_error),
+        .sd_buf_addr(ide_buf_addr), .sd_buf_we(ide_buf_we), .sd_buf_wdata(ide_buf_wdata),
+        .sd_buf_rdata(ide_buf_rdata), .busy(), .resetting()
     );
     wire uart_tx_valid, uart_tx_ready, uart_rx_valid, uart_rx_ready;
     wire [7:0] uart_tx_data, uart_rx_data;
@@ -484,7 +505,7 @@ module qmtech_486 #(
     dual_pic interrupt_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),
-        .irq_inputs({3'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], 1'b0, sb_irq[5], com_irq, 2'b0,
+        .irq_inputs({1'b0, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], 1'b0, sb_irq[5], com_irq, 2'b0,
                      kbd_irq, pit_irq}),
         .inta_start, .inta_second, .irq(irq_pending), .irq_vector
     );

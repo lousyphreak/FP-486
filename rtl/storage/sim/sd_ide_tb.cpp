@@ -1,0 +1,482 @@
+// sd_disk sharing the card between the BIOS engine (port 500h) and the IDE
+// drive. The card is a sparse image here (sd_host_model.sv reaches it through
+// DPI); BIOS and IDE commands run interleaved, word by word, and every sector
+// either side reads must match the image as the bench has written it. At the
+// end the card itself must hold exactly what the bench wrote.
+//
+// Usage: Vsd_ide_tb [SEED] [STEPS]
+#include "Vsd_ide_tb.h"
+#include "svdpi.h"
+#include "verilated.h"
+
+#include <array>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <unordered_map>
+#include <vector>
+
+static Vsd_ide_tb *t;
+static uint64_t now;
+static int errors;
+static std::mt19937_64 rng;
+static uint64_t rnd(uint64_t n) { return n ? rng() % n : 0; }
+static bool chance(int percent) { return (int)rnd(100) < percent; }
+
+static void fail(const char *format, ...) {
+    errors++;
+    if (errors > 10) return;
+    std::printf("FAIL at clock %llu: ", (unsigned long long)now);
+    va_list args;
+    va_start(args, format);
+    std::vprintf(format, args);
+    va_end(args);
+    std::printf("\n");
+    if (errors == 10) std::exit(1);
+}
+
+// ---- The card ----------------------------------------------------------------
+static const uint32_t CARD_SECTORS = 1u << 22;
+static std::unordered_map<uint32_t, std::array<uint32_t, 128>> written;
+static uint32_t pattern(uint32_t sector, uint32_t word) {
+    uint64_t x = (uint64_t)sector << 8 | word;
+    x ^= x >> 31;
+    x *= 0x9e3779b97f4a7c15ull;
+    return (uint32_t)(x ^ x >> 29);
+}
+static uint32_t card_word(uint32_t sector, uint32_t word) {
+    auto found = written.find(sector);
+    return found == written.end() ? pattern(sector, word) : found->second[word];
+}
+// What the bench wrote, through either side: reads are checked against this.
+static std::unordered_map<uint32_t, std::array<uint32_t, 128>> expected;
+static uint32_t expected_word(uint32_t sector, uint32_t word) {
+    auto found = expected.find(sector);
+    return found == expected.end() ? pattern(sector, word) : found->second[word];
+}
+static void expect(uint32_t sector, const uint32_t *data) {
+    auto &e = expected[sector];
+    for (int w = 0; w < 128; w++) e[w] = data[w];
+}
+
+static long n_transfers, n_injected, n_failures;
+static bool transfer_fails;
+static int fail_percent;
+extern "C" {
+unsigned card_sectors() { return CARD_SECTORS; }
+unsigned card_read(unsigned sector, unsigned word) {
+    if (sector >= CARD_SECTORS) fail("card read of sector %u", sector);
+    return card_word(sector, word);
+}
+void card_write(unsigned sector, unsigned word, unsigned value) {
+    if (sector >= CARD_SECTORS) fail("card write of sector %u", sector);
+    auto found = written.find(sector);
+    if (found == written.end()) {
+        std::array<uint32_t, 128> data;
+        for (unsigned w = 0; w < 128; w++) data[w] = pattern(sector, w);
+        found = written.emplace(sector, data).first;
+    }
+    found->second[word] = value;
+}
+// Writes never fail here: which sectors of a failed write reached the card
+// is not something the bench could predict.
+unsigned card_start(unsigned, unsigned count, svBit write) {
+    n_transfers++;
+    if (count == 0 || count > 32 || (write && count != 1)) fail("card transfer of %u sectors", count);
+    transfer_fails = !write && chance(fail_percent);
+    if (transfer_fails) n_injected++;
+    return chance(70) ? rnd(8) : rnd(400);
+}
+svBit card_gap() { return chance(20); }
+unsigned card_finish(svBit) { return transfer_fails ? 0x11 : 0; }
+}
+
+// ---- The bus -------------------------------------------------------------------
+static void tick() {
+    t->clk = 1;
+    t->eval();
+    now++;
+    t->clk = 0;
+    t->eval();
+}
+
+enum Target { SD, IDE, IDE_CTRL };
+static uint32_t bus(Target target, unsigned addr, unsigned sel, bool we, uint32_t wdata = 0) {
+    t->sd_cyc = target == SD;
+    t->ide_cyc = target == IDE;
+    t->ide_ctrl_cyc = target == IDE_CTRL;
+    t->stb = 1;
+    t->we = we;
+    t->addr = addr;
+    t->sel = sel;
+    t->wdata = wdata;
+    tick();
+    t->stb = 0;
+    if (!t->ack) fail("no acknowledge");
+    uint32_t value = t->rdata;
+    t->sd_cyc = t->ide_cyc = t->ide_ctrl_cyc = 0;
+    tick();
+    return value;
+}
+
+// ---- The image slots -------------------------------------------------------------
+static uint32_t base[2], count[2];
+
+// ---- BIOS engine at 500h ---------------------------------------------------------
+enum { CONTROL = 0, LBA = 1, COUNT = 2, DATA = 3 };
+static uint32_t bios_control() { return bus(SD, CONTROL, 0xf, false); }
+static uint32_t bios_settle() {
+    for (long n = 0;; n++) {
+        uint32_t c = bios_control();
+        if (!(c & 2)) return c;
+        if (n > 200000) {
+            fail("the BIOS engine stays busy");
+            std::exit(1);
+        }
+    }
+}
+
+// One BIOS command in steps: issue, then the data in chunks.
+struct BiosOp {
+    bool active = false, write = false;
+    int slot = 0;
+    uint32_t lba = 0, n = 0, word = 0;
+    std::vector<uint32_t> data;
+};
+static BiosOp bios;
+
+// ---- IDE drive -------------------------------------------------------------------
+static uint8_t ide_status() { return bus(IDE_CTRL, 1, 4, false) >> 16; }
+static uint8_t ide_settle() {
+    for (long n = 0;; n++) {
+        uint8_t s = ide_status();
+        if (!(s & 0x80)) return s;
+        if (n > 2000000) {
+            fail("the drive stays busy");
+            std::exit(1);
+        }
+    }
+}
+
+struct IdeOp {
+    bool active = false, write = false;
+    uint32_t lba = 0, n = 0, sector = 0, word = 0;
+    std::vector<uint32_t> data;
+};
+static IdeOp ide;
+
+// Sector ranges must not overlap between a BIOS and an IDE command in flight:
+// which data either side sees would depend on the card's order. An IDE read
+// also covers its read-ahead.
+static bool overlaps(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) { return a < b + bn && b < a + an; }
+static bool clashes(int slot, uint32_t lba, uint32_t n) {
+    if (!ide.active || slot != 0) return false;
+    return overlaps(lba, n, ide.lba, ide.n + (ide.write ? 0 : 8));
+}
+static bool clashes_bios(uint32_t lba, uint32_t n) {
+    if (!bios.active || bios.slot != 0) return false;
+    return overlaps(lba, n + 8, bios.lba, bios.n);
+}
+
+// Addresses: mostly a small hot area, so that later commands meet what
+// earlier ones cached or wrote.
+static uint32_t pick_lba(int slot, uint32_t n) {
+    uint32_t limit = count[slot] - n;
+    if (chance(70)) return std::min<uint32_t>(rnd(160), limit);
+    if (chance(30)) return limit - rnd(std::min<uint32_t>(limit, 4));
+    return rnd(limit + 1);
+}
+
+// Recent commands, for re-reads that meet caches and for writes into them.
+struct Range {
+    int slot;
+    uint32_t lba, n;
+};
+static Range recent_bios_read{1, 0, 1}, recent_ide_read{0, 0, 1}, recent_write{0, 0, 1};
+static uint32_t inside(const Range &r, uint32_t n, uint32_t margin, int slot) {
+    uint32_t lba = r.lba + rnd(r.n + margin);
+    if (lba > count[slot] - n) lba = count[slot] - n;
+    return lba;
+}
+
+static long n_bios_reads, n_bios_writes, n_ide_reads, n_ide_writes, n_words;
+
+static void bios_issue(BiosOp op);
+static void bios_start() {
+    BiosOp op;
+    op.write = chance(35);
+    op.slot = chance(60) ? 0 : 1;
+    op.n = op.write ? 1 : chance(50) ? 1 + rnd(4) : 1 + rnd(32);
+    for (int tries = 0;; tries++) {
+        op.lba = pick_lba(op.slot, op.n);
+        // Into what the drive read and holds, or what the BIOS just cached.
+        if (op.write && op.slot == 0 && chance(40)) op.lba = inside(recent_ide_read, 1, 8, 0);
+        else if (!op.write && chance(40)) {
+            op.slot = recent_bios_read.slot;
+            op.lba = inside(recent_bios_read, 1, 0, op.slot);
+            op.n = 1 + rnd(recent_bios_read.lba + recent_bios_read.n - op.lba);
+        } else if (!op.write && chance(30)) {
+            op.slot = recent_write.slot;
+            op.lba = inside(recent_write, 1, 0, op.slot);
+        }
+        if (op.lba > count[op.slot] - op.n) op.lba = count[op.slot] - op.n;
+        if (!clashes(op.slot, op.lba, op.n)) break;
+        if (tries > 50) return;
+    }
+    bios_issue(op);
+}
+
+static void bios_issue(BiosOp op) {
+    if (!op.write) recent_bios_read = {op.slot, op.lba, op.n};
+    if (bios_control() & 2) fail("BIOS engine busy between commands");
+    bus(SD, LBA, 0xf, true, op.lba);
+    bus(SD, COUNT, 0xf, true, op.n);
+    bus(SD, CONTROL, 0xf, true, (op.write ? 4 : 2) | op.slot << 3);
+    uint32_t c = bios_settle();
+    if (op.write) {
+        if (!(c & 8) || (c >> 8 & 0xff)) fail("BIOS write not loading: control %08x", c);
+        for (int w = 0; w < 128; w++) op.data.push_back((uint32_t)rng());
+        n_bios_writes++;
+    } else {
+        if (c >> 8 & 0xff) {
+            if (n_failures >= n_injected) fail("BIOS read failed with %02x, no card error left", c >> 8 & 0xff);
+            n_failures++;
+            return;
+        }
+        if (!(c & 4)) fail("BIOS read without data: control %08x", c);
+        n_bios_reads++;
+    }
+    op.active = true;
+    bios = op;
+}
+
+static void bios_step() {
+    unsigned total = bios.n * 128;
+    for (unsigned chunk = 1 + rnd(96); chunk > 0 && bios.word < total; chunk--, bios.word++) {
+        uint32_t sector = base[bios.slot] + bios.lba + bios.word / 128;
+        if (bios.write)
+            bus(SD, DATA, 0xf, true, bios.data[bios.word]);
+        else {
+            uint32_t got = bus(SD, DATA, 0xf, false), want = expected_word(sector, bios.word % 128);
+            if (got != want) {
+                fail("BIOS read slot %d sector %u word %u: %08x, expected %08x", bios.slot, bios.lba + bios.word / 128,
+                     bios.word % 128, got, want);
+                bios.active = false;
+                return;
+            }
+        }
+        n_words++;
+    }
+    if (bios.word < total) return;
+    if (bios.write) {
+        expect(base[bios.slot] + bios.lba, bios.data.data());
+        recent_write = {bios.slot, bios.lba, 1};
+        uint32_t c = bios_settle();
+        if (c >> 8 & 0xff) fail("BIOS write failed: control %08x", c);
+    } else if (bios_control() & 4)
+        fail("BIOS read has data left");
+    bios.active = false;
+}
+
+static void ide_command(uint32_t lba, uint32_t n, uint8_t cmd) {
+    bus(IDE, 0, 0xc, true, (n & 0xff) << 16 | (lba & 0xff) << 24);
+    bus(IDE, 1, 0xf, true, (lba >> 8 & 0xffff) | (0xe0 | (lba >> 24 & 0xf)) << 16 | (uint32_t)cmd << 24);
+}
+
+static void ide_issue(IdeOp op);
+static void ide_start() {
+    IdeOp op;
+    op.write = chance(35);
+    op.n = chance(40) ? 1 + rnd(4) : chance(70) ? 1 + rnd(40) : 1 + rnd(256);
+    for (int tries = 0;; tries++) {
+        op.lba = pick_lba(0, op.n);
+        // Over what the BIOS cached, or re-reading what the drive holds or
+        // what was just written.
+        if (op.write && recent_bios_read.slot == 0 && chance(40)) {
+            op.lba = inside(recent_bios_read, 1, 0, 0);
+            op.n = 1 + rnd(4);
+        } else if (!op.write && chance(30)) {
+            op.lba = inside(recent_ide_read, 1, 8, 0);
+            op.n = 1 + rnd(16);
+        } else if (!op.write && recent_write.slot == 0 && chance(30)) {
+            op.lba = inside(recent_write, 1, 0, 0);
+            op.n = 1 + rnd(8);
+        }
+        if (op.lba > count[0] - op.n) op.lba = count[0] - op.n;
+        if (!clashes_bios(op.lba, op.n)) break;
+        if (tries > 50) return;
+    }
+    ide_issue(op);
+}
+
+static void ide_issue(IdeOp op) {
+    if (op.write) recent_write = {0, op.lba, op.n};
+    else recent_ide_read = {0, op.lba, op.n};
+    if (ide_status() != 0x50 && !(ide_status() & 1)) fail("drive status %02x between commands", ide_status());
+    ide_command(op.lba, op.n, op.write ? 0x30 : 0x20);
+    op.active = true;
+    (op.write ? n_ide_writes : n_ide_reads)++;
+    ide = op;
+}
+
+// The drive raised an error: fine once per injected card error.
+static void ide_error(uint8_t s) {
+    uint8_t e = bus(IDE, 0, 2, false) >> 8;
+    if (ide.write || e != 0x40 || n_failures >= n_injected)
+        fail("IDE %s at %u: status %02x error %02x", ide.write ? "write" : "read", ide.lba + ide.sector, s, e);
+    n_failures++;
+    bus(IDE, 1, 8, false);
+    ide.active = false;
+}
+
+static void ide_step() {
+    if (ide.word == 0) {
+        uint8_t s = ide_settle();
+        if (s & 1) return ide_error(s);
+        if (s != 0x58) {
+            fail("IDE sector %u of %u: status %02x", ide.sector, ide.n, s);
+            ide.active = false;
+            return;
+        }
+        if (ide.write) {
+            ide.data.clear();
+            for (int w = 0; w < 128; w++) ide.data.push_back((uint32_t)rng());
+        }
+    }
+    uint32_t sector = base[0] + ide.lba + ide.sector;
+    for (unsigned chunk = 1 + rnd(96); chunk > 0 && ide.word < 128; chunk--, ide.word++) {
+        if (ide.write)
+            bus(IDE, 0, 0xf, true, ide.data[ide.word]);
+        else {
+            uint32_t got = bus(IDE, 0, 0xf, false), want = expected_word(sector, ide.word);
+            if (got != want) {
+                fail("IDE read sector %u word %u: %08x, expected %08x", ide.lba + ide.sector, ide.word, got, want);
+                ide.active = false;
+                return;
+            }
+        }
+        n_words++;
+    }
+    if (ide.word < 128) return;
+    if (ide.write) expect(sector, ide.data.data());
+    ide.word = 0;
+    if (++ide.sector < ide.n) return;
+    uint8_t s = ide_settle();
+    if (s & 1) return ide_error(s);
+    if (s != 0x50) fail("IDE command end: status %02x", s);
+    bus(IDE, 1, 8, false);
+    ide.active = false;
+}
+
+// Each side's cache against the other side's writes, in the order the
+// random mix rarely lines up: the BIOS caches sectors, the drive writes one,
+// the BIOS reads it again; the drive reads (and reads ahead), the BIOS writes
+// into that, the drive reads again.
+static void run_bios(bool write, int slot, uint32_t lba, uint32_t n) {
+    BiosOp op;
+    op.write = write;
+    op.slot = slot;
+    op.lba = lba;
+    op.n = n;
+    bios_issue(op);
+    while (bios.active) bios_step();
+}
+static void run_ide(bool write, uint32_t lba, uint32_t n) {
+    IdeOp op;
+    op.write = write;
+    op.lba = lba;
+    op.n = n;
+    ide_issue(op);
+    while (ide.active) ide_step();
+}
+static long n_directed;
+static void directed() {
+    n_directed++;
+    uint32_t lba = rnd(count[0] - 64);
+    if (chance(50)) {
+        run_bios(false, 0, lba, 8 + rnd(25));
+        uint32_t x = lba + rnd(8);
+        run_ide(true, x, 1);
+        for (int i = rnd(2000); i > 0; i--) tick();
+        run_bios(false, 0, x, 1);
+    } else {
+        run_ide(false, lba, 8 + rnd(25));
+        for (int i = rnd(3000); i > 0; i--) tick();
+        uint32_t x = lba + rnd(recent_ide_read.n + 8);
+        run_bios(true, 0, x, 1);
+        run_ide(false, x - rnd(std::min<uint32_t>(x, 4)), 1 + rnd(8));
+    }
+}
+
+static void mount(int slot, uint32_t lba, uint32_t n) {
+    bios_settle();
+    bus(SD, LBA, 0xf, true, lba);
+    bus(SD, COUNT, 0xf, true, n);
+    bus(SD, CONTROL, 0xf, true, 3 | slot << 3);
+    uint32_t c = bios_settle();
+    if ((c >> 8 & 0xff) || !(c & 0x10)) fail("mount slot %d: control %08x", slot, c);
+    base[slot] = lba;
+    count[slot] = n;
+}
+
+int main(int argc, char **argv) {
+    uint64_t seed = argc > 1 ? std::strtoull(argv[1], nullptr, 0) : 1;
+    long steps = argc > 2 ? std::strtol(argv[2], nullptr, 0) : 4000;
+    rng.seed(seed);
+    fail_percent = seed % 2 ? 2 : 0;
+    t = new Vsd_ide_tb;
+    t->reset = 1;
+    for (int i = 0; i < 4; i++) tick();
+    t->reset = 0;
+    for (int i = 0; i < 4; i++) tick();
+
+    mount(1, 1000 + rnd(1000), 2880);
+    mount(0, base[1] + 2880 + rnd(5000), 1008 * (40 + rnd(10)) + rnd(500));
+    // The drive reads as absent (7Fh) until it has sized the image.
+    for (long n = 0; ide_status() == 0x7f; n++)
+        if (n > 100000) {
+            fail("the drive stays absent");
+            return 1;
+        }
+    ide_settle();
+    // The drive's IDENTIFY sees the mounted image.
+    ide_command(0, 1, 0xec);
+    if (ide_settle() != 0x58) fail("IDENTIFY status %02x", ide_status());
+    uint32_t identify[128];
+    for (int w = 0; w < 128; w++) identify[w] = bus(IDE, 0, 0xf, false);
+    if ((identify[0] >> 16) != count[0] / 1008) fail("IDENTIFY cylinders %u", identify[0] >> 16);
+
+    for (long step = 0; step < steps; step++) {
+        if (step % 100 == 99) {
+            while (bios.active) bios_step();
+            while (ide.active) ide_step();
+            directed();
+        }
+        if (!bios.active && chance(30)) bios_start();
+        if (!ide.active && chance(40)) ide_start();
+        if (bios.active && (!ide.active || chance(40))) bios_step();
+        else if (ide.active) ide_step();
+        else for (int i = rnd(200); i > 0; i--) tick();
+    }
+    while (bios.active) bios_step();
+    while (ide.active) ide_step();
+    for (int n = 0; n < 5000; n++) tick();
+    for (auto &[sector, data] : expected)
+        for (int w = 0; w < 128; w++)
+            if (card_word(sector, w) != data[w]) {
+                fail("card sector %u word %d: %08x, written %08x", sector, w, card_word(sector, w), data[w]);
+                break;
+            }
+    for (auto &[sector, data] : written)
+        if (!expected.count(sector)) fail("card sector %u written behind the bench's back", sector);
+
+    std::printf("%s seed %llu: %ld steps, BIOS %ld reads %ld writes, IDE %ld reads %ld writes, %ld words, "
+                "%ld directed, %ld card transfers, %ld/%ld card errors seen, %llu clocks, %d errors\n",
+                errors ? "FAILED" : "PASSED", (unsigned long long)seed, steps, n_bios_reads, n_bios_writes,
+                n_ide_reads, n_ide_writes, n_words, n_directed, n_transfers, n_failures, n_injected, (unsigned long long)now,
+                errors);
+    delete t;
+    return errors != 0;
+}

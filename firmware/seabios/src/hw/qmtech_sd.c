@@ -1,4 +1,6 @@
 // FAT32 discovery and BIOS disk I/O for the QMTECH Wishbone SD controller.
+// HDD.IMG is mounted here and served by the board's IDE drive (see ata.c);
+// FDD.IMG is a BIOS drive of its own.
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "block.h"
@@ -208,6 +210,14 @@ qmtech_register_image(struct qmtech_fat *fat, u32 root, const char *name,
         printf("%s: %s\n", label, error);
         return;
     }
+    if (slot != SD_FLOPPY) {
+        // The IDE drive takes whole 16-head, 63-sector cylinders.
+        if (sectors < 16 * 63)
+            printf("%s: too small for the IDE drive (%u sectors)\n", label, sectors);
+        else
+            printf("Mounted %s (%u sectors) as the IDE primary master\n", label, sectors);
+        return;
+    }
     struct drive_s *drive = malloc_fseg(sizeof(*drive));
     if (!drive) {
         warn_noalloc();
@@ -218,20 +228,10 @@ qmtech_register_image(struct qmtech_fat *fat, u32 root, const char *name,
     drive->blksize = DISK_SECTOR_SIZE;
     drive->sectors = sectors;
     drive->cntl_id = slot;
-    if (slot == SD_FLOPPY) {
-        drive->floppy_type = 4;
-        drive->lchs = (struct chs_s){.head = 2, .cylinder = 80, .sector = 18};
-    } else if (sectors < 16 * 63) {
-        // The normal SeaBIOS LBA translation would give zero cylinders.
-        drive->lchs.head = 1;
-        drive->lchs.sector = sectors < 63 ? sectors : 63;
-        drive->lchs.cylinder = sectors / drive->lchs.sector;
-    }
+    drive->floppy_type = 4;
+    drive->lchs = (struct chs_s){.head = 2, .cylinder = 80, .sector = 18};
     printf("Mounted %s (%u sectors)\n", label, sectors);
-    if (slot == SD_FLOPPY)
-        boot_add_floppy(drive, label, 101);
-    else
-        boot_add_hd(drive, label, 100);
+    boot_add_floppy(drive, label, 101);
 }
 
 void
