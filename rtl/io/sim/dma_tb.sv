@@ -56,6 +56,7 @@ module dma_tb (
         .com_rdata('1), .pic_rdata('1), .pit_rdata('1), .rtc_rdata('1), .kbd_rdata('1), .sd_rdata('1),
         .perf_rdata('1), .vga_rdata('1), .dma_rdata, .mixer_rdata('1), .opl_rdata('1), .dsp_rdata('1),
         .mpu_rdata('1), .sc55_rdata('1), .sbcfg_rdata('1),
+        .pico_cyc(), .pico_ack(1'b0), .pico_rdata('1),
         .vga_underrun(1'b0), .vga_frame_visible(1'b0), .vga_stall(1'b0), .led_brightness('{8'h00, 8'h00}),
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );

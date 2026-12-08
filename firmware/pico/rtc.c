@@ -50,7 +50,7 @@ int rtc_read(struct rtc_snapshot *snapshot)
     if (registers[RX8130_FLAGS - RX8130_SECONDS] & RX8130_VLF)
         return PICO_ERROR_INVALID_STATE;
 
-    // The RTC tracks weekday independently of the calendar date.
+    unsigned weekday = registers[3] & 0x7f;
     *snapshot = (struct rtc_snapshot) {
         .year = 2000 + from_bcd(registers[6]),
         .month = from_bcd(registers[5] & 0x1f),
@@ -58,6 +58,7 @@ int rtc_read(struct rtc_snapshot *snapshot)
         .hour = from_bcd(registers[2] & 0x3f),
         .minute = from_bcd(registers[1] & 0x7f),
         .second = from_bcd(registers[0] & 0x7f),
+        .weekday = weekday ? __builtin_ctz(weekday) + 1 : 1,
     };
     return PICO_OK;
 }
@@ -92,9 +93,11 @@ int rtc_set(const struct rtc_snapshot *snapshot)
     unsigned days = 365 * year + (year + 3) / 4 + snapshot->day - 1;
     for (unsigned i = 0; i < month; ++i)
         days += month_days[i] + (i == 1 && leap);
+    unsigned weekday = snapshot->weekday >= 1 && snapshot->weekday <= 7 ?
+                       snapshot->weekday - 1u : (days + 6) % 7;
     const uint8_t calendar[] = {
         RX8130_SECONDS, to_bcd(snapshot->second), to_bcd(snapshot->minute),
-        to_bcd(snapshot->hour), 1u << ((days + 6) % 7), to_bcd(snapshot->day),
+        to_bcd(snapshot->hour), 1u << weekday, to_bcd(snapshot->day),
         to_bcd(snapshot->month), to_bcd(year),
     };
 

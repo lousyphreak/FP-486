@@ -19,6 +19,8 @@ module qmtech_486 #(
     input  wire        clk50,
     output wire [2:0]  hdmi_p, hdmi_n,
     output wire        hdmi_clk_p, hdmi_clk_n,
+    output wire        pico_sck, pico_cs_n,
+    inout  wire [3:0]  pico_data,
     output wire        sd_clk,
     inout  wire        sd_cmd, sd_dat0,
     output wire [1:0]  led_n,
@@ -51,7 +53,7 @@ module qmtech_486 #(
     localparam bit POST_MEMORY_WRITES = RAM_COMBINE_WRITES && !CPU_HALF_SHIFT && !REGISTER_CPU_INPUTS &&
                                         (WRITE_PHASE == 0 || WRITE_PHASE >= REPLY_PHASE);
 
-    wire wb_clk, ddr_clk, ref_clk, clock_ready, kbd_restart, shadow_busy;
+    wire wb_clk, ddr_clk, ref_clk, clock_ready, kbd_restart, shadow_busy, pico_boot_wait;
     wire latch_cpu_inputs, sample_address, sample_write, launch_reply, complete_reply;
     qmtech_clocks #(
         .WB_HZ(WB_HZ), .CPU_DIV(CPU_DIV), .MMCM_INPUT_DIV(MMCM_INPUT_DIV),
@@ -60,7 +62,8 @@ module qmtech_486 #(
         .CPU_HALF_SHIFT(CPU_HALF_SHIFT),
         .WRITE_PHASE(WRITE_PHASE), .REPLY_PHASE(REPLY_PHASE)
     ) clocks (
-        .clk50, .restart_cpu(kbd_restart), .hold_reset(shadow_busy), .wb_clk, .ddr_clk, .ref_clk, .clock_ready, .cpu_clk, .cpu_reset,
+        .clk50, .restart_cpu(kbd_restart), .hold_reset(shadow_busy || pico_boot_wait),
+        .wb_clk, .ddr_clk, .ref_clk, .clock_ready, .cpu_clk, .cpu_reset,
         .latch_cpu_inputs, .sample_address, .sample_write, .launch_reply, .complete_reply
     );
 
@@ -273,7 +276,9 @@ module qmtech_486 #(
     wire [7:0] dsp_midi_data, mpu_midi_data, midi_byte;
     wire sc55_io_cyc, sc55_io_ack;
     wire [31:0] sc55_io_rdata;
-    wire kbd_cyc, kbd_ack, kbd_irq, fast_a20_port;
+    wire kbd_cyc, kbd_ack, kbd_irq, aux_irq, fast_a20_port;
+    wire pico_cyc, pico_ack;
+    wire [31:0] pico_rdata;
     wire sd_cyc, sd_ack;
     wire perf_cyc, perf_ack;
     wire [1:0] led_cyc, led_ack;
@@ -298,6 +303,7 @@ module qmtech_486 #(
         .mpu_cyc, .mpu_ack, .mpu_rdata,
         .sc55_cyc(sc55_io_cyc), .sc55_ack(sc55_io_ack), .sc55_rdata(sc55_io_rdata),
         .sbcfg_cyc, .sbcfg_ack, .sbcfg_rdata,
+        .pico_cyc, .pico_ack, .pico_rdata,
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );
 
@@ -446,26 +452,43 @@ module qmtech_486 #(
         .addr(io_addr[4:2]), .sel(io_sel), .wdata(io_wdata), .ack(sd_ack), .rdata(sd_rdata),
         .sd_clk, .sd_cmd, .sd_dat0
     );
+    wire uart_tx_valid, uart_tx_ready, uart_rx_valid, uart_rx_ready;
+    wire [7:0] uart_tx_data, uart_rx_data;
+    wire [1:0] ps2_enabled, ps2_tx_valid, ps2_tx_done, ps2_tx_failed, ps2_rx_valid, ps2_rx_ready;
+    wire [7:0] ps2_tx_data, ps2_rx_data [0:1];
+    wire rtc_seed, rtc_write, rtc_set;
+    wire [63:0] rtc_current, rtc_calendar;
+    pico_peripherals #(.WB_HZ(WB_HZ)) pico (
+        .clk(wb_clk), .reset(!clock_ready), .ref_clk, .pico_sck, .pico_cs_n, .pico_data,
+        .boot_wait(pico_boot_wait), .uart_tx_valid, .uart_tx_ready, .uart_tx_data,
+        .uart_rx_valid, .uart_rx_ready, .uart_rx_data,
+        .ps2_enabled, .ps2_tx_valid, .ps2_tx_done, .ps2_tx_failed, .ps2_tx_data,
+        .ps2_rx_valid, .ps2_rx_ready, .ps2_rx_data, .rtc_write, .rtc_set, .rtc_current, .rtc_seed, .rtc_calendar,
+        .io_cyc(pico_cyc), .io_stb, .io_we, .io_data_port(io_addr[2]),
+        .io_sel, .io_wdata, .io_ack(pico_ack), .io_rdata(pico_rdata)
+    );
     uart16550 #(.WB_HZ(WB_HZ)) com1 (
         .clk(wb_clk), .reset(cpu_reset), .cyc(com_cyc), .stb(io_stb), .we(io_we),
         .addr_high(io_addr[2]), .baud_port(com_baud_port), .sel(io_sel),
         .wdata(io_wdata), .ack(com_ack), .rdata(com_rdata),
-        .rx(1'b1), .tx(), .irq(com_irq)
+        .link_rx_valid(uart_rx_valid), .link_rx_ready(uart_rx_ready), .link_rx_data(uart_rx_data),
+        .link_tx_valid(uart_tx_valid), .link_tx_ready(uart_tx_ready), .link_tx_data(uart_tx_data), .irq(com_irq)
     );
     dual_pic interrupt_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),
-        .irq_inputs({5'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], 1'b0, sb_irq[5], com_irq, 2'b0,
+        .irq_inputs({3'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], 1'b0, sb_irq[5], com_irq, 2'b0,
                      kbd_irq, pit_irq}),
         .inta_start, .inta_second, .irq(irq_pending), .irq_vector
     );
 
-    i8042 #(.WB_HZ(WB_HZ)) keyboard (
+    i8042 keyboard (
         .clk(wb_clk), .reset(cpu_reset), .cyc(kbd_cyc), .stb(io_stb), .we(io_we),
         .command_port(io_addr[2]), .fast_a20_port,
         .wdata(fast_a20_port ? io_wdata[23:16] : io_wdata[7:0]), .ack(kbd_ack), .rdata(kbd_rdata),
-        .ps2_clock(1'b1), .ps2_data(1'b1), .clock_low(), .data_low(),
-        .irq(kbd_irq), .pin_update, .a20_enabled, .restart(kbd_restart)
+        .ps2_enabled, .ps2_tx_valid, .ps2_tx_done, .ps2_tx_failed, .ps2_tx_data,
+        .ps2_rx_valid, .ps2_rx_ready, .ps2_rx_data,
+        .irq(kbd_irq), .aux_irq, .pin_update, .a20_enabled, .restart(kbd_restart)
     );
     pit8254 #(.WB_HZ(WB_HZ)) timer (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pit_cyc), .stb(io_stb), .we(io_we),
@@ -474,7 +497,9 @@ module qmtech_486 #(
     );
     pc_rtc #(.WB_HZ(WB_HZ)) real_time_clock (
         .clk(wb_clk), .reset(cpu_reset), .cyc(rtc_cyc), .stb(io_stb), .we(io_we),
-        .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(rtc_ack), .rdata(rtc_rdata), .irq(rtc_irq)
+        .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(rtc_ack), .rdata(rtc_rdata), .irq(rtc_irq),
+        .seed_valid(rtc_seed), .seed_calendar(rtc_calendar), .calendar_write(rtc_write),
+        .calendar_set(rtc_set), .current_calendar(rtc_current)
     );
     isa_dma #(.WB_HZ(WB_HZ)) dma_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(dma_cyc), .stb(io_stb), .we(io_we),

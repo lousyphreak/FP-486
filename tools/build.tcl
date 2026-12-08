@@ -13,10 +13,13 @@ foreach file {ddr3_top.v ddr3_controller.v ddr3_phy.v} {
 read_xdc [file join $project_dir constraints pins.xdc]
 read_xdc [file join $project_dir constraints ddr3_pins.xdc]
 read_xdc [file join $project_dir constraints hdmi_pins_pico.xdc]
+read_xdc [file join $project_dir constraints pico_link.xdc]
 
 set_param general.maxThreads 1
 synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic $clock_generics
 reset_param general.maxThreads
+set_false_path -from [get_ports {pico_data[*]}]
+set_false_path -to [get_ports {pico_sck pico_cs_n pico_data[*]}]
 set cpu_clock_source [get_pins clocks/cpu_clock_out/C]
 create_generated_clock -name cpu_bus -source $cpu_clock_source -edges $cpu_edges [get_ports cpu_clk]
 source [file join $project_dir constraints cpu_timing.tcl]

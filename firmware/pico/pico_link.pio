@@ -1,0 +1,23 @@
+; GP4 is SCK. The FPGA supplies a long first pulse to acknowledge READY.
+; Bursts then use a fixed 10 ns high pulse, so the two-instruction loops
+; cannot see the same high pulse twice at the Pico's 120 MHz PIO clock.
+.program pico_link_rx
+    set pins, 0
+    set pindirs, 1
+    wait 1 gpio 4
+    set pindirs, 0
+    wait 0 gpio 4
+.wrap_target
+    wait 1 gpio 4
+    in pins, 4
+.wrap
+
+.program pico_link_tx
+    set pins, 0
+    set pindirs, 15
+    wait 1 gpio 4
+    wait 0 gpio 4
+.wrap_target
+    wait 1 gpio 4
+    out pins, 4
+.wrap

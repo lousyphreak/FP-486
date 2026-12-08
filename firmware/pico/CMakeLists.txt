@@ -19,6 +19,8 @@ add_executable(fp486
     cpu_reset.c
     hdmi.c
     main.c
+    pico_link.c
+    pico_mailbox.c
     ps2.c
     rtc.c
     serial.c
@@ -30,6 +32,7 @@ add_executable(fp486
     "${DIRTYJTAG_DIR}/pio_jtag.c"
 )
 pico_generate_pio_header(fp486 "${DIRTYJTAG_DIR}/jtag.pio")
+pico_generate_pio_header(fp486 "${CMAKE_CURRENT_LIST_DIR}/pico_link.pio")
 target_include_directories(fp486 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} "${DIRTYJTAG_DIR}")
 target_link_libraries(fp486 PRIVATE
     pico_stdlib

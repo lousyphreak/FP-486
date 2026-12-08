@@ -71,7 +71,7 @@ Both AT DMA controllers are present: channels 0–3 at 00h–0Fh and 4–7 at C0
 
 The BIOS and VGA BIOS images are stored in block RAM in the bitstream. Every full CPU reset, at power-on and from the keyboard controller, copies them into DDR3 at F0000 and C0000 and holds the CPU in reset until the copy is done. The copy takes about 1.5 ms of the 10 ms reset. The 486 and the RAM cache then treat both ranges as ordinary write-back memory, so SeaBIOS can update its variables there. ISA DMA reaches them like other memory. The reset vector region at FFFF0000 maps to F0000 but is not cached by the 486. A pulse on SRESET from the Pico does not copy.
 
-The [Pico–FPGA link design](docs/pico-link.md) records the planned wiring, packet framing, and peripheral interfaces. The FPGA's COM1 and keyboard controller are awaiting that link.
+The [Pico–FPGA link](docs/pico-link.md) routes COM1, keyboard, mouse, RTC, HDMI DDC, and soft reset at 50 MHz. See the [hardware acceptance steps](docs/pico-link.md#hardware-acceptance) for programming and verification.
 
 ## Pico USB bring-up
 

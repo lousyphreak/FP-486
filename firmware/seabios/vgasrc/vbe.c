@@ -501,6 +501,34 @@ vbe_104f15(struct bregs *regs)
 {
     int offset;
 
+    if (CONFIG_QMTECH_486) {
+        u8 status = inb(0x558);
+        if ((status & 3) != 3)
+            goto err;
+        if (regs->bl == 0x00) {
+            regs->bx = 0x0102;
+        } else if (regs->bl == 0x01 && regs->dx < 256) {
+            if (status & 4)
+                goto err;
+            outb(regs->dx, 0x558);
+            // HDMI DDC is serviced by the Pico. Bound the poll even when
+            // the caller disabled interrupts.
+            u32 polls = 2000000;
+            do {
+                status = inb(0x558);
+            } while ((status & 4) && --polls);
+            if ((status & 0x0f) != 0x0b)
+                goto err;
+            u8 *dest = (void *)(regs->di + 0);
+            for (int i = 0; i < 128; i++)
+                SET_FARVAR(regs->es, dest[i], inb(0x55c));
+        } else {
+            goto err;
+        }
+        regs->ax = 0x004f;
+        return;
+    }
+
     switch (regs->bl) {
     case 0x00:
         if (GET_GLOBAL(VBE_edid[0]) != 0x00 ||

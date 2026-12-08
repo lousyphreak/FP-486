@@ -6,7 +6,7 @@
 struct rtc_snapshot {
     uint16_t year;
     uint8_t month, day;
-    uint8_t hour, minute, second;
+    uint8_t hour, minute, second, weekday;
 };
 
 void rtc_init(void);

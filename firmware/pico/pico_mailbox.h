@@ -1,0 +1,29 @@
+#ifndef FP486_PICO_MAILBOX_H
+#define FP486_PICO_MAILBOX_H
+
+#include <stdint.h>
+
+enum {
+    MAILBOX_BYTES = 224,
+    MB_FLAGS = 4,
+    MB_UART_COUNT = 5,
+    MB_UART_CREDIT = 6,
+    MB_KBD_TOKEN = 7,
+    MB_KBD_BYTE = 8,
+    MB_AUX_TOKEN = 9,
+    MB_AUX_BYTE = 10,
+    MB_RTC_TOKEN = 11,
+    MB_RTC = 12,
+    MB_EDID_TOKEN = 20,
+    MB_EDID_BLOCK = 21,
+    MB_RESET_TOKEN = 22,
+    MB_UART = 24,
+    MB_UART_BYTES = 64,
+    MB_EDID = 88,
+};
+
+void pico_mailbox_reset(void);
+void pico_mailbox_rtc_changed(void);
+void pico_mailbox_reply(const uint8_t *request, uint8_t *reply);
+
+#endif

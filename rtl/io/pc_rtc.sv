@@ -6,7 +6,11 @@ module pc_rtc #(
     input  wire [15:0] wdata,
     output logic       ack,
     output logic [31:0] rdata,
-    output wire        irq
+    output wire        irq,
+    input  wire        seed_valid,
+    input  wire [63:0] seed_calendar,
+    output wire        calendar_write, calendar_set,
+    output wire [63:0] current_calendar
 );
     localparam int PHASE_BITS = $clog2(WB_HZ);
     localparam logic [PHASE_BITS:0] PERIOD = (PHASE_BITS+1)'(WB_HZ);
@@ -85,6 +89,11 @@ module pc_rtc #(
     wire [7:0] value = wdata[15:8];
     wire [6:0] decoded = decode(value, binary);
     wire [6:0] decoded_hour = decode({1'b0, value[6:0]}, binary);
+    assign calendar_set = status_b[7];
+    assign calendar_write = data_write && (index inside {7'h00,7'h02,7'h04,7'h06,7'h07,7'h08,7'h09,7'h32} ||
+                                            (index == 7'h0b && status_b[7] && !value[7]));
+    assign current_calendar = {1'b0,century, 1'b0,year, 1'b0,month, 1'b0,day,
+                               1'b0,weekday, 1'b0,hours, 1'b0,minutes, 1'b0,seconds};
 
     always_ff @(posedge clk) begin
         if (second_tick) begin
@@ -126,6 +135,16 @@ module pc_rtc #(
                 7'h0a, 7'h0b, 7'h0c, 7'h0d: ;
                 default: cmos_ram[index] <= value;
             endcase
+        end
+        if (seed_valid) begin
+            seconds <= seed_calendar[6:0];
+            minutes <= seed_calendar[14:8];
+            hours <= seed_calendar[22:16];
+            weekday <= seed_calendar[30:24];
+            day <= seed_calendar[38:32];
+            month <= seed_calendar[46:40];
+            year <= seed_calendar[54:48];
+            century <= seed_calendar[62:56];
         end
     end
 

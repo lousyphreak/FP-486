@@ -9,6 +9,8 @@
 #include "tusb.h"
 #include "cpu_reset.h"
 #include "hdmi.h"
+#include "pico_link.h"
+#include "pico_mailbox.h"
 #include "ps2.h"
 #include "rtc.h"
 #include "serial.h"
@@ -18,6 +20,7 @@
 
 static void poll_peripherals(void)
 {
+    pico_link_poll();
     ps2_poll();
     tuh_task_ext(0, false);
     usb_hid_ps2_poll();
@@ -32,7 +35,7 @@ static bool read_line(char *line, size_t capacity, bool echo)
 
     while (stdio_usb_connected()) {
         poll_peripherals();
-        int ch = getchar_timeout_us(1000);
+        int ch = getchar_timeout_us(pico_link_active() ? 0 : 1000);
         if (ch < 0)
             continue;
 
@@ -255,14 +258,18 @@ static void set_rtc_from_console(const char *args)
         puts("Usage: rtc set YYYY-MM-DD HH:MM:SS");
         return;
     }
-    const struct rtc_snapshot snapshot = {year, month, day, hour, minute, second};
+    const struct rtc_snapshot snapshot = {
+        .year = year, .month = month, .day = day, .hour = hour, .minute = minute, .second = second,
+    };
     int result = rtc_set(&snapshot);
     if (result == PICO_ERROR_INVALID_ARG)
         puts("Invalid RTC date or time. Use a year from 2000 to 2099.");
     else if (result)
         puts("RTC I2C write failed.");
-    else
+    else {
+        pico_mailbox_rtc_changed();
         print_rtc();
+    }
 }
 
 static void print_serial_status(unsigned port)
@@ -389,6 +396,10 @@ static bool wait_ps2_command_ack(enum ps2_device device)
 
 static void run_ps2_command(char *args)
 {
+    if (pico_link_online()) {
+        puts("PS/2 is routed to the PC.");
+        return;
+    }
     char *name = strtok(args, " ");
     char *command = strtok(NULL, " ");
     char *parameter = strtok(NULL, " ");
@@ -434,6 +445,7 @@ static void run_command(char *command)
              "rtc [set YYYY-MM-DD HH:MM:SS]  Read or set the carrier RTC\n"
              "serial [port [loop|data]]  Guest serial status and loopback\n"
              "hdmi [edid block]  Show hot-plug status or read EDID\n"
+             "link [frames|stop]  Pico–FPGA link bring-up\n"
              "sreset      Pulse the 486 soft-reset pin\n"
              "ps2 <kbd|mouse> [byte [parameter]]  Read data or send hex bytes");
     else if (!strcmp(command, "usb"))
@@ -448,6 +460,8 @@ static void run_command(char *command)
         run_serial_command(command + (command[6] ? 7 : 6));
     else if (!strcmp(command, "hdmi") || !strncmp(command, "hdmi ", 5))
         run_hdmi_command(command + (command[4] ? 5 : 4));
+    else if (!strcmp(command, "link") || !strncmp(command, "link ", 5))
+        pico_link_command(command + (command[4] ? 5 : 4));
     else if (!strcmp(command, "sreset")) {
         cpu_reset_pulse();
         puts("SRESET pulse complete.");
@@ -474,6 +488,7 @@ int main(void)
     set_sys_clock_khz(120000, true);
     fp486_jtag_init();
     fp486_usb_host_init();
+    pico_link_init();
     ps2_init();
     rtc_init();
     hdmi_init();
@@ -484,7 +499,8 @@ int main(void)
     while (true) {
         while (!stdio_usb_connected()) {
             poll_peripherals();
-            sleep_ms(1);
+            if (!pico_link_active())
+                sleep_ms(1);
         }
 
         puts("FP-486 Pico console. Type help.");

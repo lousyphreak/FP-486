@@ -1,20 +1,21 @@
-module i8042 #(
-    parameter int WB_HZ = 100_000_000
-) (
+module i8042 (
     input  wire        clk, reset, cyc, stb, we, command_port, fast_a20_port, pin_update,
     input  wire [7:0]  wdata,
     output logic       ack,
     output logic [31:0] rdata,
-    input  wire        ps2_clock, ps2_data,
-    output wire        clock_low, data_low, irq,
+    input  wire [1:0]  ps2_rx_valid, ps2_tx_done, ps2_tx_failed,
+    input  wire [7:0]  ps2_rx_data [0:1],
+    output wire [1:0]  ps2_rx_ready, ps2_tx_valid, ps2_enabled,
+    output wire [7:0]  ps2_tx_data,
+    output wire        irq, aux_irq,
     output logic       a20_enabled,
     output logic       restart
 );
-    typedef enum logic [2:0] {KEYBOARD, CONFIG, OUTPUT_PORT, INSERT, AUXILIARY} data_target_t;
+    typedef enum logic [2:0] {KEYBOARD, CONFIG, OUTPUT_PORT, INSERT, AUXILIARY, INSERT_AUX} data_target_t;
     data_target_t target;
     logic [7:0] config_byte, input_byte, output_byte;
     logic input_full, output_full, input_command, break_pending;
-    logic parity_error, timeout_error;
+    logic output_aux, timeout_error;
     typedef enum logic [1:0] {NORMAL_STATUS, INPUT_LOW, INPUT_HIGH} status_mode_t;
     status_mode_t status_mode;
     localparam logic [7:0] INPUT_PORT = 8'hbf;
@@ -40,22 +41,9 @@ module i8042 #(
         8'h57, 8'h4e, 8'h51, 8'h4a, 8'h37, 8'h49, 8'h46, 8'h54
     };
 
-    localparam int LINE_TICKS = WB_HZ / 50_000;
-    logic [$clog2(LINE_TICKS+1)-1:0] test_ticks;
-    logic [1:0] test_phase;
-    wire testing = test_ticks != 0;
-    wire line_settled = test_ticks == 1;
-    wire clock_in, data_in, rx_valid, rx_parity, rx_timeout, tx_done, tx_failed;
-    wire link_clock_low, link_data_low;
-    wire [7:0] line_error = test_phase == 0 && !clock_in ? 8'h01 :
-                            test_phase == 1 && clock_in ? 8'h02 :
-                            (test_phase == 0 || test_phase == 3) && !data_in ? 8'h03 :
-                            test_phase == 2 && data_in ? 8'h04 : 8'h00;
-    wire test_done = line_settled && (test_phase == 3 || line_error != 0);
-    // Sample idle, pull clock low, pull both low, then release data before clock.
-    assign clock_low = link_clock_low || (testing && test_phase != 0);
-    assign data_low = link_data_low || (testing && test_phase == 2);
-    wire [7:0] rx_byte;
+    assign ps2_enabled = ~config_byte[5:4];
+    wire aux_receive = !(ps2_rx_valid[0] && ps2_enabled[0]) && ps2_enabled[1];
+    wire [7:0] rx_byte = ps2_rx_data[aux_receive];
     wire [7:0] translated = rx_byte < 8'h80 ? SET1[rx_byte[6:0]] :
                             rx_byte == 8'h83 ? 8'h41 : rx_byte == 8'h84 ? 8'h54 : rx_byte;
     wire access = !reset && cyc && stb;
@@ -64,30 +52,27 @@ module i8042 #(
     wire fast_write = access && we && fast_a20_port;
     wire [3:0] status_high = status_mode == INPUT_LOW ? INPUT_PORT[3:0] :
                              status_mode == INPUT_HIGH ? INPUT_PORT[7:4] :
-                             {parity_error, timeout_error, 1'b0, 1'b1};
+                             {1'b0, timeout_error, output_full && output_aux, 1'b1};
     wire [7:0] status = {status_high, input_command, config_byte[2], input_full, output_full};
-    assign irq = config_byte[0] && output_full;
+    assign irq = config_byte[0] && output_full && !output_aux;
+    assign aux_irq = config_byte[1] && output_full && output_aux;
 
     wire command_replies = input_byte inside {8'h20, 8'ha9, 8'haa, 8'hab, 8'hc0, 8'hd0, 8'he0};
-    wire produces_output = input_command ? command_replies : target == INSERT || target == AUXILIARY ||
-                           (target == KEYBOARD && config_byte[4]);
-    wire device_write = input_full && !input_command && target == KEYBOARD && !config_byte[4];
-    wire execute = input_full && !device_write && !testing && (!produces_output || !output_full);
-    wire rx_ready = !output_full && !testing && !(execute && produces_output) && !(tx_done && tx_failed);
+    wire produces_output = input_command ? command_replies : target == INSERT || target == INSERT_AUX;
+    wire device_write = input_full && !input_command && (target == KEYBOARD || target == AUXILIARY);
+    wire tx_done = device_write && ps2_tx_done[target == AUXILIARY];
+    wire tx_failed = ps2_tx_failed[target == AUXILIARY];
+    wire execute = input_full && !device_write && (!produces_output || !output_full);
+    wire rx_ready = !output_full && !(execute && produces_output) && !(tx_done && tx_failed);
+    assign ps2_rx_ready = rx_ready ? {aux_receive, !aux_receive && ps2_enabled[0]} : 2'b0;
+    assign ps2_tx_valid = device_write && !output_full ? {target == AUXILIARY, target == KEYBOARD} : 2'b0;
+    assign ps2_tx_data = input_byte;
     wire write_output_port = execute && !input_command && target == OUTPUT_PORT;
     wire a20_command = execute && input_command && (input_byte == 8'hdd || input_byte == 8'hdf);
     wire a20_write = fast_write || write_output_port || a20_command;
     wire buffered_a20_write = buffered_write &&
                               (command_port ? (wdata == 8'hdd || wdata == 8'hdf) : target == OUTPUT_PORT);
     logic [1:0] a20_ack_delay;
-
-    ps2_host #(.WB_HZ(WB_HZ)) link (
-        .clk, .reset, .clock_pin(ps2_clock), .data_pin(ps2_data),
-        .clock_low(link_clock_low), .data_low(link_data_low), .test_bus(testing),
-        .clock_in, .data_in, .inhibit(config_byte[4] || output_full || (execute && produces_output)),
-        .tx_valid(device_write && !output_full && !testing), .tx_data(input_byte), .tx_done, .tx_failed,
-        .rx_valid, .rx_ready, .rx_data(rx_byte), .rx_parity, .rx_timeout
-    );
 
     always_ff @(posedge clk) begin
         ack <= (access && !fast_write && !buffered_a20_write) ||
@@ -103,10 +88,8 @@ module i8042 #(
             a20_enabled <= 1'b1;
             a20_ack_delay <= '0;
             break_pending <= 1'b0;
-            parity_error <= 1'b0;
             timeout_error <= 1'b0;
-            test_ticks <= '0;
-            test_phase <= '0;
+            output_aux <= 1'b0;
             status_mode <= NORMAL_STATUS;
         end else begin
             if (access && !we)
@@ -114,101 +97,86 @@ module i8042 #(
                          {24'hffffff, command_port ? status : output_byte};
             if (read_data) begin
                 output_full <= 1'b0;
-                parity_error <= 1'b0;
                 timeout_error <= 1'b0;
             end
             if (buffered_write) begin
                 input_byte <= wdata;
                 input_command <= command_port;
                 input_full <= 1'b1;
+                if (!command_port && target == KEYBOARD)
+                    config_byte[4] <= 1'b0;
             end
 
-            if (rx_valid && rx_ready) begin
-                if (rx_parity || rx_timeout) begin
-                    output_byte <= 8'hff;
-                    output_full <= 1'b1;
-                    parity_error <= rx_parity;
-                    timeout_error <= rx_timeout;
-                    break_pending <= 1'b0;
-                end else if (config_byte[6] && rx_byte == 8'hf0) begin
+            if (|(ps2_rx_valid & ps2_rx_ready)) begin
+                if (!aux_receive && config_byte[6] && rx_byte == 8'hf0) begin
                     break_pending <= 1'b1;
                 end else begin
-                    output_byte <= config_byte[6] && break_pending ? translated | 8'h80 :
-                                   config_byte[6] ? translated : rx_byte;
+                    output_byte <= aux_receive || !config_byte[6] ? rx_byte :
+                                   break_pending ? translated | 8'h80 : translated;
                     output_full <= 1'b1;
-                    if (rx_byte != 8'he0 && rx_byte != 8'he1)
+                    output_aux <= aux_receive;
+                    if (!aux_receive && rx_byte != 8'he0 && rx_byte != 8'he1)
                         break_pending <= 1'b0;
                 end
             end
             if (tx_done) begin
                 input_full <= 1'b0;
+                target <= KEYBOARD;
                 if (tx_failed) begin
                     output_byte <= 8'hff;
                     output_full <= 1'b1;
                     timeout_error <= 1'b1;
+                    output_aux <= target == AUXILIARY;
                 end
             end
-            if (line_settled && !test_done) begin
-                test_phase <= test_phase + 1'b1;
-                test_ticks <= $bits(test_ticks)'(LINE_TICKS);
-            end else if (testing) begin
-                test_ticks <= test_ticks - 1'b1;
-            end
-            if (test_done) begin
-                output_byte <= line_error;
-                output_full <= 1'b1;
-                input_full <= 1'b0;
-            end
-
             if (execute) begin
                 input_full <= 1'b0;
                 target <= KEYBOARD;
                 if (input_command) begin
                     status_mode <= NORMAL_STATUS;
-                    if (produces_output && input_byte != 8'hab)
+                    if (produces_output) begin
                         output_full <= 1'b1;
+                        output_aux <= 1'b0;
+                    end
                     case (input_byte)
                         8'h20: output_byte <= config_byte;
                         8'h60: target <= CONFIG;
-                        8'ha9: output_byte <= 8'h01;  // No auxiliary connector.
+                        8'ha7: config_byte[5] <= 1'b1;
+                        8'ha8: config_byte[5] <= 1'b0;
+                        8'ha9, 8'hab: output_byte <= 8'h00;
                         8'haa: begin
                             config_byte <= 8'h74;
                             break_pending <= 1'b0;
                             output_byte <= 8'h55;
-                        end
-                        8'hab: begin
-                            input_full <= 1'b1;
-                            test_phase <= '0;
-                            test_ticks <= $bits(test_ticks)'(LINE_TICKS);
                         end
                         8'had: config_byte[4] <= 1'b1;
                         8'hae: config_byte[4] <= 1'b0;
                         8'hc0: output_byte <= INPUT_PORT;
                         8'hc1: status_mode <= INPUT_LOW;
                         8'hc2: status_mode <= INPUT_HIGH;
-                        8'hd0: output_byte <= {3'b0, output_full, 2'b0, a20_enabled, 1'b1};
+                        8'hd0: output_byte <= {2'b0, output_full && output_aux, output_full && !output_aux, 2'b0, a20_enabled, 1'b1};
                         8'hd1: target <= OUTPUT_PORT;
                         8'hd2: target <= INSERT;
-                        8'hd4: target <= AUXILIARY;
+                        8'hd3: target <= INSERT_AUX;
+                        8'hd4: begin
+                            target <= AUXILIARY;
+                            config_byte[5] <= 1'b0;
+                        end
                         8'hdd, 8'hdf: ;
-                        8'he0: output_byte <= {6'b0, data_in, clock_in};
+                        8'he0: output_byte <= 8'h03;
                         default: restart <= input_byte[7:4] == 4'hf && !input_byte[0];
                     endcase
                 end else begin
                     case (target)
                         CONFIG: begin
-                            config_byte <= (input_byte & 8'h5d) | 8'h20;
+                            config_byte <= input_byte & 8'h7f;
                             break_pending <= 1'b0;
                         end
                         OUTPUT_PORT: restart <= !input_byte[0];
-                        INSERT: begin
+                        INSERT, INSERT_AUX: begin
                             output_byte <= input_byte;
                             output_full <= 1'b1;
-                        end
-                        KEYBOARD, AUXILIARY: begin
-                            output_byte <= 8'hff;
-                            output_full <= 1'b1;
-                            timeout_error <= 1'b1;
+                            output_aux <= target == INSERT_AUX;
                         end
                         default: ;
                     endcase

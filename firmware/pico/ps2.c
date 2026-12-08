@@ -32,7 +32,7 @@ struct ps2_port {
     uint8_t rx_queue[RX_QUEUE_SIZE];
     uint8_t rx_head, rx_tail;
     uint8_t last_byte;
-    bool usb;
+    bool usb, inhibited;
     int tx_result;
 };
 
@@ -83,6 +83,7 @@ void ps2_select_usb(enum ps2_device device, bool active)
     }
     port->rx_bits = 0;
     port->usb = active;
+    gpio_set_dir(port->clock, !active && port->inhibited ? GPIO_OUT : GPIO_IN);
     restore_interrupts(irq_state);
 }
 
@@ -138,7 +139,7 @@ static void clock_irq(void)
         struct ps2_port *port = &ports[i];
         if (gpio_get_irq_event_mask(port->clock) & GPIO_IRQ_EDGE_FALL) {
             gpio_acknowledge_irq(port->clock, GPIO_IRQ_EDGE_FALL);
-            if (!port->usb)
+            if (!port->usb && !port->inhibited)
                 clock_fell(port);
         }
     }
@@ -160,6 +161,20 @@ void ps2_init(void)
     gpio_set_irq_enabled(KEYBOARD_CLOCK, GPIO_IRQ_EDGE_FALL, true);
     gpio_set_irq_enabled(MOUSE_CLOCK, GPIO_IRQ_EDGE_FALL, true);
     irq_set_enabled(IO_IRQ_BANK0, true);
+}
+
+void ps2_set_inhibit(enum ps2_device device, bool inhibit)
+{
+    struct ps2_port *port = &ports[device];
+    uint32_t irq_state = save_and_disable_interrupts();
+    if (port->phase == RECEIVE && port->inhibited != inhibit) {
+        port->inhibited = inhibit;
+        if (inhibit)
+            port->rx_bits = 0;
+        if (!port->usb)
+            gpio_set_dir(port->clock, inhibit ? GPIO_OUT : GPIO_IN);
+    }
+    restore_interrupts(irq_state);
 }
 
 void ps2_poll(void)

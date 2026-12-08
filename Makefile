@@ -1,4 +1,6 @@
 VIVADO ?= vivado
+PICO_LINK_FABRIC_MHZ ?= 200
+PICO_LINK_DIR := build/pico-link-bringup$(if $(filter-out 200,$(PICO_LINK_FABRIC_MHZ)),-$(PICO_LINK_FABRIC_MHZ))
 UBERDDR3_DIR ?= UberDDR3
 WB_MHZ ?= 100
 ifeq ($(WB_MHZ),120)
@@ -14,6 +16,7 @@ BITSTREAM := build/wb-$(WB_MHZ)-div-$(CPU_DIV)$(if $(filter 1,$(ALLOW_OVERCLOCK)
 OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
 RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
+	board/pico_link_phy.sv board/pico_frame_io.sv board/pico_peripherals.sv \
 	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv cpu/cpu486_wishbone.sv \
 	memory/rom_shadow.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv \
@@ -37,6 +40,7 @@ SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
 .PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test synth-test
+.PHONY: pico-link
 
 all: bios
 
@@ -61,6 +65,16 @@ build/dos/SBCFG.EXE: firmware/dos/sbcfg.c
 pico:
 	cmake -S firmware/pico -B build/pico
 	+cmake --build build/pico
+
+pico-link: $(PICO_LINK_DIR)/pico_link_bringup.bit build/pico-link-bringup/jtag
+
+$(PICO_LINK_DIR)/pico_link_bringup.bit: rtl/board/pico_link_phy.sv rtl/debug/pico_link_bringup.sv constraints/pico_link.xdc tools/build_pico_link.tcl
+	mkdir -p $(@D)
+	cd $(@D) && $(VIVADO) -mode batch -source $(abspath tools/build_pico_link.tcl) -tclargs $(PICO_LINK_FABRIC_MHZ)
+
+build/pico-link-bringup/jtag: tools/pico_link_jtag.c
+	mkdir -p $(@D)
+	$(CC) $(CFLAGS) $$(pkg-config --cflags libusb-1.0) $< -o $@ $$(pkg-config --libs libusb-1.0)
 
 MIDI_TB_RTL := rtl/io/sb_dsp.sv rtl/io/mpu401.sv rtl/io/midi_port.sv rtl/io/sim/midi_tb.sv
 
@@ -282,7 +296,7 @@ build/led_gamma.mem: Makefile
 	mkdir -p build
 	python3 -c 'for level in range(256): print(f"{round(4096 * (level / 255) ** 2.2):04x}")' > $@
 
-$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl
+$(BITSTREAM): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl
 	mkdir -p "$(@D)"
 	cp $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem "$(@D)/"
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

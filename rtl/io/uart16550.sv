@@ -7,8 +7,10 @@ module uart16550 #(
     input  wire [31:0] wdata,
     output logic       ack,
     output logic [31:0] rdata,
-    input  wire        rx,
-    output wire        tx, irq
+    input  wire        link_rx_valid, link_tx_ready,
+    input  wire [7:0]  link_rx_data,
+    output wire        link_rx_ready, link_tx_valid, irq,
+    output wire [7:0]  link_tx_data
 );
     wire access = cyc && stb && !reset;
     // COM1 registers are byte-wide. The lane supplies A1:A0 and the data byte.
@@ -71,10 +73,6 @@ module uart16550 #(
         end
     end
 
-    (* ASYNC_REG = "TRUE" *) logic [1:0] rx_sync;
-    always_ff @(posedge clk)
-        rx_sync <= reset ? 2'b11 : {rx_sync[0], rx};
-
     localparam int FAST_FIFO_BYTES = 512;
     typedef logic [$clog2(FAST_FIFO_BYTES)-1:0] fifo_index_t;
     typedef logic [$clog2(FAST_FIFO_BYTES):0] fifo_count_t;
@@ -86,16 +84,31 @@ module uart16550 #(
     wire tx_empty = tx_count == 0;
     wire rx_empty = rx_count == 0;
     wire rx_full = rx_count == fifo_capacity;
-    wire serial_out, tx_take, tx_idle, rx_valid;
-    wire [7:0] rx_byte, character_ticks;
-    wire [2:0] rx_errors;
+    wire serial_out, tx_take, tx_idle, loop_rx_valid;
+    wire [7:0] loop_rx_byte, character_ticks;
+    wire [2:0] loop_rx_errors;
     wire loopback = mcr[4];
-    assign tx = loopback || serial_out;
+    assign link_tx_valid = tx_take && !loopback;
+    assign link_tx_data = tx_fifo[tx_head];
+    logic [7:0] rx_ticks;
+    assign link_rx_ready = !reset && !rx_clear && !loopback && baud_tick && rx_ticks == 0 && !rx_full;
+    wire link_receive = link_rx_ready && link_rx_valid;
+    wire rx_valid = loopback ? loop_rx_valid : link_receive;
+    wire [7:0] rx_byte = loopback ? loop_rx_byte : link_rx_data;
+    wire [2:0] rx_errors = loopback ? loop_rx_errors : 3'b000;
+    always_ff @(posedge clk)
+        if (reset || rx_clear || loopback)
+            rx_ticks <= 0;
+        else if (link_receive)
+            rx_ticks <= character_ticks - 1'b1;
+        else if (baud_tick && rx_ticks != 0)
+            rx_ticks <= rx_ticks - 1'b1;
+
     uart16550_line serial_line (
         .clk, .reset(reset || change_rate), .baud_tick, .line_control(lcr[6:0]),
-        .serial_in(loopback ? serial_out : rx_sync[1]), .serial_out,
-        .tx_valid(!tx_empty && !tx_clear), .tx_data(tx_fifo[tx_head]), .tx_take, .tx_idle,
-        .rx_valid, .rx_data(rx_byte), .rx_errors, .character_ticks
+        .serial_in(loopback ? serial_out : 1'b1), .serial_out,
+        .tx_valid(!tx_empty && !tx_clear && (loopback || link_tx_ready)), .tx_data(link_tx_data), .tx_take, .tx_idle,
+        .rx_valid(loop_rx_valid), .rx_data(loop_rx_byte), .rx_errors(loop_rx_errors), .character_ticks
     );
 
     wire tx_push = write_thr && (tx_count != fifo_capacity || tx_take);

@@ -5,6 +5,20 @@
 
 static uint8_t loopback_mask;
 
+size_t serial_link_credit(unsigned port, size_t limit)
+{
+    uint32_t irq = save_and_disable_interrupts();
+    size_t space = tud_cdc_n_connected(port + 1) && !(loopback_mask & (1u << port)) ?
+                   tud_cdc_n_write_available(port + 1) : limit;
+    restore_interrupts(irq);
+    return space < limit ? space : limit;
+}
+
+size_t serial_link_read(unsigned port, uint8_t *bytes, size_t length)
+{
+    return loopback_mask & (1u << port) ? 0 : serial_read(port, bytes, length);
+}
+
 size_t serial_read(unsigned port, uint8_t *bytes, size_t length)
 {
     uint32_t irq = save_and_disable_interrupts();
@@ -17,7 +31,7 @@ size_t serial_write(unsigned port, const uint8_t *bytes, size_t length)
 {
     uint32_t irq = save_and_disable_interrupts();
     size_t count = 0;
-    if (tud_cdc_n_connected(port + 1)) {
+    if (tud_cdc_n_connected(port + 1) && !(loopback_mask & (1u << port))) {
         size_t space = tud_cdc_n_write_available(port + 1);
         count = tud_cdc_n_write(port + 1, bytes, length < space ? length : space);
         tud_cdc_n_write_flush(port + 1);
