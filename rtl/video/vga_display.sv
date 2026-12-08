@@ -10,6 +10,7 @@ module vga_display #(
     input  wire [1:0] output_gain_l, output_gain_r,
     input  wire [3:0] treble_l, treble_r, bass_l, bass_r,
     input  wire pcm_filter,
+    input  wire board_mute,
     output wire pixel_clk, opl_clk,
     input  wire fm_valid,
     input  wire signed [15:0] fm_pcm [1:0],
@@ -169,7 +170,7 @@ module vga_display #(
         .wb_clk(clk), .speaker, .pixel_clk, .pixel_reset,
         .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .output_switches,
         .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_filter,
-        .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm, .line_request, .line_valid, .line_pcm,
+        .board_mute, .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm, .line_request, .line_valid, .line_pcm,
         .audio_clk, .samples
     );
 

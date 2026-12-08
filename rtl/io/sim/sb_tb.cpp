@@ -849,6 +849,16 @@ static uint8_t mixer_read(uint8_t index) {
     outb(0x224, index);
     return inb(0x225);
 }
+// A keyboard volume key: one step of both master volumes.
+static void volume_key(bool up) {
+    settle();
+    (up ? t->volume_up : t->volume_down) = 1;
+    step();
+    t->volume_up = t->volume_down = 0;
+    for (auto &m : sb.mixer.master) m = up ? (m < 31 ? m + 1 : m) : (m > 0 ? m - 1 : m);
+    step();
+    check_mixer_outputs();
+}
 static uint32_t config_read() { return io(0x52c, false, 0, true); }
 static void config_write(uint32_t v, unsigned sel) {
     settle();
@@ -1043,6 +1053,11 @@ static void scenario_detect() {
         mixer_write(uint8_t(i + 1), 0xb0);
     }
     for (int i : {0x02, 0x06, 0x08}) mixer_read(uint8_t(i));
+    // The volume keys step both master volumes, each between 0 and 31.
+    for (int n = 0; n < 75; ++n) {
+        volume_key(n < 25 || n >= 65);
+        for (int i : {0x30, 0x31, 0x22, 0x02}) mixer_read(uint8_t(i));
+    }
     mixer_write(0x0e, 0x00);
     mixer_write(0x00, 0x00);
     for (int i = 0; i < 0x90; ++i) mixer_read(uint8_t(i));

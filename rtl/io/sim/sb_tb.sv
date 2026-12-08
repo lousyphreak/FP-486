@@ -2,7 +2,7 @@
 // for 220h-22Fh and 52Ch, and the internal signals the testbench compares
 // against the DOSBox reference.
 module sb_tb #(parameter int CLOCK_HZ = 100_000_000) (
-    input  wire        clk, reset, config_reset, cyc, stb, we, mpu_irq, midi_ready,
+    input  wire        clk, reset, config_reset, cyc, stb, we, mpu_irq, midi_ready, volume_up, volume_down,
     input  wire [15:2] addr,
     input  wire [3:0]  sel,
     input  wire [31:0] wdata,
@@ -46,7 +46,7 @@ module sb_tb #(parameter int CLOCK_HZ = 100_000_000) (
     sb_mixer mixer (
         .clk, .reset, .config_reset, .cyc(mixer_cyc), .config_cyc, .stb, .we, .sel, .wdata,
         .ack(mixer_ack), .config_ack, .rdata(mixer_rdata), .config_rdata,
-        .irq8_pending, .irq16_pending, .mpu_irq,
+        .irq8_pending, .irq16_pending, .mpu_irq, .volume_up, .volume_down,
         .card_type, .irq_select, .dma8_channel, .dma16_channel,
         .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r,
         .output_switches, .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r,

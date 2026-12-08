@@ -15,6 +15,9 @@
 // filters at 350 Hz / sqrt(G) and 3.5 kHz * sqrt(G) by the bilinear
 // transform.
 //
+// board_mute (the keyboard's Mute key, media_keys.sv) silences the output.
+// The CT1745 has no master mute, so the guest neither sees nor resets it.
+//
 // The PC speaker enters at a fixed level. FM has 12 dB of input gain over
 // voice and line, as before. pcm_filter applies the SB Pro's one-pole 3.2 kHz
 // output filter to voice. Sums keep 18 dB of headroom with 4 fractional bits
@@ -26,6 +29,7 @@ module audio_mixer (
     input  wire signed [15:0] voice [1:0],
     input  wire signed [15:0] line [1:0],
     input  wire [4:0]  master_volume [1:0], voice_volume [1:0], fm_volume [1:0], line_volume [1:0],
+    input  wire        board_mute,
     input  wire [1:0]  line_switch,
     input  wire [1:0]  output_gain [1:0],
     input  wire [3:0]  treble [1:0], bass [1:0],
@@ -88,6 +92,7 @@ module audio_mixer (
 
     for (genvar ch = 0; ch < 2; ch++) begin : channel
         logic [4:0] master_level, voice_level, fm_level, line_level;
+        logic board_off;
         logic [1:0] gain_shift;
         logic [3:0] treble_level, bass_level;
         logic line_on, filter_on;
@@ -127,6 +132,7 @@ module audio_mixer (
                 // Tick: controls and inputs.
                 if (tick) begin
                     master_level <= master_volume[ch];
+                    board_off <= board_mute;
                     voice_level <= voice_volume[ch];
                     fm_level <= fm_volume[ch];
                     line_level <= line_volume[ch];
@@ -154,7 +160,7 @@ module audio_mixer (
                     mixed <= 23'((35'($signed({speaker_d, 15'b0})) + (35'(fm_product) <<< 2) +
                                   35'(voice_product) + 35'(line_product) + 35'sd1024) >>> 11);
                 if (stage[2])
-                    master_product <= mixed * volume(master_level);
+                    master_product <= board_off ? 40'sd0 : mixed * volume(master_level);
                 if (stage[3]) begin
                     direct <= 24'((master_product + 40'sd16384) >>> 15);
                     previous <= direct;

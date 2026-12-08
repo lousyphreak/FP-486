@@ -268,6 +268,8 @@ module qmtech_486 #(
     wire [3:0] sb_card_type, sb_irq_select;
     wire [2:0] sb_dma8, sb_dma16;
     wire [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, output_switches;
+    // The keyboard's volume keys (media_keys).
+    wire volume_up, volume_down, board_mute;
     wire [1:0] output_gain_l, output_gain_r;
     wire [3:0] treble_l, treble_r, bass_l, bass_r;
     wire mpu_cyc, mpu_ack, mpu_irq;
@@ -314,7 +316,7 @@ module qmtech_486 #(
         .clk(wb_clk), .reset(cpu_reset), .config_reset(!clock_ready),
         .cyc(mixer_cyc), .config_cyc(sbcfg_cyc), .stb(io_stb), .we(io_we), .sel(io_sel), .wdata(io_wdata),
         .ack(mixer_ack), .config_ack(sbcfg_ack), .rdata(mixer_rdata), .config_rdata(sbcfg_rdata),
-        .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16), .mpu_irq,
+        .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16), .mpu_irq, .volume_up, .volume_down,
         .card_type(sb_card_type), .irq_select(sb_irq_select), .dma8_channel(sb_dma8), .dma16_channel(sb_dma16),
         .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .output_switches,
         .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_stereo, .pcm_filter
@@ -412,7 +414,7 @@ module qmtech_486 #(
             .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .speaker,
             .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .output_switches,
             .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_filter,
-            .pixel_clk, .opl_clk, .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm,
+            .board_mute, .pixel_clk, .opl_clk, .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm,
             .line_request, .line_valid, .line_pcm,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
             .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
@@ -456,6 +458,10 @@ module qmtech_486 #(
     wire [7:0] uart_tx_data, uart_rx_data;
     wire [1:0] ps2_enabled, ps2_tx_valid, ps2_tx_done, ps2_tx_failed, ps2_rx_valid, ps2_rx_ready;
     wire [7:0] ps2_tx_data, ps2_rx_data [0:1];
+    // The Pico's side of the receive channels. The keyboard passes through
+    // media_keys, the mouse goes straight to the i8042.
+    wire [1:0] link_rx_valid, link_rx_ready;
+    wire [7:0] link_rx_data [0:1];
     wire rtc_seed, rtc_write, rtc_set;
     wire [63:0] rtc_current, rtc_calendar;
     pico_peripherals #(.WB_HZ(WB_HZ)) pico (
@@ -463,7 +469,8 @@ module qmtech_486 #(
         .boot_wait(pico_boot_wait), .uart_tx_valid, .uart_tx_ready, .uart_tx_data,
         .uart_rx_valid, .uart_rx_ready, .uart_rx_data,
         .ps2_enabled, .ps2_tx_valid, .ps2_tx_done, .ps2_tx_failed, .ps2_tx_data,
-        .ps2_rx_valid, .ps2_rx_ready, .ps2_rx_data, .rtc_write, .rtc_set, .rtc_current, .rtc_seed, .rtc_calendar,
+        .ps2_rx_valid(link_rx_valid), .ps2_rx_ready(link_rx_ready), .ps2_rx_data(link_rx_data),
+        .rtc_write, .rtc_set, .rtc_current, .rtc_seed, .rtc_calendar,
         .io_cyc(pico_cyc), .io_stb, .io_we, .io_data_port(io_addr[2]),
         .io_sel, .io_wdata, .io_ack(pico_ack), .io_rdata(pico_rdata)
     );
@@ -481,6 +488,17 @@ module qmtech_486 #(
                      kbd_irq, pit_irq}),
         .inta_start, .inta_second, .irq(irq_pending), .irq_vector
     );
+
+    media_keys volume_keys (
+        .clk(wb_clk), .reset(!clock_ready), .kbd_reset(cpu_reset),
+        .in_valid(link_rx_valid[0]), .in_data(link_rx_data[0]), .in_ready(link_rx_ready[0]),
+        .out_valid(ps2_rx_valid[0]), .out_data(ps2_rx_data[0]), .out_ready(ps2_rx_ready[0]),
+        .tx_done(ps2_tx_done[0]), .tx_failed(ps2_tx_failed[0]), .tx_data(ps2_tx_data),
+        .volume_up, .volume_down, .mute(board_mute)
+    );
+    assign ps2_rx_valid[1] = link_rx_valid[1];
+    assign ps2_rx_data[1] = link_rx_data[1];
+    assign link_rx_ready[1] = ps2_rx_ready[1];
 
     i8042 keyboard (
         .clk(wb_clk), .reset(cpu_reset), .cyc(kbd_cyc), .stb(io_stb), .we(io_we),

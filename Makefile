@@ -19,7 +19,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech
 	board/pico_link_phy.sv board/pico_frame_io.sv board/pico_peripherals.sv \
 	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv cpu/cpu486_wishbone.sv \
 	memory/rom_shadow.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
-	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv \
+	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv io/media_keys.sv \
 	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
 	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
@@ -39,7 +39,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test synth-test
+.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test synth-test
 .PHONY: pico-link
 
 all: bios
@@ -233,6 +233,14 @@ build/mixer-tb/Vaudio_mixer: rtl/audio/audio_mixer.sv rtl/audio/sim/audio_mixer_
 	mkdir -p $(@D)
 	+verilator --cc --exe --build -j 8 --top-module audio_mixer --Mdir $(@D) -CFLAGS -O2 \
 	    rtl/audio/audio_mixer.sv $(abspath rtl/audio/sim/audio_mixer_tb.cpp)
+
+media-keys-test: build/media-keys-tb/Vmedia_keys
+	$<
+
+build/media-keys-tb/Vmedia_keys: rtl/io/media_keys.sv rtl/io/sim/media_keys_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module media_keys --Mdir $(@D) -CFLAGS -O2 \
+	    rtl/io/media_keys.sv $(abspath rtl/io/sim/media_keys_tb.cpp)
 
 # Uses your own ROM dumps: SC-55 directories as in rtl/audio/sc55/README.md,
 # and MT-32 family control, PCM and reverb ROMs as in rtl/audio/mt32/README.md.

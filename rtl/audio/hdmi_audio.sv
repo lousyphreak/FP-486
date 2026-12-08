@@ -8,6 +8,8 @@ module hdmi_audio (
     input  wire [1:0]  output_gain_l, output_gain_r,
     input  wire [3:0]  treble_l, treble_r, bass_l, bass_r,
     input  wire        pcm_filter,
+    // The keyboard's Mute key.
+    input  wire        board_mute,
     // FM is in the pixel clock domain.
     input  wire        fm_valid,
     input  wire signed [15:0] fm_pcm [1:0],
@@ -51,11 +53,11 @@ module hdmi_audio (
         .measure_tick(audio_divider != HALF_PERIOD), .pcm(speaker_pcm)
     );
 
-    wire [62:0] audio_inputs = {pcm_filter, output_switches[4:3], output_gain_r, output_gain_l,
+    wire [63:0] audio_inputs = {board_mute, pcm_filter, output_switches[4:3], output_gain_r, output_gain_l,
                                 bass_r, bass_l, treble_r, treble_l, line_r, line_l, fm_r, fm_l,
                                 voice_r, voice_l, master_r, master_l};
-    logic [62:0] sending = '0;
-    wire [62:0] received;
+    logic [63:0] sending = '0;
+    wire [63:0] received;
     logic send = 1'b0;
     wire received_ack;
     always_ff @(posedge wb_clk) begin
@@ -66,7 +68,7 @@ module hdmi_audio (
             send <= 1'b1;
         end
     end
-    xpm_cdc_handshake #(.WIDTH(63), .DEST_EXT_HSK(0)) audio_crossing (
+    xpm_cdc_handshake #(.WIDTH(64), .DEST_EXT_HSK(0)) audio_crossing (
         .src_clk(wb_clk), .src_in(sending), .src_send(send), .src_rcv(received_ack),
         .dest_clk(pixel_clk), .dest_out(received), .dest_req(), .dest_ack(1'b0)
     );
@@ -161,6 +163,6 @@ module hdmi_audio (
         .fm_volume('{received[29:25], received[24:20]}), .line_volume('{received[39:35], received[34:30]}),
         .treble('{received[47:44], received[43:40]}), .bass('{received[55:52], received[51:48]}),
         .output_gain('{received[59:58], received[57:56]}), .line_switch({received[60], received[61]}),
-        .pcm_filter(received[62]), .samples
+        .pcm_filter(received[62]), .board_mute(received[63]), .samples
     );
 endmodule

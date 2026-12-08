@@ -27,6 +27,7 @@ struct Controls {
     bool line_switch[2] = {true, true};
     int gain[2] = {0, 0}, treble[2] = {8, 8}, bass[2] = {8, 8};
     bool filter = false;
+    bool mute = false;
 };
 struct Sources { int16_t speaker = 0, fm[2] = {}, voice[2] = {}, line[2] = {}; };
 
@@ -57,7 +58,7 @@ struct Channel {
         const int64_t sum = (int64_t(s.speaker) << 15) + 4 * s.fm[ch] * volume(c.fm[ch]) + voice * volume(c.voice[ch]) +
                             (c.line_switch[ch] ? s.line[ch] * volume(c.line[ch]) : 0);
         const int64_t mixed = wrap((sum + 1024) >> 11, 23);
-        const int64_t direct = wrap((mixed * volume(c.master[ch]) + 16384) >> 15, 24);
+        const int64_t direct = c.mute ? 0 : wrap((mixed * volume(c.master[ch]) + 16384) >> 15, 24);
         bass_lowpass += (((direct + previous) >> 1) - (bass_lowpass >> 17)) * pole_q17(false, c.bass[ch]);
         previous = direct;
         const int64_t bass = headroom(direct + ((shelf_q14(c.bass[ch]) * (bass_lowpass >> 17) + 8192) >> 14));
@@ -91,6 +92,7 @@ static std::pair<int16_t, int16_t> sample(const Controls &c, const Sources &s)
 {
     t.speaker = s.speaker;
     t.pcm_filter = c.filter;
+    t.board_mute = c.mute;
     t.line_switch = (c.line_switch[0] ? 1 : 0) | (c.line_switch[1] ? 2 : 0);
     for (int ch = 0; ch < 2; ++ch) {
         t.fm[ch] = uint16_t(s.fm[ch]);
@@ -169,6 +171,7 @@ int main()
                     c.bass[ch] = int(rng() % 16);
                 }
                 c.filter = rng() % 2;
+                c.mute = rng() % 16 == 0;
             }
             const int mode = n / 5000 % 4;
             for (int ch = 0; ch < 2; ++ch) {
@@ -214,6 +217,17 @@ int main()
                 CHECK(std::fabs(out.first - expected) < 1.0 && out.first == out.second,
                       "source %d level %d: %d, expected %.2f", source, level, out.first, expected);
             }
+        }
+        // The keyboard's Mute key silences the output.
+        {
+            reset();
+            Controls c;
+            Sources s;
+            s.voice[0] = s.voice[1] = 30000;
+            c.mute = true;
+            std::pair<int16_t, int16_t> out;
+            for (int n = 0; n < 50; ++n) out = sample(c, s);
+            CHECK(out.first == 0 && out.second == 0, "muted: %d/%d", out.first, out.second);
         }
         std::printf("voice, FM (+12 dB), line and master levels 0-31 within %.2f LSB of -62 dB to 0 dB in 2 dB steps\n",
                     worst);

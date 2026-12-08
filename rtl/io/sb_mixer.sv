@@ -20,6 +20,11 @@
 // 8 (flat), 0Ch and 0Eh 0. Line volume therefore starts at 0, which mutes the
 // Roland synth until a program raises it.
 //
+// volume_up and volume_down (the keyboard's volume keys, media_keys.sv) step
+// both master volumes (30h/31h, and so 02h and 22h) by one 2 dB step, each
+// held between 0 and 31. A step in the same clock as a guest write to a
+// master register, or a mixer reset, is dropped.
+//
 // 80h and 81h read and write the IRQ and DMA fields of the configuration
 // register in every card type, with the priorities of DOSBox Staging: the
 // lowest set bit of 80h bits 0-3 picks IRQ 2, 5, 7 or 10; 81h bits 0, 1 and 3
@@ -50,6 +55,7 @@ module sb_mixer (
     output logic       ack, config_ack,
     output logic [31:0] rdata, config_rdata,
     input  wire        irq8_pending, irq16_pending, mpu_irq,
+    input  wire        volume_up, volume_down,
     output logic [3:0] card_type, irq_select,
     output logic [2:0] dma8_channel,
     output wire  [2:0] dma16_channel,
@@ -93,6 +99,15 @@ module sb_mixer (
     wire [7:0] reg_index = index_write ? wdata[7:0] : index;
     wire [7:0] value = wdata[15:8];
     wire reset_mixer = data_write && reg_index == 8'h00;
+    wire master_write = data_write &&
+        (reg_index == 8'h02 || reg_index == 8'h22 || reg_index == 8'h30 || reg_index == 8'h31);
+
+    function automatic logic [4:0] step(input logic [4:0] level);
+        if (volume_up)
+            return level == 5'd31 ? level : level + 1'b1;
+        else
+            return level == 5'd0 ? level : level - 1'b1;
+    endfunction
 
     assign output_switches = ext[1][4:0];
     assign output_gain_l = ext[6][7:6];
@@ -224,8 +239,12 @@ module sb_mixer (
             pcm_stereo <= 1'b0;
             filter_off <= 1'b0;
             ext <= EXT_RESET;
-        end else if (data_write) begin
-            case (reg_index)
+        end else begin
+            if ((volume_up || volume_down) && !master_write) begin
+                master_l <= step(master_l);
+                master_r <= step(master_r);
+            end
+            if (data_write) case (reg_index)
                 8'h02: {master_l, master_r} <= {2{value[3:0], 1'b1}};
                 8'h04: {voice_l, voice_r} <= {value[7:4], 1'b1, value[3:0], 1'b1};
                 8'h06: {fm_l, fm_r} <= {2{value[3:0], 1'b1}};
