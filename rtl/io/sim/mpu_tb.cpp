@@ -109,7 +109,7 @@ static int sink_count = 0, sink_timer = 0;
 static const int SINK_BYTE = CLOCK_HZ / 3125;
 
 // Statistics.
-static long n_access = 0, n_reads = 0, n_irq = 0, n_states = 0, n_bytes = 0, n_line = 0;
+static long n_access = 0, n_reads = 0, n_irq = 0, n_states = 0, n_bytes = 0, n_line = 0, n_flushed = 0;
 static long n_ops[4] = {};
 static double tick_late_max = 0, eoi_late_max = 0, reset_late_max = 0;
 static bool saw_busy = false;
@@ -171,13 +171,13 @@ static void print_coverage() {
 }
 
 struct Sample {
-    bool irq, emit;
+    bool irq, emit, flush;
     uint8_t emit_byte, status;
     unsigned midi_count, tempo, timebase, amask, tmask, cmask, cmd_pending, command_byte, cth_counter, req_mask,
         queue_used, data_onoff, channel, flags;
 };
 static Sample sample() {
-    return {bool(t->irq), bool(t->emit), uint8_t(t->emit_byte), uint8_t(t->status), t->midi_count, t->tempo,
+    return {bool(t->irq), bool(t->emit), bool(t->flush), uint8_t(t->emit_byte), uint8_t(t->status), t->midi_count, t->tempo,
             t->timebase, t->amask, t->tmask, t->cmask, t->cmd_pending, t->command_byte, t->cth_counter,
             t->req_mask, t->queue_used, t->data_onoff, t->channel, t->flags};
 }
@@ -379,6 +379,12 @@ static void step() {
             line.pop_front();
             ++n_line;
         }
+    }
+    // A reset drops what is still in the buffer. The byte taken from it on
+    // this clock was checked above.
+    if (pre.flush) {
+        n_flushed += line.size();
+        line.clear();
     }
     if (t->tick_pending && !last_tick_pending) tick_due = now;
     last_tick_pending = t->tick_pending;
@@ -1021,6 +1027,32 @@ static void scenario_backpressure() {
     settle();
 }
 
+// DMX (Doom, Heretic, Hexen) resets the MPU twice at detection and twice more
+// in DMX_Init: FFh, then up to 32,000 status reads (about 10 ms on the board)
+// for the busy bit to clear, FFh again and a wait for FEh. A full buffer
+// draining at 31,250 baud, or the device resets piling up behind each other,
+// must not keep the busy bit set that long.
+static void scenario_resets() {
+    strict_busy = false;
+    slow_sink = true;
+    cmd_ack(0x3f);
+    for (int i = 0; i < 100; ++i) data(uint8_t(0x90 + i % 3));
+    for (int r = 0; r < 4; ++r) {
+        rd();
+        uint64_t start = now;
+        wc(0xff);
+        while (st() & 0x40) {}
+        if (now - start > CLOCK_HZ / 1000)
+            FAIL("ready %llu clocks after reset %d", (unsigned long long)(now - start), r);
+        wc(0xff);
+        get();
+    }
+    cmd_ack(0x3f);
+    for (int i = 0; i < 16; ++i) data(uint8_t(0x90 + i % 3));
+    settle();
+    if (!n_flushed) FAIL("no reset found bytes to drop");
+}
+
 // ---- Random host ----------------------------------------------------------
 
 // Data writes DOSBox would turn into a buffer overrun are left out.
@@ -1202,6 +1234,7 @@ int main(int argc, char **argv) {
     else if (!std::strcmp(name, "stop")) scenario_stop();
     else if (!std::strcmp(name, "conductor")) scenario_conductor();
     else if (!std::strcmp(name, "backpressure")) scenario_backpressure();
+    else if (!std::strcmp(name, "resets")) scenario_resets();
     else if (!std::strcmp(name, "fuzz")) scenario_fuzz(seed, accesses);
     else {
         std::printf("unknown scenario %s\n", name);
@@ -1211,9 +1244,9 @@ int main(int argc, char **argv) {
     end_op();
     if (!line.empty()) FAIL("%zu MIDI bytes never reached the port", line.size());
     std::printf("%s %s: %ld accesses, %ld reads, %ld IRQ and %ld state checks, %ld MIDI bytes "
-                "(%ld at the port), ops %ld host %ld tick %ld eoi %ld reset, late tick %.0f eoi %.0f "
+                "(%ld at the port, %ld dropped by resets), ops %ld host %ld tick %ld eoi %ld reset, late tick %.0f eoi %.0f "
                 "reset %.0f clocks, %llu clocks, %d errors\n",
-                errors ? "FAILED" : "PASSED", name, n_access, n_reads, n_irq, n_states, n_bytes, n_line,
+                errors ? "FAILED" : "PASSED", name, n_access, n_reads, n_irq, n_states, n_bytes, n_line, n_flushed,
                 n_ops[OP_HOST], n_ops[OP_TICK], n_ops[OP_EOI], n_ops[OP_RESET_DONE], tick_late_max,
                 eoi_late_max, reset_late_max, (unsigned long long)now, errors);
     print_coverage();

@@ -214,7 +214,7 @@ int main(int argc, char **argv)
     }
     if (fseek(file, (long)WINDOW - 16, SEEK_SET) != 0 || fread(header, 1, 16, file) != 16 ||
         fseek(file, 0, SEEK_END) != 0 || ftell(file) != (long)WINDOW ||
-        memcmp(header, "FP486ROM", 8) != 0 || header[8] > 6 || header[8] == 3) {
+        memcmp(header, "FP486ROM", 8) != 0 || header[8] > 7 || header[8] == 3) {
         puts("The image must be a 4 MiB file written by tools/synth_pack.py.");
         return 1;
     }

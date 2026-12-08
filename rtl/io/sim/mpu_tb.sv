@@ -14,6 +14,8 @@ module mpu_tb #(parameter int CLOCK_HZ = 2_000_000) (
     output wire        tick_pending,
     // A MIDI byte enters the buffer or goes straight to the port.
     output wire        emit,
+    // A reset drops the bytes still waiting in the buffer.
+    output wire        flush,
     output wire [7:0]  emit_byte, status,
     output wire [8:0]  midi_count,
     // State that mirrors DOSBox's.
@@ -31,6 +33,7 @@ module mpu_tb #(parameter int CLOCK_HZ = 2_000_000) (
     assign op_kind = dut.op_kind;
     assign tick_pending = dut.tick_pending;
     assign emit = dut.midi_push || dut.uart_direct;
+    assign flush = dut.midi_flush;
     assign emit_byte = dut.midi_push ? dut.midi_byte : dut.wd_val;
     assign status = dut.status;
     assign midi_count = dut.midi_count;

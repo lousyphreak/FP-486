@@ -42,9 +42,13 @@
 // and the buffer empty, so that a host that waits for it sends straight to
 // the port. The buffer takes a burst from one tick or command at any fill
 // below half. If the host ignores the busy bit until the buffer is full, the
-// MPU holds its acknowledge until there is room, and no byte is lost. The device reset goes into the MIDI
-// stream, where DOSBox hands it to the synth beside the stream, and power-on
-// sends none. At most 32 delayed end-of-input events wait at once, and tracks
+// MPU holds its acknowledge until there is room, and no byte is lost. A reset
+// command drops the bytes still waiting in the buffer, and its device reset
+// goes into the MIDI stream, where DOSBox hands it to the synth beside the
+// stream. The reset fills less than half the buffer, so the output-busy bit
+// stays clear across back-to-back resets; DMX (Doom) gives up on the MPU if
+// it is still set about 10 ms after its second reset. Power-on sends no
+// device reset. At most 32 delayed end-of-input events wait at once, and tracks
 // keep at most eight message bytes, where DOSBox overruns its buffers.
 module mpu401 #(
     parameter int CLOCK_HZ = 100_000_000
@@ -159,6 +163,9 @@ module mpu401 #(
 
     wire [7:0] status = {queue_used == 0, cmd_pending != 0 ||
                          (midi_count == 0 ? uart_mode && !midi_ready : midi_count >= 9'(MIDI_DEPTH / 2)), 6'h3f};
+    // A reset command that runs now (not one held during the reset wait)
+    // empties the buffer before queueing the device reset.
+    wire midi_flush = state == S_WC && wc_val == 8'hff && !(reset_wait && cmd_pending != 0);
     // A UART-mode byte goes straight to the port while the buffer is empty.
     wire uart_direct = state == S_WD && uart_mode && midi_count == 0 && !midi_valid && midi_ready;
     wire [7:0] value_read = values[state == S_WD ? {channel, 3'd0} : {ut_ch, ut_k[2:0]}];
@@ -325,6 +332,11 @@ module mpu401 #(
         end
         midi_count <= midi_count + 9'(midi_push) - 9'(midi_count != 0 && midi_ready && !midi_valid);
         if (midi_push) midi_tail <= midi_tail + 1'b1;
+        // A byte taken from the buffer this clock still reaches the port.
+        if (midi_flush) begin
+            midi_head <= midi_tail;
+            midi_count <= '0;
+        end
 
         case (state)
             S_IDLE:
