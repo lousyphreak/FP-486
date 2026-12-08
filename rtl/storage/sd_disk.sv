@@ -74,7 +74,7 @@ module sd_disk #(
     wire [6:0] cache_end = {2'b0, cache_offset[4:0]} + {1'b0, transfer_count};
     wire cache_hit = cache_count != 0 && cache_offset[31:5] == 0 && cache_end <= {1'b0, cache_count};
     wire [32:0] ide_end = {1'b0, ide_lba} + 33'(ide_count);
-    wire ide_valid = ide_count != 0 && ide_count <= 32 && (!ide_write || ide_count == 1) &&
+    wire ide_valid = ide_count != 0 && ide_count <= 32 &&
                      ide_end <= {1'b0, image_count[0]};
     wire fdc_valid = fdc_lba < image_count[1];
     wire bios_want = (state == FETCH || state == PROGRAM) && !bios_started;

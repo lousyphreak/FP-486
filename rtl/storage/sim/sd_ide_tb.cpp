@@ -87,7 +87,7 @@ void card_write(unsigned sector, unsigned word, unsigned value) {
 // is not something the bench could predict.
 unsigned card_start(unsigned, unsigned count, svBit write) {
     n_transfers++;
-    if (count == 0 || count > 32 || (write && count != 1)) fail("card transfer of %u sectors", count);
+    if (count == 0 || count > 32) fail("card transfer of %u sectors", count);
     transfer_fails = !write && chance(fail_percent);
     if (transfer_fails) n_injected++;
     return chance(70) ? rnd(8) : rnd(400);

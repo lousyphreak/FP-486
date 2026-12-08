@@ -23,8 +23,16 @@
 // Reads go through a 32-sector ring that also serves as a read cache: sector
 // x lives in slot x mod 32, the window [win_lo, win_hi) holds valid sectors,
 // and the fetch engine reads ahead up to READAHEAD sectors past a command's
-// end. Writes go through a one-sector buffer and are committed to the card
-// one sector at a time; any write invalidates the ring.
+// end. Any write invalidates the ring.
+//
+// Writes collect in a 32-sector buffer and reach the card as one multiple
+// block transfer when it fills or the command's data ends; the command ends
+// once the card has them. Between commits the drive takes the next sector
+// at once, so a PIO write's sectors are reported done (an interrupt, the next
+// DRQ) before they are on the card, as with a drive's write cache. A failed
+// commit ends the command with UNC. A soft reset during a PIO write still
+// commits the sectors already reported done; an aborted WRITE DMA drops its
+// uncommitted ones, since none of them was reported.
 module ide_disk #(
     parameter int CLOCK_HZ = 100_000_000,
     parameter int READAHEAD = 8
@@ -82,6 +90,7 @@ module ide_disk #(
                            STANDBY_NOW = 8'he0, IDLE_NOW = 8'he1, SET_IDLE = 8'he3, CHECK_POWER = 8'he5,
                            SLEEP = 8'he6, IDENTIFY = 8'hec, SET_FEATURES = 8'hef, READ_NATIVE_MAX = 8'hf8;
     localparam int MAX_MULTIPLE = 16;
+    localparam int WRITE_BATCH = 32;  // sectors in the write buffer
     localparam logic [26:0] CHS_LIMIT = 27'd16_514_064;      // 16383 x 16 x 63
     // Command steps: a few cycles for the address pipeline, 2 us for the
     // others, 1 ms for a soft reset and 2 ms for diagnostics, as in 86Box.
@@ -175,8 +184,15 @@ module ide_disk #(
     (* ram_style = "block" *) logic [15:0] ring_even [0:4095];
     (* ram_style = "block" *) logic [15:0] ring_odd [0:4095];
     logic [15:0] ring_even_q, ring_odd_q;
-    logic [15:0] wbuf_even [0:127];
-    logic [15:0] wbuf_odd [0:127];
+    // The write buffer is a ring of 32 sectors too: the sectors waiting
+    // for the card are wb_count from slot wb_lo on, for LBA wb_lba on, and
+    // the host writes the slot after them.
+    (* ram_style = "block" *) logic [15:0] wbuf_even [0:4095];
+    (* ram_style = "block" *) logic [15:0] wbuf_odd [0:4095];
+    logic [4:0] wb_lo, write_from;
+    logic [5:0] wb_count, write_count;
+    logic [31:0] wb_lba;
+    logic wb_recheck;
     logic [31:0] data_lba;            // sector the host transfers
     logic [31:0] win_lo, win_hi, target;
     // win_hi - win_lo, at most 32, kept separately to spare the window
@@ -203,14 +219,17 @@ module ide_disk #(
         ring_even_q <= ring_even[ring_even_addr];
         ring_odd_q <= ring_odd[ring_odd_addr];
     end
-    // Card side.
+    // Card side: fetch_lo is the first slot of the transfer, read or write.
     wire [11:0] ring_fill_addr = {fetch_lo, 7'b0} + sd_buf_addr;
     always_ff @(posedge clk) begin
         if (sd_buf_we && port_busy && !port_write) begin
             ring_even[ring_fill_addr] <= sd_buf_wdata[15:0];
             ring_odd[ring_fill_addr] <= sd_buf_wdata[31:16];
         end
-        sd_buf_rdata <= write_zero ? 32'd0 : {wbuf_odd[sd_buf_addr[6:0]], wbuf_even[sd_buf_addr[6:0]]};
+        if (write_zero)
+            sd_buf_rdata <= 32'd0;
+        else
+            sd_buf_rdata <= {wbuf_odd[ring_fill_addr], wbuf_even[ring_fill_addr]};
     end
 
     // ---- Fetch engine --------------------------------------------------
@@ -310,6 +329,21 @@ module ide_disk #(
         end
     end
 
+    // Host writes: a 16-bit access, or a 32-bit one on either word.
+    wire wbuf_write = !reset && (cpu_access || dma_go) && !host_ctrl && host_we && !host_addr &&
+                      data_access && (write_drq || dma_go);
+    wire [4:0] wb_slot = wb_lo + wb_count[4:0];
+    wire [15:0] wb_word = data_lanes[1] ? host_wdata[15:0] : {2{host_wdata[7:0]}};
+    wire [6:0] wb_even_index = two_words && pos[0] ? host_index + 1'b1 : host_index;
+    always_ff @(posedge clk) begin
+        if (wbuf_write && (two_words || !pos[0]))
+            wbuf_even[{wb_slot, wb_even_index}] <= two_words && pos[0] ? host_wdata[31:16] :
+                                                   two_words ? host_wdata[15:0] : wb_word;
+        if (wbuf_write && (two_words || pos[0]))
+            wbuf_odd[{wb_slot, host_index}] <= two_words && !pos[0] ? host_wdata[31:16] :
+                                               two_words ? host_wdata[15:0] : wb_word;
+    end
+
     // Next CHS or LBA sector after a transfer.
     task automatic next_sector();
         logic [8:0] s;
@@ -371,11 +405,57 @@ module ide_disk #(
         drop_at <= at;
     endtask
 
-    // Abandon a command step (soft reset, diagnostics).
+    // Send n sectors of the write buffer from wb_lo on to the card, for lba
+    // on. The command waits in P_WRITE.
+    task automatic commit_batch(input logic [5:0] n, input logic [31:0] lba);
+        write_lba <= lba;
+        write_count <= n;
+        write_from <= wb_lo;
+        write_zero <= 0;
+        write_want <= 1;
+        write_owned <= 1;
+        wb_lo <= wb_lo + n[4:0];
+        wb_lba <= lba + 32'(n);
+        wb_count <= 0;
+        phase <= P_WRITE;
+    endtask
+
+    // A PIO write's sector is done: the interrupt (once per block for WRITE
+    // MULTIPLE) and the next sector's DRQ.
+    task automatic sector_written();
+        if (command != WRITE_MULTIPLE || blockcount + 1'b1 >= blocksize || secount == 1) begin
+            raise_irq();
+            blockcount <= 0;
+        end else
+            blockcount <= blockcount + 1'b1;
+        secount <= secount - 1'b1;
+        phase <= P_IDLE;
+        if (secount != 1) begin
+            status <= DRQ | DRDY | DSC;
+            pos <= 0;
+            next_sector();
+        end else
+            status <= DRDY | DSC;
+    endtask
+
+    // Abandon a command step (soft reset, diagnostics). A PIO write's
+    // buffered sectors were reported done, so they still go to the card; a
+    // commit already asked for stays too.
     task automatic abort_command();
         phase <= P_IDLE;
         write_owned <= 0;
-        write_want <= 0;
+        wb_recheck <= 0;
+        if (write_zero)
+            write_want <= 0;
+        if (wb_count != 0 && !is_dma) begin
+            write_lba <= wb_lba;
+            write_count <= wb_count;
+            write_from <= wb_lo;
+            write_zero <= 0;
+            write_want <= 1;
+            wb_lo <= wb_lo + wb_count[4:0];
+        end
+        wb_count <= 0;
         active_read <= 0;
         dma_phase <= 0;
     endtask
@@ -402,6 +482,8 @@ module ide_disk #(
             write_want <= 0;
             write_owned <= 0;
             write_zero <= 0;
+            wb_count <= 0;
+            wb_recheck <= 0;
             sd_req <= 0;
             active_read <= 0;
             read_fault <= 0;
@@ -427,12 +509,19 @@ module ide_disk #(
                             win_size <= win_size + 6'(fetch_k);
                         end
                     end
+                end else if (write_owned && phase == P_WRITE && wb_recheck) begin
+                    // The sectors before one that did not follow them; now
+                    // that one.
+                    write_owned <= 0;
+                    wb_recheck <= 0;
+                    if (sd_error != 0)
+                        fail(UNC_ERR);
+                    else
+                        wait_for(1);
                 end else if (write_owned && phase == P_WRITE && is_dma) begin
                     write_owned <= 0;
-                    write_lba <= write_lba + 1'b1;
-                    dma_left <= dma_left - 1'b1;
                     phase <= P_IDLE;
-                    if (dma_left != 1) begin
+                    if (dma_left != 0) begin
                         status <= DRQ | DRDY | DSC;
                         pos <= 0;
                     end else
@@ -441,19 +530,7 @@ module ide_disk #(
                         fail(UNC_ERR);
                 end else if (write_owned && phase == P_WRITE) begin
                     write_owned <= 0;
-                    if (command != WRITE_MULTIPLE || blockcount + 1'b1 >= blocksize || secount == 1) begin
-                        raise_irq();
-                        blockcount <= 0;
-                    end else
-                        blockcount <= blockcount + 1'b1;
-                    secount <= secount - 1'b1;
-                    phase <= P_IDLE;
-                    if (secount != 1) begin
-                        status <= DRQ | DRDY | DSC;
-                        pos <= 0;
-                        next_sector();
-                    end else
-                        status <= DRDY | DSC;
+                    sector_written();
                     if (sd_error != 0)
                         fail(UNC_ERR);
                 end else if (write_owned && phase == P_FORMAT) begin
@@ -480,7 +557,8 @@ module ide_disk #(
                     sd_req <= 1;
                     sd_write <= 1;
                     sd_lba <= write_lba;
-                    sd_count <= 1;
+                    sd_count <= write_count;
+                    fetch_lo <= write_from;
                 end else if (fetch_go) begin
                     port_busy <= 1;
                     port_write <= 0;
@@ -606,35 +684,24 @@ module ide_disk #(
                             lba_addr[7:0] <= host_wdata[31:24];
                         end
                         if (data_access && (write_drq || dma_go)) begin
-                            if (two_words) begin
-                                if (pos[0]) begin
-                                    wbuf_odd[host_index] <= host_wdata[15:0];
-                                    wbuf_even[host_index + 1'b1] <= host_wdata[31:16];
-                                end else begin
-                                    wbuf_even[host_index] <= host_wdata[15:0];
-                                    wbuf_odd[host_index] <= host_wdata[31:16];
-                                end
-                            end else begin
-                                logic [15:0] word;
-                                word = data_lanes[1] ? host_wdata[15:0] : {2{host_wdata[7:0]}};
-                                if (pos[0])
-                                    wbuf_odd[host_index] <= word;
-                                else
-                                    wbuf_even[host_index] <= word;
-                            end
+                            // The data goes to the buffer (wbuf_write).
                             pos <= pos_next[7:0];
                             if (pos_next[8]) begin
                                 pos <= 0;
                                 status <= BSY;
                                 if (is_dma) begin
-                                    // Commit the sector at once; the last
-                                    // one ends the data phase.
-                                    write_zero <= 0;
-                                    write_want <= 1;
-                                    write_owned <= 1;
-                                    phase <= P_WRITE;
-                                    if (dma_left == 1)
-                                        dma_phase <= 0;
+                                    // Commit when the buffer is full or
+                                    // the data ends, else take the next
+                                    // sector.
+                                    dma_left <= dma_left - 1'b1;
+                                    if (wb_count == 6'(WRITE_BATCH - 1) || dma_left == 1) begin
+                                        commit_batch(wb_count + 1'b1, wb_lba);
+                                        if (dma_left == 1)
+                                            dma_phase <= 0;
+                                    end else begin
+                                        wb_count <= wb_count + 1'b1;
+                                        status <= DRQ | DRDY | DSC;
+                                    end
                                 end else
                                     wait_for(MIN_DELAY);
                             end
@@ -774,24 +841,31 @@ module ide_disk #(
                                 phase <= P_READ_WAIT;
                             end
                         end
+                        // A sector of a PIO write is in the buffer's next
+                        // slot. It joins the buffered ones if it follows
+                        // them (CHS sector 0 does not), else they go first.
                         WRITE, WRITE_NORETRY, WRITE_MULTIPLE: begin
-                            if (command == WRITE_MULTIPLE && blocksize == 0)
+                            if (wb_count != 0 && (range_bad || cur_lba != wb_lba + 32'(wb_count))) begin
+                                commit_batch(wb_count, wb_lba);
+                                wb_recheck <= 1;
+                            end else if (command == WRITE_MULTIPLE && blocksize == 0)
                                 fail(ABRT_ERR);
                             else if (range_bad)
                                 fail(IDNF_ERR);
+                            else if (wb_count == 6'(WRITE_BATCH - 1) || secount == 1)
+                                commit_batch(wb_count + 1'b1, wb_count == 0 ? cur_lba : wb_lba);
                             else begin
-                                write_lba <= cur_lba;
-                                write_zero <= 0;
-                                write_want <= 1;
-                                write_owned <= 1;
-                                phase <= P_WRITE;
+                                if (wb_count == 0)
+                                    wb_lba <= cur_lba;
+                                wb_count <= wb_count + 1'b1;
+                                sector_written();
                             end
                         end
                         WRITE_DMA, WRITE_DMA_ALT: begin
                             if (range_bad)
                                 fail(IDNF_ERR);
                             else begin
-                                write_lba <= cur_lba;
+                                wb_lba <= cur_lba;
                                 dma_left <= count;
                                 dma_phase <= 1;
                                 pos <= 0;
@@ -932,6 +1006,7 @@ module ide_disk #(
                             format_lba <= format_lba + 1'b1;
                             if (format_lba < capacity) begin
                                 write_lba <= format_lba;
+                                write_count <= 1;
                                 write_want <= 1;
                                 write_owned <= 1;
                             end
@@ -959,6 +1034,8 @@ module ide_disk #(
                 write_zero <= 0;
                 active_read <= 0;
                 abort_command();
+                write_want <= 0;
+                wb_count <= 0;
                 cmd_pending <= 0;
                 reset_count <= 0;
                 reset_pending <= 0;

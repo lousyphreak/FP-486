@@ -133,7 +133,7 @@ module sd_link #(
             cmd_state <= CMD_GAP;
             case (command)
                 6, 17, 18: data_state <= READ_START;
-                24: data_state <= WRITE_GAP;
+                24, 25: data_state <= WRITE_GAP;
                 7, 12: data_state <= WAIT_R1B;
                 default: data_state <= DATA_DONE;
             endcase
@@ -213,6 +213,7 @@ module sd_link #(
                         cmd_error <= 3;
                 end
                 CMD_DONE: ;
+                default: ;
             endcase
 
             case (data_state)
@@ -315,16 +316,24 @@ module sd_link #(
                     busy_guard <= 1;
                     data_state <= WAIT_BUSY;
                 end
+                // A multiple block write (CMD25) sends its next block once
+                // the card has taken this one; the host then sends CMD12.
                 WAIT_BUSY: if (sample_rising) begin
                     busy_guard <= 0;
-                    if (!busy_guard && dat_in)
-                        data_state <= DATA_DONE;
-                    else if (data_timeout) begin
+                    if (!busy_guard && dat_in) begin
+                        if (cmd_index == 25 && blocks_left != 1 && data_error == 0) begin
+                            blocks_left <= blocks_left - 1'b1;
+                            crc_bit <= 0;
+                            data_state <= WRITE_GAP;
+                        end else
+                            data_state <= DATA_DONE;
+                    end else if (data_timeout) begin
                         data_error <= 4;
                         data_state <= DATA_DONE;
                     end
                 end
                 DATA_DONE: ;
+                default: ;
             endcase
         end
     end

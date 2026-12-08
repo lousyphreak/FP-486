@@ -40,7 +40,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test synth-test ide-test ide-mutate fdc-test fdc-mutate
+.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash
 
 all: bios
@@ -255,6 +255,20 @@ build/sd-ide-tb/Vsd_ide_tb: $(SD_IDE_TB_RTL) rtl/storage/sim/sd_ide_tb.cpp
 	+verilator --cc --exe --build -j 8 --top-module sd_ide_tb --Mdir $(@D)/obj -CFLAGS "-O2 -std=c++20" \
 	    $(SD_IDE_TB_RTL) $(abspath rtl/storage/sim/sd_ide_tb.cpp)
 	cp $(@D)/obj/Vsd_ide_tb $@
+
+# sd_host and sd_link against a model of the card on the CMD and DAT0 lines.
+SD_HOST_TB_RTL := rtl/storage/sd_link.sv rtl/storage/sd_host.sv rtl/storage/sim/sd_host_tb.sv
+SD_HOST_SEEDS ?= 1 2 3 4
+SD_HOST_OPS ?= 300
+
+sd-host-test: build/sd-host-tb/Vsd_host_tb
+	printf "%s $(SD_HOST_OPS)\n" $(SD_HOST_SEEDS) | xargs -P $(MPU_JOBS) -L 1 $<
+
+build/sd-host-tb/Vsd_host_tb: $(SD_HOST_TB_RTL) rtl/storage/sim/sd_host_tb.cpp
+	mkdir -p $(@D)/obj
+	+verilator --cc --exe --build -j 8 --top-module sd_host_tb --Mdir $(@D)/obj -CFLAGS "-O2 -std=c++20" \
+	    $(SD_HOST_TB_RTL) $(abspath rtl/storage/sim/sd_host_tb.cpp)
+	cp $(@D)/obj/Vsd_host_tb $@
 
 # The floppy controller against QEMU's (MIT licence) at release v9.2.0:
 # fdc.c and the headers it needs, each fetched and checked, compiled as

@@ -26,7 +26,7 @@ module sd_host #(
     typedef enum logic [4:0] {
         POWER_UP, RESET_CARD, INTERFACE_COND, APP_CMD, OP_COND, CID, RCA, CSD,
         SELECT_CARD, BLOCK_LENGTH, CHECK_SPEED, SWITCH_SPEED, IDLE, READ_BLOCKS,
-        STOP_READ, WRITE_BLOCK, WRITE_STATUS, FAILED
+        STOP_READ, WRITE_BLOCKS, STOP_WRITE, WRITE_STATUS, FAILED
     } state_t;
     state_t state;
 
@@ -36,7 +36,7 @@ module sd_host #(
     logic [15:0] rca;
     logic [31:0] argument_sector;
     logic [5:0] transfer_count;
-    logic [7:0] read_error;
+    logic [7:0] transfer_error;
     logic waiting;
     wire sample_rising, command_done, hs_supported;
     wire [3:0] switch_function;
@@ -75,7 +75,12 @@ module sd_host #(
                 command_blocks = transfer_count;
             end
             STOP_READ: command = 12;
-            WRITE_BLOCK: begin command = 24; argument = argument_sector; end
+            WRITE_BLOCKS: begin
+                command = transfer_count == 1 ? 6'd24 : 6'd25;
+                argument = argument_sector;
+                command_blocks = transfer_count;
+            end
+            STOP_WRITE: command = 12;
             WRITE_STATUS: begin command = 13; argument = {rca, 16'b0}; end
             default: send_command = 0;
         endcase
@@ -121,7 +126,8 @@ module sd_host #(
                         argument_sector <= block_addressed ? sector : sector << 9;
                         transfer_count <= count;
                         error <= 0;
-                        state <= write ? WRITE_BLOCK : READ_BLOCKS;
+                        transfer_error <= 0;
+                        state <= write ? WRITE_BLOCKS : READ_BLOCKS;
                     end
                 end
                 FAILED: ;
@@ -194,7 +200,7 @@ module sd_host #(
                         end
                         READ_BLOCKS: begin
                             if (transfer_count != 1) begin
-                                read_error <= command_error;
+                                transfer_error <= command_error;
                                 state <= STOP_READ;
                             end else begin
                                 error <= command_error;
@@ -203,12 +209,18 @@ module sd_host #(
                             end
                         end
                         STOP_READ: begin
-                            error <= read_error != 0 ? read_error : command_error;
+                            error <= transfer_error != 0 ? transfer_error : command_error;
                             done <= 1;
                             state <= IDLE;
                         end
-                        WRITE_BLOCK: begin
-                            if (command_error == 0)
+                        // A multiple block write ends with CMD12 whatever
+                        // happened; either kind then checks the card's
+                        // status: back in tran and ready for data.
+                        WRITE_BLOCKS: begin
+                            if (transfer_count != 1) begin
+                                transfer_error <= command_error;
+                                state <= STOP_WRITE;
+                            end else if (command_error == 0)
                                 state <= WRITE_STATUS;
                             else begin
                                 error <= command_error;
@@ -216,8 +228,14 @@ module sd_host #(
                                 state <= IDLE;
                             end
                         end
+                        STOP_WRITE: begin
+                            if (transfer_error == 0)
+                                transfer_error <= command_error;
+                            state <= WRITE_STATUS;
+                        end
                         WRITE_STATUS: begin
-                            error <= command_error != 0 ? command_error :
+                            error <= transfer_error != 0 ? transfer_error :
+                                     command_error != 0 ? command_error :
                                      reply[12:8] == 5'b01001 ? 8'd0 : 8'd7;
                             done <= 1;
                             state <= IDLE;

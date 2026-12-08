@@ -40,6 +40,10 @@
 //  - A WRITE DMA whose table ends before its data aborts in both, but 86Box
 //    then writes nothing while the RTL has committed the whole sectors it
 //    received. The bench copies those sectors to 86Box's image.
+//  - The images are compared only while the RTL holds no sectors of a PIO
+//    write in its buffer: 86Box writes each sector as it is reported done,
+//    the RTL when the buffer fills or the data ends. A run that ends during
+//    such a write ends with a soft reset, which commits them.
 //  - The table pointers stay inside the 1 MiB memory: 86Box wraps them at
 //    the size of memory, the RTL keeps all 32 bits as the PIIX3 does.
 //  - Outside the DMA test steps, the bench stops the bus master before a DMA
@@ -96,7 +100,7 @@ static uint32_t sectors;
 
 // Coverage.
 static long n_access, n_reads, n_data_words, n_states, n_busy_access, n_reset_access, n_invalidate;
-static long n_cmd[256], n_ok[256], n_failed[256], n_card_reads, n_card_read_sectors, n_card_writes;
+static long n_cmd[256], n_ok[256], n_failed[256], n_card_reads, n_card_read_sectors, n_card_writes, n_card_write_sectors;
 static int last_cmd = -1;
 static unsigned cfg_heads = 16, cfg_sectors = 63, specify_heads, specify_sectors;
 
@@ -146,7 +150,7 @@ static void card_step() {
         card.write = t->sd_write;
         card.lba = t->sd_lba;
         card.count = t->sd_count;
-        if (card.count == 0 || card.count > (card.write ? 1u : 16u))
+        if (card.count == 0 || card.count > (card.write ? 32u : 16u))
             FAIL("card %s of %u sectors", card.write ? "write" : "read", card.count);
         if ((uint64_t)card.lba + card.count > sectors)
             FAIL("card %s of %u sectors at %u, past the image's %u", card.write ? "write" : "read", card.count,
@@ -177,6 +181,7 @@ static void card_step() {
             }
             if (card.index == card.count * 128) {
                 for (unsigned s = 0; s < card.count && !card.failing; s++) {
+                    n_card_write_sectors++;
                     image_write(rtl_image, card.lba + s, &card.data[s * 512]);
                     written.push_back(card.lba + s);
                 }
@@ -408,7 +413,7 @@ static void settle() {
     // when the drive reports the end must already be final.
     static std::vector<uint8_t> at_end;
     bool ended = false;
-    while (t->busy || t->bm_busy) {
+    while (t->busy || t->bm_busy || t->write_busy) {
         tick();
         if (!ended && !t->busy && !(t->status & 0x88) && t->bm_busy) {
             at_end = rtl_mem;
@@ -916,6 +921,20 @@ static void errors_scenario() {
     image_read(rtl_image, 2001, sector);
     if (sector[0] != 0x3c || sector[511] != 0x3c) FAIL("second written sector holds %02x", sector[0]);
 
+    // A 40-sector write: the buffer's 32 sectors reach the card, the last
+    // eight fail there.
+    card.fail_skip = 1;
+    card.fail_count = 1;
+    rtl_command(2100, 40, 0x30);
+    for (int s = 0; s < 40; s++) write_sector(0x10 + s);
+    expect_status("failed long write", 0x51, 0x40);
+    for (uint32_t s = 2100; s < 2140; s++) {
+        image_read(rtl_image, s, sector);
+        bool written = sector[0] == 0x10 + (s - 2100) && sector[511] == sector[0];
+        if (written != (s < 2132)) FAIL("long write: sector %u %s", s, written ? "written" : "not written");
+    }
+    if (card.fail_count != 0) FAIL("the long write's card error was not used");
+
     card.fail_skip = 1;
     card.fail_count = 1;
     rtl_command(3000, 3, 0x50);
@@ -948,16 +967,16 @@ static void errors_scenario() {
     rtl_command(6032, 8, 0x20);
     read_sectors("read before the ring", 6032, 8);
 
-    // A WRITE DMA whose second sector fails on the card: the first sector
-    // is written, the command ends with UNC.
-    for (uint32_t i = 0; i < 1536; i++) rtl_mem[0x20000 + i] = 0x40 + i / 512;
-    for (int b = 0; b < 8; b++) rtl_mem[0x1000 + b] = (b < 4 ? 0x20000u : 0x80000600u) >> (8 * (b & 3));
+    // A 40-sector WRITE DMA whose second commit fails on the card: the
+    // first 32 sectors are written, the command ends with UNC.
+    for (uint32_t i = 0; i < 40 * 512; i++) rtl_mem[0x20000 + i] = 0x40 + i / 512;
+    for (int b = 0; b < 8; b++) rtl_mem[0x1000 + b] = (b < 4 ? 0x20000u : 0x80005000u) >> (8 * (b & 3));
     bm_port(0, 1, true, 0x00);
     bm_port(4, 4, true, 0x1000);
     bm_port(0, 1, true, 0x01);
     card.fail_skip = 1;
     card.fail_count = 1;
-    rtl_command(7000, 3, 0xca);
+    rtl_command(7000, 40, 0xca);
     for (long n = 0; t->busy || t->bm_busy || (rtl_port(0x3f6, 1, false) & 0x88); n++) {
         tick();
         if (n > 20000000) {
@@ -967,10 +986,11 @@ static void errors_scenario() {
     }
     expect_status("failed DMA write", 0x51, 0x40);
     bm_port(0, 1, true, 0x00);
-    image_read(rtl_image, 7000, sector);
-    if (sector[0] != 0x40 || sector[511] != 0x40) FAIL("DMA write: first sector holds %02x", sector[0]);
-    image_read(rtl_image, 7001, sector);
-    if (sector[0] == 0x41) FAIL("DMA write: the failed sector was written");
+    for (uint32_t s = 7000; s < 7040; s++) {
+        image_read(rtl_image, s, sector);
+        bool written = sector[0] == 0x40 + (s - 7000) && sector[511] == sector[0];
+        if (written != (s < 7032)) FAIL("DMA write: sector %u %s", s, written ? "written" : "not written");
+    }
     if (card.fail_count != 0) FAIL("the DMA write's card error was not used");
 }
 
@@ -1026,10 +1046,12 @@ static void fuzz(long steps) {
         if (t->busy && t->phase == P_DELAY && t->delay > 20 && ref_device_pending() && chance(30))
             port(0x3f6, 1, false);
         if (t->busy && chance(25)) busy_actions();
-        if (check_images_each_step && !t->busy && !t->bm_busy) check_images_now();
+        // Not while a PIO write holds sectors that 86Box has written.
+        if (check_images_each_step && !t->busy && !t->bm_busy && !t->write_busy && !t->write_buffered)
+            check_images_now();
         if (step % 256 == 255) {
             settle();
-            compare_images();
+            if (!t->write_buffered) compare_images();
         }
     }
 }
@@ -1080,15 +1102,22 @@ int main(int argc, char **argv) {
 
     settle();
     if (t->resetting) finish_reset();
+    // A soft reset commits what a PIO write left in the buffer.
+    if (t->write_buffered) {
+        write_devctl(true, nien_on);
+        write_devctl(false, nien_on);
+        finish_reset();
+        settle();
+    }
     for (int quiet = 0; quiet < 200; quiet = card.state == Card::IDLE && !t->sd_req ? quiet + 1 : 0) tick();
     compare_images();
 
     std::printf("%s %s seed %llu: %ld steps, %ld accesses (%ld reads, %ld while busy, %ld during resets), "
-                "%ld data words, %ld state checks, %ld invalidations, card %ld reads (%ld sectors) %ld writes, "
+                "%ld data words, %ld state checks, %ld invalidations, card %ld reads (%ld sectors) %ld writes (%ld sectors), "
                 "%llu clocks, %d errors\n",
                 errors ? "FAILED" : "PASSED", name, (unsigned long long)seed, steps, n_access, n_reads, n_busy_access,
                 n_reset_access, n_data_words, n_states, n_invalidate, n_card_reads, n_card_read_sectors,
-                n_card_writes, (unsigned long long)now, errors);
+                n_card_writes, n_card_write_sectors, (unsigned long long)now, errors);
     std::printf("  DMA: %ld commands (%ld started late, %ld short tables, %ld long), %ld descriptors, "
                 "%ld line reads, %ld line writes\n",
                 n_dma_cmd, n_dma_late, n_dma_short, n_dma_long, n_dma_prd, n_mem_reads, n_mem_writes);

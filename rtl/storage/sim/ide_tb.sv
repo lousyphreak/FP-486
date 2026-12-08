@@ -33,7 +33,7 @@ module ide_tb #(
     output wire [15:0]  mem_sel,
     input  wire         mem_ack,
     input  wire [127:0] mem_rdata,
-    output wire         busy, resetting, bm_busy,
+    output wire         busy, resetting, bm_busy, write_busy, write_buffered,
     output wire [2:0]   phase,
     output wire [23:0]  reset_count,
     output wire [15:0]  delay,
@@ -58,6 +58,11 @@ module ide_tb #(
         .dma_stb, .dma_wide, .dma_abort, .dma_flushed, .dma_wdata,
         .mem_req, .mem_we, .mem_addr, .mem_wdata, .mem_sel, .mem_ack, .mem_rdata, .busy(bm_busy)
     );
+    // A commit asked for or running, which a soft reset may leave behind.
+    assign write_busy = dut.write_want || (dut.port_busy && dut.port_write);
+    // Sectors of a PIO write reported done but not yet sent to the card,
+    // which 86Box has already written.
+    assign write_buffered = dut.wb_count != 0;
     assign phase = dut.phase;
     assign reset_count = dut.reset_count;
     assign delay = dut.delay;
