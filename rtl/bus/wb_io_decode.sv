@@ -5,18 +5,21 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     input  wire         clk, reset, cyc, stb, load,
     input  wire [15:2]  load_addr,
     input  wire [3:0]   load_sel,
+    // The bus master's I/O block (PCI 00:01.1 BAR4 and its command bit 0).
+    input  wire [15:4]  bmiba,
+    input  wire         bm_io_enable,
     output wire         com_cyc, com_baud_port, pic_cyc, pit_cyc, pit_system_port, rtc_cyc, kbd_cyc, fast_a20_port, sd_cyc, perf_cyc, vga_cyc,
     output wire         dma_cyc, dma_page_port, mixer_cyc, opl_cyc, dsp_cyc, vga_timing_port, vesa_port,
     output wire         mpu_cyc, sc55_cyc, sbcfg_cyc,
-    output wire         pico_cyc, ide_cyc, ide_ctrl_cyc, fdc_cyc,
+    output wire         pico_cyc, ide_cyc, ide_ctrl_cyc, fdc_cyc, pci_cyc, bm_cyc,
     output wire [1:0]   led_cyc,
     input  wire         com_ack, pic_ack, pit_ack, rtc_ack, kbd_ack, sd_ack, perf_ack, vga_ack,
     input  wire         dma_ack, dma_busy, mixer_ack, opl_ack, dsp_ack, mpu_ack, sc55_ack, sbcfg_ack,
-    input  wire         pico_ack, ide_ack, fdc_ack,
+    input  wire         pico_ack, ide_ack, fdc_ack, pci_ack, bm_ack,
     input  wire [1:0]   led_ack,
     input  wire [31:0]  com_rdata, pic_rdata, pit_rdata, rtc_rdata, kbd_rdata, sd_rdata, perf_rdata, vga_rdata,
     input  wire [31:0]  dma_rdata, mixer_rdata, opl_rdata, dsp_rdata, mpu_rdata, sc55_rdata, sbcfg_rdata,
-    input  wire [31:0]  pico_rdata, ide_rdata, fdc_rdata,
+    input  wire [31:0]  pico_rdata, ide_rdata, fdc_rdata, pci_rdata, bm_rdata,
     input  wire         vga_underrun, vga_frame_visible, vga_stall,
     input  wire [7:0]   led_brightness [0:1],
     output wire         ack, stall,
@@ -26,10 +29,11 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
         logic vga, vga_timing, vesa, vga_status;
         logic [1:0] led;
         logic pic, pit_system, pit, rtc, dma_page, dma, mixer, opl, dsp, mpu, sc55, sbcfg, pico;
-        logic fast_a20, kbd, com_baud, com, sd, perf, ide_cmd, ide_ctrl, fdc;
+        logic fast_a20, kbd, com_baud, com, sd, perf, ide_cmd, ide_ctrl, fdc, pci, bm;
     } decode_t;
 
-    function automatic decode_t decode(input logic [15:2] addr, input logic [3:0] sel);
+    function automatic decode_t decode(input logic [15:2] addr, input logic [3:0] sel, input logic [15:4] bm_base,
+                                       input logic bm_enabled);
         logic [15:0] port_addr;
         decode_t d;
         port_addr = {addr, 2'b00};
@@ -64,12 +68,21 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
         d.ide_cmd = port_addr == 16'h01f0 || port_addr == 16'h01f4;
         d.ide_ctrl = port_addr == 16'h03f4 && sel[2];
         d.fdc = (port_addr == 16'h03f0 && |sel) || (port_addr == 16'h03f4 && |(sel & 4'b1011));
+        // Configuration mechanism #1: the address register takes dword
+        // accesses only, so CF9h and the bytes around it stay unclaimed.
+        d.pci = (port_addr == 16'h0cf8 && sel == 4'hf) || port_addr == 16'h0cfc;
+        // A PCI function decodes positively: its block wins over the ports
+        // of the board's ISA-style devices.
+        if (bm_enabled && bm_base != 0 && port_addr[15:4] == bm_base) begin
+            d = '0;
+            d.bm = 1'b1;
+        end
         return d;
     endfunction
 
     decode_t d = '0;
     always_ff @(posedge clk)
-        if (load) d <= decode(load_addr, load_sel);
+        if (load) d <= decode(load_addr, load_sel, bmiba, bm_io_enable);
 
     wire vga_selected = d.vga;
     assign vga_timing_port = d.vga_timing;
@@ -107,6 +120,8 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     wire ide_selected = ide_cmd_selected || ide_ctrl_selected;
     wire fdc_selected = d.fdc;
     wire ide_fdc_ack = fdc_selected ? fdc_ack : ide_ack;
+    wire pci_selected = d.pci;
+    wire bm_selected = d.bm;
     wire [31:0] ide_fdc_rdata = !fdc_selected ? ide_rdata :
                                 ide_ctrl_selected ? {fdc_rdata[31:24], ide_rdata[23:16], fdc_rdata[15:0]} : fdc_rdata;
     assign led_cyc = {2{cyc}} & led_selected;
@@ -128,6 +143,8 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     assign ide_cyc = cyc && ide_cmd_selected;
     assign ide_ctrl_cyc = cyc && ide_ctrl_selected;
     assign fdc_cyc = cyc && fdc_selected;
+    assign pci_cyc = cyc && pci_selected;
+    assign bm_cyc = cyc && bm_selected;
 
     logic unmapped_ack = 1'b0;
     always_ff @(posedge clk)
@@ -135,13 +152,15 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
                         !com_selected && !pic_selected && !pit_selected && !rtc_selected &&
                         !dma_selected && !sound_selected && !mpu_selected && !sc55_selected && !sbcfg_selected &&
                         !kbd_selected && !sd_selected && !perf_selected && !vga_selected && !pico_selected &&
-                        !ide_selected && !fdc_selected;
+                        !ide_selected && !fdc_selected && !pci_selected && !bm_selected;
 
     assign ack = |led_ack || com_ack || pic_ack || kbd_pit_ack || rtc_ack || dma_ack || sound_ack ||
                  mpu_ack || sc55_ack || sbcfg_ack || sd_ack || perf_ack || vga_ack || pico_ack || ide_fdc_ack ||
-                 unmapped_ack;
+                 pci_ack || bm_ack || unmapped_ack;
     assign stall = (dma_selected && dma_busy) || (vga_selected && vga_stall);
-    assign rdata = vga_status ? {30'b0, vga_frame_visible, vga_underrun} :
+    assign rdata = bm_selected ? bm_rdata :
+                   pci_selected ? pci_rdata :
+                   vga_status ? {30'b0, vga_frame_visible, vga_underrun} :
                    vga_selected ? vga_rdata :
                    com_selected ? com_rdata :
                    led_selected[0] ? {24'hffffff, led_brightness[0]} :

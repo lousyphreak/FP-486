@@ -13,7 +13,7 @@ module cpu486_wishbone #(
     input  wire [3:0]   cpu_be_n,
     input  wire [31:0]  cpu_data_in,
     input  wire         cpu_hlda, cpu_hitm_n, dma_snoop_req, dma_snoop_write,
-    input  wire [23:4]  dma_snoop_addr,
+    input  wire [31:4]  dma_snoop_addr,
     output wire         cpu_hold, cpu_eads_n, cpu_inv, cpu_addr_oe, dma_snoop_grant,
     output logic [31:4] cpu_snoop_addr,
     output logic        cpu_rdy_n = 1'b1, cpu_brdy_n = 1'b1,
@@ -95,7 +95,7 @@ module cpu486_wishbone #(
                     snoop_state <= SNOOP_HOLD;
                 SNOOP_HOLD: if (hold_acknowledged && state == IDLE && !posted_busy) begin
                     // CPU I/O can still change the DMA address until HLDA.
-                    cpu_snoop_addr <= {8'b0, dma_snoop_addr};
+                    cpu_snoop_addr <= dma_snoop_addr;
                     invalidate <= dma_snoop_write;
                     snoop_state <= dma_snoop_req ? SNOOP_ADDRESS : SNOOP_RELEASE;
                 end

@@ -34,6 +34,13 @@ int  ref_board_pending(void);
 void ref_fire_device(void);
 void ref_fire_board(void);
 
+/* The bus master: memory of the given size in KiB that it reads and writes,
+ * and its registers (0-7 primary channel, 8-15 secondary). */
+void    ref_memory(uint8_t *mem, uint32_t kib);
+uint8_t ref_bm_inb(int port);
+void    ref_bm_outb(int port, uint8_t val);
+int     ref_bm_active(void);
+
 int ref_irq(void);
 int ref_status(void);
 int ref_command(void);

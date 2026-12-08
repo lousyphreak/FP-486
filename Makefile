@@ -17,14 +17,15 @@ OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
 RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
 	board/pico_link_phy.sv board/pico_frame_io.sv board/pico_peripherals.sv \
-	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv cpu/cpu486_wishbone.sv \
+	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv bus/dma_line_mux.sv bus/pci_config.sv \
+	cpu/cpu486_wishbone.sv \
 	memory/rom_shadow.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv io/media_keys.sv \
 	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
 	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv io/fdc.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
 	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
-	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv \
+	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv storage/ide_busmaster.sv \
 	debug/ram_counters.sv)
 SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
 RTL += $(SC55_RTL)
@@ -39,7 +40,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test synth-test ide-test ide-mutate fdc-test fdc-mutate
+.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test synth-test ide-test ide-mutate fdc-test fdc-mutate
 .PHONY: pico-link program flash
 
 all: bios
@@ -200,16 +201,18 @@ IDE_REF_TAG := 4fef696a4eead1d55a28d6ac0e5bd2864e5454da
 IDE_REF_DIR := build/ide-tb/reference
 IDE_REF_FILES := \
 	disk/hdc_ide.c:b97bc422d62b4f83c80a5bbd5357206975a2695359947ad03901f74b323b6480 \
+	disk/hdc_ide_sff8038i.c:00d553089489f1e3b9a8cc3755bba349ca2252b847da6c5aa780576addd20dae \
 	include/86box/86box.h:fffcc646df84cf0b7ae948d140a8191d9f3d5f93f7975c2e337c8a82743610a1 \
 	include/86box/device.h:52057b63c3939a034ecee512ae8700668a3e69daa3516d066185506bd123a1d0 \
 	include/86box/hdc.h:a952431755534e309fc7e35206bcf9d22fcaaafae67f3d89b5e08a60f330319a \
 	include/86box/hdc_ide.h:99fe02932376a6c162b0f8b1aa16094b123927d3a936250b18e1087e3e915fd0 \
+	include/86box/hdc_ide_sff8038i.h:64a512dc138f1b85b46c2d9f68d06ac3cd09be846d490abff9f6611b7abf14ff \
 	include/86box/hdd.h:3828225f3645468d6f048e5a0179299656173e1675b6c402f51b1c29ce2cdcb9 \
 	include/86box/scsi_device.h:8a896b9f0b2936211fe011a4f8463891acf4cad7321d77e09cb790628e0cf323 \
 	include/86box/timer.h:68cb966361fd1ff49b9251fd335b1bcc0cf394bddc0564978a61374420b9a224
 IDE_REF_STUBS := cpu.h $(addprefix 86box/,machine.h io.h mca.h mem.h pic.h rom.h pci.h isapnp.h cdrom.h plat.h ui.h \
-	rdisk.h version.h)
-IDE_TB_RTL := rtl/storage/ide_disk.sv rtl/storage/sim/ide_tb.sv
+	rdisk.h version.h scsi_disk.h scsi_cdrom.h dma.h keyboard.h mo.h plat_unused.h)
+IDE_TB_RTL := rtl/storage/ide_disk.sv rtl/storage/ide_busmaster.sv rtl/storage/sim/ide_tb.sv
 IDE_SCENARIOS := absent tiny small hdd big huge
 IDE_SEEDS ?= 1 2 3 4
 IDE_STEPS ?= 3000
@@ -349,6 +352,14 @@ build/mixer-tb/Vaudio_mixer: rtl/audio/audio_mixer.sv rtl/audio/sim/audio_mixer_
 	mkdir -p $(@D)
 	+verilator --cc --exe --build -j 8 --top-module audio_mixer --Mdir $(@D) -CFLAGS -O2 \
 	    rtl/audio/audio_mixer.sv $(abspath rtl/audio/sim/audio_mixer_tb.cpp)
+
+pci-test: build/pci-tb/Vpci_tb
+	printf "%s 200000\n" 1 2 3 4 | xargs -P 4 -L 1 $<
+
+build/pci-tb/Vpci_tb: rtl/bus/pci_config.sv rtl/bus/wb_io_decode.sv rtl/bus/sim/pci_tb.sv rtl/bus/sim/pci_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module pci_tb --Mdir $(@D) -CFLAGS -O2 \
+	    rtl/bus/pci_config.sv rtl/bus/wb_io_decode.sv rtl/bus/sim/pci_tb.sv $(abspath rtl/bus/sim/pci_tb.cpp)
 
 media-keys-test: build/media-keys-tb/Vmedia_keys
 	$<

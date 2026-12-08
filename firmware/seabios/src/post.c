@@ -149,6 +149,8 @@ platform_hardware_setup(void)
     // Platform specific setup
     qemu_platform_setup();
     coreboot_platform_setup();
+    if (CONFIG_QMTECH_486)
+        qmtech_pci_setup();
 
     // Setup timers and periodic clock interrupt
     timer_setup();

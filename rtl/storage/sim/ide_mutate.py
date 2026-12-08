@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Break the IDE hard disk RTL on purpose and check that the benches notice.
 
-Each mutation edits a copy of ide_disk.sv (checked by ide_tb against 86Box) or
-of sd_disk.sv (checked by sd_ide_tb, the card shared with the BIOS engine),
+Each mutation edits a copy of ide_disk.sv or ide_busmaster.sv (checked by
+ide_tb against 86Box) or of sd_disk.sv (checked by sd_ide_tb, the card shared
+with the BIOS engine),
 builds the testbench with it and runs a few image sizes and seeds, until one
 fails. A mutation that passes them all is reported as missed.
 """
@@ -19,16 +20,18 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent.parent
 IDE = "rtl/storage/ide_disk.sv"
 SD = "rtl/storage/sd_disk.sv"
+BM = "rtl/storage/ide_busmaster.sv"
 # Per edited file: the testbench's top, sources, C++ bench, whether it links
 # the 86Box reference, and its runs.
 BENCHES = {
-    IDE: ("ide_tb", [IDE, "rtl/storage/sim/ide_tb.sv"], "ide_tb.cpp", True,
+    IDE: ("ide_tb", [IDE, BM, "rtl/storage/sim/ide_tb.sv"], "ide_tb.cpp", True,
           [["errors", "1", "0"]] + [[scenario, str(seed), "10000"] for seed, scenario in
                                     enumerate(["hdd", "small", "huge", "big", "hdd", "small", "huge", "big"], 1)]),
     SD: ("sd_ide_tb", ["rtl/storage/sim/sd_host_model.sv", SD, IDE, "rtl/io/fdc.sv", "rtl/storage/sim/sd_ide_tb.sv"],
          "sd_ide_tb.cpp",
          False, [[str(seed), "4000"] for seed in range(1, 5)]),
 }
+BENCHES[BM] = BENCHES[IDE]
 
 # (name, original text, mutated text)
 MUTATIONS = [
@@ -53,13 +56,13 @@ MUTATIONS = [
      "wire [11:0] ring_fill_addr = sd_buf_addr;"),
     ("32-bit read from an odd word", "rdata[31:16] = ring_odd_start ? ring_even_q : ring_odd_q;",
      "rdata[31:16] = ring_odd_q;"),
-    ("32-bit write to an odd word", "wbuf_even[host_index + 1'b1] <= wdata[31:16];",
-     "wbuf_even[host_index] <= wdata[31:16];"),
-    ("byte write not repeated", "word = data_lanes[1] ? wdata[15:0] : {2{wdata[7:0]}};",
-     "word = data_lanes[1] ? wdata[15:0] : {8'h00, wdata[7:0]};"),
-    ("status read keeps the interrupt", "if (addr && lane == 3 && !cur_dev)\n                                irqstat <= 0;",
+    ("32-bit write to an odd word", "wbuf_even[host_index + 1'b1] <= host_wdata[31:16];",
+     "wbuf_even[host_index] <= host_wdata[31:16];"),
+    ("byte write not repeated", "word = data_lanes[1] ? host_wdata[15:0] : {2{host_wdata[7:0]}};",
+     "word = data_lanes[1] ? host_wdata[15:0] : {8'h00, host_wdata[7:0]};"),
+    ("status read keeps the interrupt", "if (host_addr && lane == 3 && !cur_dev)\n                                irqstat <= 0;",
      "if (1'b0)\n                                irqstat <= 0;"),
-    ("READ MULTIPLE interrupts every sector", "if (command != READ_MULTIPLE || blockcount == 0)", "if (1'b1)"),
+    ("READ MULTIPLE interrupts every sector", "if (!is_dma && (command != READ_MULTIPLE || blockcount == 0))", "if (!is_dma)"),
     ("WRITE MULTIPLE misses the last interrupt", "blockcount + 1'b1 >= blocksize || secount == 1) begin",
      "blockcount + 1'b1 >= blocksize) begin"),
     ("SET MULTIPLE accepts 1", "if (secount < 2 ||", "if (secount < 1 ||"),
@@ -72,7 +75,7 @@ MUTATIONS = [
     ("reset release from the slave keeps it selected",
      "                                status <= DRDY | DSC;\n                                cur_dev <= 0;\n",
      "                                status <= DRDY | DSC;\n"),
-    ("diagnostics end without an interrupt", "                        diag <= 0;\n                        irqstat <= 1;\n",
+    ("diagnostics end without an interrupt", "                        diag <= 0;\n                        raise_irq();\n",
      "                        diag <= 0;\n"),
     ("device control keeps the diagnostics interrupt",
      "                        diag <= 0;\n                        if (wdata[18] && !srst) begin",
@@ -89,10 +92,52 @@ MUTATIONS = [
     ("fetch ignores the ring's room", "wire [5:0] fetch_now = room < want16 ? room : want16;",
      "wire [5:0] fetch_now = want16;"),
     ("SPECIFY cylinders not truncated", "spec_cyl <= div_quotient[15:0];", "spec_cyl <= 16'hffff;"),
-    ("SET FEATURES accepts PIO 4", "(secount[7:3] == 1 && secount[2:0] <= 3)", "(secount[7:3] == 1 && secount[2:0] <= 4)"),
-    ("write error ignored", "                    if (sd_error != 0)\n                        fail(UNC_ERR);\n", ""),
+    ("SET FEATURES accepts PIO 5", "(secount[7:3] == 1 && secount[2:0] <= 4)", "(secount[7:3] == 1 && secount[2:0] <= 5)"),
+    ("write error ignored", "                        status <= DRDY | DSC;\n                    if (sd_error != 0)\n                        fail(UNC_ERR);\n",
+     "                        status <= DRDY | DSC;\n"),
+    ("DMA write error ignored", "                        finish();\n                    if (sd_error != 0)\n                        fail(UNC_ERR);\n",
+     "                        finish();\n"),
+    ("DMA direction always from the drive", "assign dma_to_drive = is_dma_write;", "assign dma_to_drive = 1'b0;"),
+    ("DMA read moves one sector too many", "if (dma_left != 1)\n                                        phase <= P_READ_WAIT;",
+     "if (dma_left != 0)\n                                        phase <= P_READ_WAIT;"),
+    ("DMA read ends before the bus master's writes", "P_DMA_END: if (dma_flushed)", "P_DMA_END: if (1'b1)"),
+    ("DMA write keeps asking after the last sector", "if (dma_left == 1)\n                                        dma_phase <= 0;",
+     "if (1'b0)\n                                        dma_phase <= 0;"),
+    ("DMA write commits every sector to one LBA",
+     "write_lba <= write_lba + 1'b1;\n                    dma_left <= dma_left - 1'b1;",
+     "dma_left <= dma_left - 1'b1;"),
+    ("table overrun ignored by the drive", "if (dma_abort && dmarq) begin", "if (1'b0) begin"),
+    ("wide DMA strobe moves one word", "dma_wide ? 4'b1111 : 4'b0011", "4'b0011"),
+    ("no interrupt update when nIEN clears", "if (nien && !wdata[17])\n                            irq_event <= 1;", ""),
+    ("IDENTIFY shows Ultra DMA as multiword", "88: return {xfer_mode == 2'd3 ?", "88: return {xfer_mode == 2'd2 ?"),
+    ("SET FEATURES accepts Ultra DMA 6", "(secount[7:3] == 8 && secount[2:0] <= 5)", "(secount[7:3] == 8 && secount[2:0] <= 6)"),
 ]
-MUTATIONS = [(IDE, *m) for m in MUTATIONS] + [(SD, *m) for m in [
+BM_MUTATIONS = [
+    ("descriptor count keeps bit 0", "line_data[32 * ptr_cur[3:2] +: 16] & 16'hfffe;", "line_data[32 * ptr_cur[3:2] +: 16];"),
+    ("descriptor count 0 is not 64 KiB", "count <= {prd_count == 0, prd_count};", "count <= {1'b0, prd_count};"),
+    ("end of table from bit 30", "eot <= line_data[32 * ptr_cur[3:2] + 31];", "eot <= line_data[32 * ptr_cur[3:2] + 30];"),
+    ("exact end of table stays active", "if (count == 0 && eot)\n                                active[0] <= 1'b0;",
+     "if (1'b0)\n                                active[0] <= 1'b0;"),
+    ("command end keeps the error bit", "error[0] <= 1'b0;\n                            if (count == 0 && eot)",
+     "if (count == 0 && eot)"),
+    ("table overrun sets no error", "error[0] <= 1'b1;\n                            dma_abort <= 1'b1;", "dma_abort <= 1'b1;"),
+    ("next descriptor never fetched", "end else if (dmarq) begin\n                            prd_half <= 1'b0;",
+     "end else if (1'b0) begin\n                            prd_half <= 1'b0;"),
+    ("last partial line not written", "if (line_mask != 0)\n                            state <= S_FLUSH;\n                        else begin",
+     "if (1'b0)\n                            state <= S_FLUSH;\n                        else begin"),
+    ("read line reused for another address", "if (!line_valid || !line_hit) begin", "if (!line_valid) begin"),
+    ("line written at the current position", "mem_addr <= line;\n                        mem_sel <= line_mask;",
+     "mem_addr <= mem_pos[31:4];\n                        mem_sel <= line_mask;"),
+    ("written line mask kept", "if (mem_we)\n                    line_mask <= '0;", "if (mem_we)\n                    ;"),
+    ("interrupt bit without an interrupt update", "if (irq && irq_event)", "if (irq)"),
+    ("status bit 2 clears the error bit", "if (v[1]) error[c] <= 1'b0;", "if (v[2]) error[c] <= 1'b0;"),
+    ("table pointer drops bit 2", "ptr[c][7:2] <= v[7:2];", "ptr[c][7:2] <= {v[7:3], 1'b0};"),
+    ("stop leaves the engine active", "active[c] <= 1'b0;\n                                    if (!c && !xfer)",
+     "if (!c && !xfer)"),
+    ("secondary start loads the primary engine", "if (!c) begin\n                                        ptr_cur <= ptr[c];",
+     "if (1'b1) begin\n                                        ptr_cur <= ptr[c];"),
+]
+MUTATIONS = [(IDE, *m) for m in MUTATIONS] + [(BM, *m) for m in BM_MUTATIONS] + [(SD, *m) for m in [
     ("IDE fetch writes the BIOS buffer", "if (card_buffer_we && !host_drive)", "if (card_buffer_we && !host_fdc)"),
     ("IDE write keeps the BIOS cache", "                    if (ide_write)\n                        cache_count <= 0;\n", ""),
     ("BIOS write does not invalidate the drive",

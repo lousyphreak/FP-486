@@ -47,6 +47,8 @@ module dma_tb (
     wire [31:0] dma_rdata;
     wb_io_decode #(.VGA_ENABLED(1'b0)) io_bus (
         .clk, .reset, .cyc(io_cyc), .stb(io_stb), .load(!io_cyc), .load_addr(io_addr), .load_sel(io_sel),
+        .bmiba(12'h000), .bm_io_enable(1'b0), .pci_cyc(), .pci_ack(1'b0), .pci_rdata('1), .bm_cyc(), .bm_ack(1'b0),
+        .bm_rdata('1),
         .com_cyc(), .com_baud_port(), .pic_cyc(), .pit_cyc(), .pit_system_port(), .rtc_cyc(), .kbd_cyc(),
         .fast_a20_port(), .sd_cyc(), .perf_cyc(), .vga_cyc(), .dma_cyc, .dma_page_port(), .mixer_cyc(),
         .opl_cyc(), .dsp_cyc(), .vga_timing_port(), .vesa_port(), .mpu_cyc(), .sc55_cyc(), .sbcfg_cyc(), .led_cyc(),
@@ -92,7 +94,7 @@ module dma_tb (
     wb_ram_arbiter arbiter (
         .clk, .reset,
         .cpu_cyc, .cpu_stb, .cpu_we, .cpu_lock(1'b0), .cpu_addr_stable(1'b1), .cpu_addr, .cpu_sel, .cpu_wdata, .cpu_stall, .cpu_ack,
-        .dma_req(mem_req), .dma_we(mem_we), .dma_addr(mem_addr), .dma_wdata(mem_wdata), .dma_sel(mem_sel),
+        .dma_req(mem_req), .dma_we(mem_we), .dma_addr({8'b0, mem_addr}), .dma_wdata(mem_wdata), .dma_sel(mem_sel),
         .dma_snoop_req, .dma_snoop_grant, .dma_busy, .dma_ack(mem_ack), .dma_rdata(mem_rdata),
         .copy_active(1'b0), .copy_stb(1'b0), .copy_addr('0), .copy_wdata('0), .copy_stall(), .copy_ack(),
         .ram_cyc, .ram_stb, .ram_we, .ram_lock, .ram_addr_stable, .ram_addr, .ram_sel, .ram_wdata, .ram_stall, .ram_ack, .ram_rdata

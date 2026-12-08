@@ -128,8 +128,8 @@ module qmtech_486 #(
 
     wire dma_snoop_req, dma_snoop_grant;
     wire dma_we;
-    // The DMA controllers move whole 16-byte lines.
-    wire [23:4] dma_mem_addr;
+    // The DMA controllers and the IDE bus master move whole 16-byte lines.
+    wire [31:4] dma_mem_addr;
     cpu486_wishbone #(.REGISTER_CPU_INPUTS(REGISTER_CPU_INPUTS), .FAST_KEN(FAST_KEN), .KEN_EXTRA_CYCLE(KEN_EXTRA_CYCLE)) bridge (
         .clk(wb_clk), .reset(cpu_reset), .memory_reset(!clock_ready),
         .sample_address, .sample_write, .launch_reply, .complete_reply,
@@ -297,6 +297,18 @@ module qmtech_486 #(
     wire [5:0] ide_count;
     wire [7:0] ide_error;
     wire [11:0] ide_buf_addr;
+    // The PIIX3 IDE bus master between the drive and the DMA line port.
+    wire ide_dmarq, ide_dma_to_drive, ide_dma_last_word, ide_dma_pending, ide_dma_stb, ide_dma_wide;
+    wire ide_dma_abort, ide_dma_flushed, ide_dma_ack, ide_irq_event;
+    wire [31:0] ide_dma_wdata;
+    wire pci_cyc, pci_ack, bm_cyc, bm_ack, bm_io_enable, bm_master_enable;
+    wire [31:0] pci_rdata, bm_rdata;
+    wire [15:4] bmiba;
+    wire isa_mem_req, isa_mem_we, isa_mem_ack, bm_mem_req, bm_mem_we, bm_mem_ack;
+    wire [23:4] isa_mem_addr;
+    wire [31:4] bm_mem_addr;
+    wire [127:0] isa_mem_wdata, bm_mem_wdata;
+    wire [15:0] isa_mem_sel, bm_mem_sel;
     wire fdc_cyc, fdc_ack, fdc_irq, fdc_dreq, fdc_req, fdc_write, fdc_accept, fdc_done, fdc_buf_we, fdc_mount;
     wire [31:0] fdc_rdata, fdc_lba, fdc_buf_wdata, fdc_buf_rdata, fdc_sectors;
     wire [7:0] fdc_error, fdc_dma_wdata, dma_terminal;
@@ -306,7 +318,7 @@ module qmtech_486 #(
     wire [31:0] vga_io_rdata;
     wb_io_decode #(.VGA_ENABLED(DDR3_ENABLED)) io_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb),
-        .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel),
+        .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel), .bmiba, .bm_io_enable,
         .com_cyc, .com_baud_port, .pic_cyc, .pit_cyc, .pit_system_port, .rtc_cyc,
         .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc, .led_cyc,
         .com_ack, .pic_ack, .pit_ack, .rtc_ack, .kbd_ack, .sd_ack, .perf_ack, .led_ack,
@@ -324,6 +336,7 @@ module qmtech_486 #(
         .sbcfg_cyc, .sbcfg_ack, .sbcfg_rdata,
         .pico_cyc, .pico_ack, .pico_rdata,
         .ide_cyc, .ide_ctrl_cyc, .ide_ack, .ide_rdata, .fdc_cyc, .fdc_ack, .fdc_rdata,
+        .pci_cyc, .pci_ack, .pci_rdata, .bm_cyc, .bm_ack, .bm_rdata,
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );
 
@@ -491,7 +504,36 @@ module qmtech_486 #(
         .sd_req(ide_req), .sd_write(ide_write), .sd_lba(ide_lba), .sd_count(ide_count),
         .sd_accept(ide_accept), .sd_done(ide_done), .sd_error(ide_error),
         .sd_buf_addr(ide_buf_addr), .sd_buf_we(ide_buf_we), .sd_buf_wdata(ide_buf_wdata),
-        .sd_buf_rdata(ide_buf_rdata), .busy(), .resetting()
+        .sd_buf_rdata(ide_buf_rdata),
+        .dmarq(ide_dmarq), .dma_to_drive(ide_dma_to_drive), .dma_last_word(ide_dma_last_word),
+        .dma_pending(ide_dma_pending), .dma_stb(ide_dma_stb), .dma_wide(ide_dma_wide), .dma_abort(ide_dma_abort),
+        .dma_flushed(ide_dma_flushed), .dma_wdata(ide_dma_wdata), .dma_ack(ide_dma_ack), .irq_event(ide_irq_event),
+        .busy(), .resetting()
+    );
+    // The PCI configuration space (i440FX + PIIX3) and the PIIX3 IDE
+    // function's bus master at BMIBA.
+    pci_config chipset (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(pci_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[2]),
+        .sel(io_sel), .wdata(io_wdata), .ack(pci_ack), .rdata(pci_rdata),
+        .bmiba, .bm_io_enable, .bm_master_enable
+    );
+    ide_busmaster ide_dma (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(bm_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[3:2]),
+        .sel(io_sel), .wdata(io_wdata), .ack(bm_ack), .rdata(bm_rdata), .master_enable(bm_master_enable),
+        .irq(ide_irq), .irq_event(ide_irq_event), .dmarq(ide_dmarq), .dma_to_drive(ide_dma_to_drive),
+        .dma_last_word(ide_dma_last_word), .dma_pending(ide_dma_pending), .dma_ack(ide_dma_ack),
+        .dma_rdata(ide_rdata), .dma_stb(ide_dma_stb), .dma_wide(ide_dma_wide), .dma_abort(ide_dma_abort),
+        .dma_flushed(ide_dma_flushed), .dma_wdata(ide_dma_wdata),
+        .mem_req(bm_mem_req), .mem_we(bm_mem_we), .mem_addr(bm_mem_addr), .mem_wdata(bm_mem_wdata),
+        .mem_sel(bm_mem_sel), .mem_ack(bm_mem_ack), .mem_rdata(dma_mem_rdata), .busy()
+    );
+    dma_line_mux dma_lines (
+        .clk(wb_clk), .reset(cpu_reset),
+        .a_req(isa_mem_req), .a_we(isa_mem_we), .a_addr({8'b0, isa_mem_addr}), .a_wdata(isa_mem_wdata),
+        .a_sel(isa_mem_sel), .a_ack(isa_mem_ack),
+        .b_req(bm_mem_req), .b_we(bm_mem_we), .b_addr(bm_mem_addr), .b_wdata(bm_mem_wdata),
+        .b_sel(bm_mem_sel), .b_ack(bm_mem_ack),
+        .req(dma_req), .we(dma_we), .addr(dma_mem_addr), .wdata(dma_mem_wdata), .sel(dma_mem_sel), .ack(dma_mem_ack)
     );
     // The floppy controller, drive A: backed by FDD.IMG in slot 1, on IRQ 6
     // and DMA channel 2.
@@ -579,8 +621,8 @@ module qmtech_486 #(
         .clk(wb_clk), .reset(cpu_reset), .cyc(dma_cyc), .stb(io_stb), .we(io_we),
         .addr(io_addr[7:2]), .sel(io_sel), .wdata(io_wdata), .ack(dma_ack), .rdata(dma_rdata),
         .dreq(dma_dreq), .dack(dma_dack), .terminal(dma_terminal), .read_data(dma_read_data), .write_data(dma_write_data),
-        .mem_req(dma_req), .mem_we(dma_we), .mem_addr(dma_mem_addr), .mem_wdata(dma_mem_wdata),
-        .mem_sel(dma_mem_sel), .mem_ack(dma_mem_ack), .mem_rdata(dma_mem_rdata)
+        .mem_req(isa_mem_req), .mem_we(isa_mem_we), .mem_addr(isa_mem_addr), .mem_wdata(isa_mem_wdata),
+        .mem_sel(isa_mem_sel), .mem_ack(isa_mem_ack), .mem_rdata(dma_mem_rdata)
     );
 
     localparam int PWM_COUNTER_BITS = WB_HZ >= 75_000_000 ? 17 : 16;

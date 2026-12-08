@@ -1,5 +1,7 @@
-/* 86Box's IDE controller (src/disk/hdc_ide.c, GPL-2.0-or-later), fetched at
- * release v6.0 and checked by the Makefile, as the reference for ide_tb.cpp.
+/* 86Box's IDE controller (src/disk/hdc_ide.c, GPL-2.0-or-later) with its
+ * SFF-8038i bus master (src/disk/hdc_ide_sff8038i.c) as on the PIIX3's
+ * primary channel, fetched at release v6.0 and checked by the Makefile, as
+ * the reference for ide_tb.cpp.
  *
  * The controller's headers come from the same release; everything else it
  * includes is an empty stub, and this file supplies what the controller uses
@@ -62,7 +64,68 @@ void fatal(const char *fmt, ...);
 
 #include "hdc_ide.c"
 
+/* What the bus master uses besides the controller: removable drive tables
+ * (all empty), interrupt routing (only the legacy IRQ 14 path is taken), the
+ * memory it moves data to and from, and the I/O handler registration. */
+#define CDROM_NUM       1
+#define RDISK_NUM       1
+#define MO_NUM          1
+#define CDROM_BUS_ATAPI 4
+#define RDISK_BUS_ATAPI 4
+#define MO_BUS_ATAPI    4
+#define PCI_INTA        1
+typedef struct ref_removable_t {
+    uint8_t bus_type;
+    uint8_t ide_channel;
+    void   *priv;
+} ref_removable_t;
+ref_removable_t cdrom[CDROM_NUM];
+ref_removable_t rdisk_drives[RDISK_NUM];
+ref_removable_t mo_drives[MO_NUM];
+uint32_t mem_size;
+void scsi_disk_reset(UNUSED(scsi_common_t *sc)) { }
+void scsi_cdrom_reset(UNUSED(scsi_common_t *sc)) { }
+void rdisk_reset(UNUSED(scsi_common_t *sc)) { }
+void mo_reset(UNUSED(scsi_common_t *sc)) { }
+static void picint(UNUSED(uint16_t mask)) { }
+static void picintc(UNUSED(uint16_t mask)) { }
+void pci_set_irq(UNUSED(uint8_t slot), UNUSED(uint8_t pin), UNUSED(uint8_t *state)) { }
+void pci_clear_irq(UNUSED(uint8_t slot), UNUSED(uint8_t pin), UNUSED(uint8_t *state)) { }
+void pci_set_mirq(UNUSED(uint8_t mirq), UNUSED(int level), UNUSED(uint8_t *state)) { }
+void pci_clear_mirq(UNUSED(uint8_t mirq), UNUSED(int level), UNUSED(uint8_t *state)) { }
+void pci_set_dirq(UNUSED(uint8_t irq), UNUSED(uint8_t *state)) { }
+void pci_clear_dirq(UNUSED(uint8_t irq), UNUSED(uint8_t *state)) { }
+int pci_get_mirq_level(UNUSED(int mirq)) { return 0; }
+void *device_add(UNUSED(const device_t *dev)) { return NULL; }
+void io_sethandler(UNUSED(uint16_t base), UNUSED(int size), UNUSED(uint8_t (*inb)(uint16_t, void *)),
+                   UNUSED(uint16_t (*inw)(uint16_t, void *)), UNUSED(uint32_t (*inl)(uint16_t, void *)),
+                   UNUSED(void (*outb)(uint16_t, uint8_t, void *)), UNUSED(void (*outw)(uint16_t, uint16_t, void *)),
+                   UNUSED(void (*outl)(uint16_t, uint32_t, void *)), UNUSED(void *priv)) { }
+void io_removehandler(UNUSED(uint16_t base), UNUSED(int size), UNUSED(uint8_t (*inb)(uint16_t, void *)),
+                      UNUSED(uint16_t (*inw)(uint16_t, void *)), UNUSED(uint32_t (*inl)(uint16_t, void *)),
+                      UNUSED(void (*outb)(uint16_t, uint8_t, void *)),
+                      UNUSED(void (*outw)(uint16_t, uint16_t, void *)),
+                      UNUSED(void (*outl)(uint16_t, uint32_t, void *)), UNUSED(void *priv)) { }
+
+/* Memory: bytes past its end read as FFh and ignore writes. */
+static uint8_t *memory;
+void dma_bm_read(uint32_t address, uint8_t *data, uint32_t size, UNUSED(int unit))
+{
+    for (uint32_t i = 0; i < size; i++)
+        data[i] = address + i < mem_size * 1024 ? memory[address + i] : 0xff;
+}
+void dma_bm_write(uint32_t address, const uint8_t *data, uint32_t size, UNUSED(int unit))
+{
+    for (uint32_t i = 0; i < size; i++)
+        if (address + i < mem_size * 1024)
+            memory[address + i] = data[i];
+}
+
+#include "hdc_ide_sff8038i.c"
+
 #include "ide_ref.h"
+
+static sff8038i_t bus_master[2];
 
 /* ---- What the controller needs from the emulator ---- */
 
@@ -299,7 +362,27 @@ void ref_init(ref_image_t *img)
     ide_vlb_device.init(&ide_vlb_device);
     ide_vlb_device.reset(NULL);
     ide_xtide_set_is_jride(1);
+
+    /* The PIIX3's bus masters as sff_init() sets them up: the primary
+     * channel's on IRQ 14; the secondary channel has no drive. */
+    memset(bus_master, 0, sizeof(bus_master));
+    for (int c = 0; c < 2; c++) {
+        bus_master[c].irq_mode = IRQ_MODE_LEGACY;
+        bus_master[c].irq_line = 14 + c;
+        bus_master[c].channel  = c;
+    }
+    ide_set_bus_master(0, sff_bus_master_dma, sff_bus_master_set_irq, &bus_master[0]);
 }
+
+void ref_memory(uint8_t *mem, uint32_t kib)
+{
+    memory   = mem;
+    mem_size = kib;
+}
+
+uint8_t ref_bm_inb(int port) { return sff_bus_master_read(port & 7, &bus_master[(port >> 3) & 1]); }
+void ref_bm_outb(int port, uint8_t val) { sff_bus_master_write(port & 7, val, &bus_master[(port >> 3) & 1]); }
+int ref_bm_active(void) { return bus_master[0].status & 1; }
 
 uint8_t ref_inb(uint16_t port)
 {

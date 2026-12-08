@@ -9,7 +9,7 @@ module rom_shadow_tb (
     output wire         cpu_stall, cpu_ack,
     output wire [31:0]  cpu_rdata,
     input  wire         dma_req, dma_we, dma_snoop_grant,
-    input  wire [23:4]  dma_addr,
+    input  wire [31:4]  dma_addr,
     input  wire [127:0] dma_wdata,
     input  wire [15:0]  dma_sel,
     output wire         dma_snoop_req, dma_ack,

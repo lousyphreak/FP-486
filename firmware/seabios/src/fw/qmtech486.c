@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "e820map.h"
+#include "hw/pci.h" // pci_config_writel
+#include "hw/pci_ids.h" // PCI_VENDOR_ID_INTEL
+#include "hw/pci_regs.h" // PCI_BASE_ADDRESS_4
+#include "hw/pcidevice.h" // pci_probe_devices
 #include "hw/serialio.h"
 #include "qmtech486.h"
 #include "x86.h"
@@ -26,4 +30,25 @@ qmtech_uart_setup(void)
     outb(0x03, PORT_SERIAL1 + SEROFF_LCR);
     outb(0, PORT_SERIAL1 + SEROFF_IER);
     outb(QMTECH_CONSOLE_BAUD / 1000000, 0x520);
+}
+
+// The board presents an i440FX and a PIIX3 whose IDE function (00:01.1)
+// fronts the primary channel's drive. The legacy ports are always decoded;
+// only the bus master block needs a place.
+void
+qmtech_pci_setup(void)
+{
+    pci_probe_devices();
+    struct pci_device *pci;
+    foreachpci(pci) {
+        if (pci->vendor != PCI_VENDOR_ID_INTEL
+            || pci->device != PCI_DEVICE_ID_INTEL_82371SB_1)
+            continue;
+        // IDETIM: primary channel decode enabled, as a PIIX BIOS leaves it.
+        pci_config_writew(pci->bdf, 0x40, 0x8000);
+        pci_config_writel(pci->bdf, PCI_BASE_ADDRESS_4
+                          , QMTECH_BMIBA | PCI_BASE_ADDRESS_SPACE_IO);
+        pci_config_writew(pci->bdf, PCI_COMMAND
+                          , PCI_COMMAND_IO | PCI_COMMAND_MASTER);
+    }
 }

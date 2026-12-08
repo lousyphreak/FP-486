@@ -7,11 +7,13 @@ module wb_ram_arbiter #(
     input  wire [3:0]  cpu_sel,
     input  wire [31:0] cpu_wdata,
     output wire        cpu_stall, cpu_ack,
-    // ISA DMA moves one 16-byte line per request: the CPU is snooped for the
-    // line once, then its 32-bit words go through the RAM cache. A write
-    // stores only the bytes in dma_sel. The request holds until dma_ack.
+    // DMA (the ISA controllers and the IDE bus master, through dma_line_mux)
+    // moves one 16-byte line per request: the CPU is snooped for the line
+    // once, then its 32-bit words go through the RAM cache. A write stores
+    // only the bytes in dma_sel; a line outside RAM reads all ones and takes
+    // no writes. The request holds until dma_ack.
     input  wire         dma_req, dma_we,
-    input  wire [23:4]  dma_addr,
+    input  wire [31:4]  dma_addr,
     input  wire [127:0] dma_wdata,
     input  wire [15:0]  dma_sel,
     output wire         dma_snoop_req,
@@ -37,7 +39,7 @@ module wb_ram_arbiter #(
     logic [3:0] dma_issue = '0;
     logic [2:0] dma_waiting = '0;
     logic [1:0] dma_reply = '0;
-    wire dma_in_ram = memory_address({8'b0, dma_addr, 2'b00}, DDR3_ENABLED);
+    wire dma_in_ram = memory_address({dma_addr, 2'b00}, DDR3_ENABLED);
     wire [3:0] dma_words = dma_we ? {|dma_sel[15:12], |dma_sel[11:8], |dma_sel[7:4], |dma_sel[3:0]} : 4'hf;
     wire [1:0] dma_word = dma_issue[0] ? 2'd0 : dma_issue[1] ? 2'd1 : dma_issue[2] ? 2'd2 : 2'd3;
     wire dma_send = dma_busy && dma_issue != 0 && !ram_stall;
@@ -51,7 +53,7 @@ module wb_ram_arbiter #(
     assign ram_we = copy_active || (dma_busy ? dma_we : cpu_we);
     assign ram_lock = !copy_active && !dma_busy && cpu_lock;
     assign ram_addr_stable = copy_active || dma_busy || cpu_addr_stable;
-    assign ram_addr = copy_active ? copy_addr : dma_busy ? {4'b0, dma_addr, dma_word} : cpu_addr;
+    assign ram_addr = copy_active ? copy_addr : dma_busy ? {dma_addr[27:4], dma_word} : cpu_addr;
     assign ram_sel = copy_active ? 4'hf : dma_busy ? (dma_we ? dma_sel[4 * dma_word +: 4] : 4'hf) : cpu_sel;
     assign ram_wdata = copy_active ? copy_wdata : dma_busy ? dma_wdata[32 * dma_word +: 32] : cpu_wdata;
     assign cpu_stall = copy_active || dma_busy || ram_stall;

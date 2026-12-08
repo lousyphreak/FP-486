@@ -53,6 +53,9 @@ module sd_ide_tb (
         .sd_req(ide_req), .sd_write(ide_write), .sd_lba(ide_lba), .sd_count(ide_count),
         .sd_accept(ide_accept), .sd_done(ide_done), .sd_error(ide_error),
         .sd_buf_addr(ide_buf_addr), .sd_buf_we(ide_buf_we), .sd_buf_wdata(ide_buf_wdata),
-        .sd_buf_rdata(ide_buf_rdata), .busy(), .resetting()
+        .sd_buf_rdata(ide_buf_rdata),
+        .dmarq(), .dma_to_drive(), .dma_last_word(), .dma_pending(), .dma_stb(1'b0), .dma_wide(1'b0),
+        .dma_abort(1'b0), .dma_flushed(1'b1), .dma_wdata(32'd0), .dma_ack(), .irq_event(),
+        .busy(), .resetting()
     );
 endmodule

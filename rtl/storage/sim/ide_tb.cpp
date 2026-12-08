@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Drives the IDE hard disk RTL and 86Box's IDE controller (hdc_ide.c at v6.0,
-// fetched by the Makefile and wrapped by ide_86box.c) with the same random
-// port accesses on the same disk image, and compares every value read, the
-// interrupt line, the status and the images.
+// Drives the IDE hard disk RTL and its bus master (ide_disk, ide_busmaster)
+// and 86Box's IDE controller and SFF-8038i bus master (hdc_ide.c and
+// hdc_ide_sff8038i.c at v6.0, fetched by the Makefile and wrapped by
+// ide_86box.c) with the same random port accesses on the same disk image and
+// memory, and compares every value read, the interrupt line, the status, the
+// images and memory.
+//
+// DMA commands run with PRD tables that fit their data, end short or run
+// long, with the bus master started before the command or after the drive
+// waits for it. The RTL's bus master moves 16-byte lines through a memory
+// model with random latency; 86Box moves a command's data at once.
 //
 // The RTL's card port talks to a card model with random latency and gaps.
 // 86Box finishes a command step when the test bench fires its timer, which
@@ -27,6 +34,17 @@
 //  - The card never fails, since 86Box's image never does, and the device is
 //    never reset while a sector commit is in progress: the RTL cannot take
 //    back a write the card has started.
+//  - The status is compared only between a DMA command's start and end, not
+//    during its data phase: 86Box shows DRQ until it moves all the data at
+//    once.
+//  - A WRITE DMA whose table ends before its data aborts in both, but 86Box
+//    then writes nothing while the RTL has committed the whole sectors it
+//    received. The bench copies those sectors to 86Box's image.
+//  - The table pointers stay inside the 1 MiB memory: 86Box wraps them at
+//    the size of memory, the RTL keeps all 32 bits as the PIIX3 does.
+//  - Outside the DMA test steps, the bench stops the bus master before a DMA
+//    command. 86Box keeps the descriptor a command ended on, so a later
+//    command on a still running bus master would move that region again.
 //
 // Usage: Vide_tb SCENARIO [SEED] [STEPS]
 #include "ide_ref.h"
@@ -39,19 +57,23 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <vector>
 
-enum { P_IDLE, P_DELAY, P_READ_WAIT, P_WRITE, P_FORMAT, P_DIVIDE, P_MOUNT };
+enum { P_IDLE, P_DELAY, P_READ_WAIT, P_WRITE, P_FORMAT, P_DIVIDE, P_MOUNT, P_DMA_END };
 
 static Vide_tb *t;
 static uint64_t now = 0;
 static int errors = 0;
 
 // The last accesses, printed with the first failure.
-static char trace[64][96];
+#ifndef TRACE_LINES
+#define TRACE_LINES 256
+#endif
+static char trace[TRACE_LINES][96];
 static unsigned trace_next = 0;
-#define TRACE(...) std::snprintf(trace[trace_next++ % 64], sizeof trace[0], __VA_ARGS__)
+#define TRACE(...) std::snprintf(trace[trace_next++ % TRACE_LINES], sizeof trace[0], __VA_ARGS__)
 static void dump_trace() {
-    for (unsigned i = trace_next > 64 ? trace_next - 64 : 0; i < trace_next; i++) std::printf("  %s\n", trace[i % 64]);
+    for (unsigned i = trace_next > TRACE_LINES ? trace_next - TRACE_LINES : 0; i < trace_next; i++) std::printf("  %s\n", trace[i % TRACE_LINES]);
 }
 
 #define FAIL(...)                                                                                  \
@@ -103,6 +125,9 @@ static long card_latency() {
 }
 
 // Runs after each rising edge and sets the card inputs for the next one.
+// Sectors the RTL committed, for syncing a WRITE DMA that 86Box dropped.
+static std::vector<uint32_t> written;
+
 static void card_step() {
     t->sd_accept = 0;
     t->sd_done = 0;
@@ -151,8 +176,10 @@ static void card_step() {
                 card.pending = false;
             }
             if (card.index == card.count * 128) {
-                for (unsigned s = 0; s < card.count && !card.failing; s++)
+                for (unsigned s = 0; s < card.count && !card.failing; s++) {
                     image_write(rtl_image, card.lba + s, &card.data[s * 512]);
+                    written.push_back(card.lba + s);
+                }
                 card.state = Card::FINISH;
             } else if (chance(80)) {
                 t->sd_buf_addr = card.index;
@@ -190,6 +217,36 @@ static void card_step() {
     }
 }
 
+// ---- Memory behind the bus master's line port --------------------------------
+// Both sides see the same contents; the RTL's port answers after a random
+// latency. Bytes past the end read as FFh and ignore writes, as outside RAM.
+static const uint32_t MEM_KIB = 1024, MEM_BYTES = MEM_KIB * 1024;
+static std::vector<uint8_t> rtl_mem(MEM_BYTES), ref_mem(MEM_BYTES);
+static long mem_wait = -1, n_mem_reads, n_mem_writes;
+
+static void mem_step() {
+    t->mem_ack = 0;
+    if (!t->mem_req) {
+        mem_wait = -1;
+        return;
+    }
+    if (mem_wait < 0) mem_wait = chance(10) ? 20 + rnd(300) : rnd(8);
+    if (mem_wait-- > 0) return;
+    uint64_t at = (uint64_t)t->mem_addr << 4;
+    for (int b = 0; b < 16; b++) {
+        int word = b / 4, shift = 8 * (b % 4);
+        if (t->mem_we) {
+            if ((t->mem_sel >> b & 1) && at + b < MEM_BYTES) rtl_mem[at + b] = t->mem_wdata[word] >> shift;
+        } else {
+            uint32_t v = at + b < MEM_BYTES ? rtl_mem[at + b] : 0xff;
+            t->mem_rdata[word] = (t->mem_rdata[word] & ~(0xffu << shift)) | v << shift;
+        }
+    }
+    (t->mem_we ? n_mem_writes : n_mem_reads)++;
+    t->mem_ack = 1;
+    mem_wait = -1;
+}
+
 static uint64_t debug_from = ~0ull;
 static void tick() {
     t->clk = 1;
@@ -199,7 +256,14 @@ static void tick() {
         std::printf("  clock %llu: phase %d busy %d status %02x srst %d stb %d ctrl %d we %d wdata %08x sd_req %d\n",
                     (unsigned long long)now, t->phase, t->busy, t->status, t->srst, t->stb, t->ctrl_cyc, t->we,
                     t->wdata, t->sd_req);
+    if (std::getenv("BM_DEBUG") && (t->bm_state != 0 || t->dma_pending_out))
+        std::printf("  %llu: bm state %d count %u eot %d active %d pending %d dmarq %d phase %d status %02x\n",
+                    (unsigned long long)now, t->bm_state, t->bm_count, t->bm_eot, t->bm_active,
+                    t->dma_pending_out, t->dmarq_out, t->phase, t->status);
+    if (std::getenv("SD_DEBUG") && t->sd_req)
+        std::printf("  %llu: sd_req write %d lba %u count %u\n", (unsigned long long)now, t->sd_write, t->sd_lba, t->sd_count);
     card_step();
+    mem_step();
     t->clk = 0;
     t->eval();
 }
@@ -225,7 +289,17 @@ static uint32_t bus(bool ctrl, int addr, unsigned sel, bool we, uint32_t wdata) 
 
 // One access of 1, 2 or 4 bytes to both sides; returns 86Box's value. Like
 // the CPU, the RTL side splits an access that crosses a dword.
+static uint32_t bm_port(int offset, int width, bool we, uint32_t value = 0);
+static bool ref_bm_running();
+static bool dma_action_running = false;
 static uint32_t port(uint16_t address, int width, bool we, uint32_t value = 0) {
+    // 86Box's bus master keeps the descriptor it ended a command on, so a
+    // later DMA command on a still running bus master moves that region
+    // again. Drivers stop the bus master after each command; outside
+    // dma_action the bench does too before writing a DMA command.
+    if (we && address != 0x3f6 && address <= 0x1f7 && address + width > 0x1f7 && !dma_action_running &&
+        ((value >> (8 * (0x1f7 - address))) & 0xfc) == 0xc8 && ref_bm_running())
+        bm_port(0, 1, true, 0x00);
     uint32_t mask = width == 4 ? ~0u : (1u << (8 * width)) - 1;
     n_access++;
     uint32_t got = 0;
@@ -257,6 +331,60 @@ static uint32_t port(uint16_t address, int width, bool we, uint32_t value = 0) {
     return want;
 }
 
+// One access of 1, 2 or 4 bytes inside a dword of the bus master's block at
+// BMIBA + offset. 86Box gets each byte through its byte handler, which is
+// how the PIIX3 decodes them; its word and dword handlers drop the upper
+// bytes at offsets 0-3.
+static uint32_t bm_port(int offset, int width, bool we, uint32_t value) {
+    int at = offset & 3;
+    uint32_t mask = width == 4 ? ~0u : (1u << (8 * width)) - 1;
+    t->bm_cyc = 1;
+    t->stb = 1;
+    t->we = we;
+    t->bm_addr = offset >> 2 & 3;
+    t->sel = ((1u << width) - 1) << at;
+    t->wdata = (uint32_t)((uint64_t)(value & mask) << (8 * at));
+    tick();
+    t->stb = 0;
+    if (!t->bm_ack) FAIL("no bus master acknowledge");
+    uint32_t got = (uint32_t)((uint64_t)t->bm_rdata >> (8 * at)) & mask;
+    t->bm_cyc = 0;
+    tick();
+    n_access++;
+    if (we) {
+        TRACE("%8llu bm out +%x/%d %0*x", (unsigned long long)now, offset, width, 2 * width, value & mask);
+        for (int b = 0; b < width; b++) ref_bm_outb(offset + b, value >> (8 * b));
+        return 0;
+    }
+    n_reads++;
+    uint32_t want = 0;
+    for (int b = 0; b < width; b++) want |= (uint32_t)ref_bm_inb(offset + b) << (8 * b);
+    TRACE("%8llu bm in  +%x/%d %0*x  (RTL %0*x)", (unsigned long long)now, offset, width, 2 * width, want, 2 * width,
+          got);
+    if (got != want) FAIL("bus master read +%x (%d bytes): %0*x, 86Box %0*x", offset, width, 2 * width, got,
+                          2 * width, want);
+    return want;
+}
+
+static void compare_memory() {
+    if (rtl_mem == ref_mem) return;
+    for (uint32_t a = 0; a < MEM_BYTES; a++)
+        if (rtl_mem[a] != ref_mem[a]) {
+            FAIL("memory differs at %05x: %02x, 86Box %02x", a, rtl_mem[a], ref_mem[a]);
+            ref_mem = rtl_mem;
+            return;
+        }
+}
+
+static bool is_dma(int cmd) { return cmd >= 0xc8 && cmd <= 0xcb; }
+
+// 86Box retries a DMA command's step until its bus master is started.
+static bool ref_bm_running() { return ref_bm_active(); }
+
+static bool ref_dma_waiting() {
+    return is_dma(ref_command()) && ref_status() == 0x58 && !ref_bm_active();
+}
+
 static void check_state() {
     n_states++;
     if (t->resetting != (ref_board_pending() != 0))
@@ -267,21 +395,32 @@ static void check_state() {
     port(0x1f2, 2, false);
     port(0x1f4, 2, false);
     port(0x1f6, 1, false);
+    bm_port(2, 1, false);
+    bm_port(chance(80) ? 0 : 8 + 2 * rnd(2), chance(50) ? 1 : 2, false);
+    if (chance(10)) bm_port(4 + 8 * rnd(2), 4, false);
 }
 
 // Lets both sides finish their pending command steps.
 static void settle() {
     card.frozen = false;
     long n = 0;
-    while (t->busy) {
+    // A READ DMA ends only once its data is in memory: what memory holds
+    // when the drive reports the end must already be final.
+    static std::vector<uint8_t> at_end;
+    bool ended = false;
+    while (t->busy || t->bm_busy) {
         tick();
+        if (!ended && !t->busy && !(t->status & 0x88) && t->bm_busy) {
+            at_end = rtl_mem;
+            ended = true;
+        }
         if (++n > 20000000) {
-            FAIL("the drive stays busy (phase %d)", t->phase);
+            FAIL("the drive stays busy (phase %d, bus master %d)", t->phase, t->bm_busy);
             std::exit(1);
         }
     }
     if (ref_device_pending()) TRACE("%8llu settle", (unsigned long long)now);
-    for (int fired = 0; ref_device_pending(); fired++) {
+    for (int fired = 0; ref_device_pending() && !ref_dma_waiting(); fired++) {
         if (fired > 1000) {
             FAIL("86Box keeps scheduling steps");
             std::exit(1);
@@ -289,6 +428,21 @@ static void settle() {
         ref_fire_device();
     }
     check_state();
+    if (ended && at_end != rtl_mem && rtl_mem == ref_mem)
+        FAIL("the drive ended its command before the bus master's last memory writes");
+    compare_memory();
+    if (!(ref_status() & 0x88)) {
+        // 86Box writes nothing when the table ends before the data of a WRITE
+        // DMA; the RTL has committed the sectors it received.
+        if ((ref_command() & 0xfe) == 0xca && (ref_status() & 1) && ref_error() == 0x04) {
+            uint8_t sector[512];
+            for (uint32_t s : written) {
+                image_read(rtl_image, s, sector);
+                image_write(ref_image, s, sector);
+            }
+        }
+        written.clear();
+    }
     if (last_cmd >= 0 && !(ref_status() & 0x88)) {
         if (ref_status() & 0x01) n_failed[last_cmd]++;
         else n_ok[last_cmd]++;
@@ -370,16 +524,17 @@ static uint8_t pick_count() {
     return rnd(256);
 }
 
-// A transfer command's address and count, in LBA or CHS form.
-static void transfer_command(int cmd) {
-    uint8_t count = pick_count();
+// A transfer command's address and count, in LBA or CHS form; returns the
+// sector count.
+static unsigned transfer_command(int cmd, int count_value = -1) {
+    uint8_t count = count_value >= 0 ? count_value : pick_count();
     unsigned n = count ? count : 256;
     uint8_t device = chance(3) ? 0x10 : 0x00;
     if (chance(8)) {
         port(0x1f2, 1, true, count);
         port(0x1f7, 1, true, cmd);
         next_lba += n;
-        return;
+        return n;
     }
     if (chance(70)) {
         uint32_t start;
@@ -396,7 +551,7 @@ static void transfer_command(int cmd) {
         else start = rnd(1u << 28);
         start &= 0x0fffffff;
         next_lba = start + n;
-        if (cmd == 0x20 || cmd == 0x21 || cmd == 0xc4) {
+        if (cmd == 0x20 || cmd == 0x21 || cmd == 0xc4 || cmd == 0xc8 || cmd == 0xc9) {
             recent_lba = start;
             recent_count = n < 64 ? n : 64;
             recent_end = start + n;
@@ -411,10 +566,12 @@ static void transfer_command(int cmd) {
                          : chance(50) ? 0 : rnd(256);
         write_taskfile(rnd(256), count, sector, cylinder, 0xa0 | device | head, cmd);
     }
+    return n;
 }
 
 static void command_action() {
-    static const uint8_t features_data[] = {0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0b, 0x0c, 0x10,
+    static const uint8_t features_data[] = {0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0b, 0x0c, 0x0d, 0x10, 0x22, 0x23,
+                                            0x46, 0x47,
                                             0x12, 0x20, 0x22, 0x40, 0x42, 0x45};
     static const uint8_t other[] = {0x00, 0xe0, 0xe1, 0xe3, 0xe5, 0xe6, 0xc8, 0xc9, 0xca, 0xcb, 0xa0, 0xa1, 0x08};
     int roll = rnd(100);
@@ -470,6 +627,92 @@ static void command_action() {
     last_cmd = taken ? cmd : -1;
 }
 
+// ---- Bus master DMA ------------------------------------------------------------
+static long n_dma_cmd, n_dma_prd, n_dma_short, n_dma_long, n_dma_late;
+
+static void poke(uint32_t at, const uint8_t *data, uint32_t size) {
+    for (uint32_t i = 0; i < size && at + i < MEM_BYTES; i++) rtl_mem[at + i] = ref_mem[at + i] = data[i];
+}
+
+// A PRD table for a transfer of `bytes`: usually exact, sometimes longer
+// (the engine stays active) or shorter (the drive aborts). The table lives
+// below 64 KiB, the buffers above it; buffers for WRITE DMA hold random data.
+static uint32_t build_prd(unsigned bytes, bool to_drive) {
+    unsigned total = bytes;
+    int variant = rnd(100);
+    bool longer = variant < 12, shorter = variant >= 12 && variant < 20 && bytes > 2;
+    if (longer) total += 2 * (1 + rnd(chance(50) ? 8 : 2000));
+    else if (shorter) total -= 2 * (1 + rnd(std::min<unsigned>(bytes / 2 - 1, chance(50) ? 8 : 4000)));
+    n_dma_long += longer;
+    n_dma_short += shorter;
+    uint32_t table = 4 * rnd(65536 / 4 - 1024), cursor = 65536 + 2 * rnd(4096);
+    unsigned entries = 0;
+    for (unsigned left = total; left > 0; entries++) {
+        unsigned len = chance(30) ? left : chance(50) ? 2 * (1 + rnd(std::min(left / 2, 64u))) : 2 * (1 + rnd(left / 2));
+        len = std::min({len, left, 65536u});
+        if (entries == 60) len = std::min(left, 65536u);
+        if (cursor + len > MEM_BYTES - 16) cursor = 65536 + 2 * rnd(256);
+        uint32_t at = chance(2) ? MEM_BYTES - 2 * rnd(64) : cursor;
+        cursor += len + (chance(50) ? 0 : 2 * rnd(40));
+        left -= len;
+        bool last = left == 0;
+        uint32_t dw0 = at | (chance(10) ? 1 : 0);
+        uint32_t dw1 = (len == 65536 ? 0 : len) | (chance(10) ? 1 : 0) | (chance(10) ? rnd(1 << 15) << 16 : 0) |
+                       (last && (shorter || !chance(longer ? 10 : 3)) ? 0x80000000u : 0);
+        if (last && !longer) dw1 |= 0x80000000u;
+        uint8_t prd[8];
+        std::memcpy(prd, &dw0, 4);
+        std::memcpy(prd + 4, &dw1, 4);
+        poke(table + 8 * entries, prd, 8);
+        std::vector<uint8_t> data(len);
+        for (auto &b : data) b = to_drive || chance(50) ? rng() : 0x5a;
+        poke(at, data.data(), len);
+    }
+    n_dma_prd += entries;
+    return table;
+}
+
+static void bm_start(uint32_t table, bool to_memory) {
+    if (chance(70)) bm_port(4, 4, true, table | (chance(10) ? rnd(4) : 0));
+    else
+        for (int b = 0; b < 4; b++) bm_port(4 + b, 1, true, table >> (8 * b));
+    if (chance(80)) bm_port(2, 1, true, 0x06 | (chance(50) ? 0x20 : 0) | (chance(30) ? 0x40 : 0));
+    bm_port(0, 1, true, 0x01 | (to_memory ? 0x08 : 0) | (chance(5) ? rnd(256) & 0xf6 : 0));
+}
+
+static void bm_register_action();
+static void dma_action() {
+    dma_action_running = true;
+    bm_port(0, 1, true, chance(90) ? 0x00 : 0x08);
+    bool to_memory = chance(55);
+    int cmd = to_memory ? (chance(80) ? 0xc8 : 0xc9) : (chance(80) ? 0xca : 0xcb);
+    uint8_t count = chance(25) ? 1 : chance(60) ? 2 + rnd(15) : chance(80) ? rnd(128) : rnd(256);
+    unsigned n = count ? count : 256;
+    uint32_t table = build_prd(512 * n, !to_memory);
+    bool late = chance(35);
+    n_dma_late += late;
+    n_dma_cmd++;
+    n_cmd[cmd]++;
+    if (!late) bm_start(table, to_memory);
+    // Register traffic beside the running primary channel.
+    if (chance(15)) bm_register_action();
+    if (chance(10)) {
+        // Restart the secondary channel, which has no drive.
+        bm_port(8, 1, true, 0x00);
+        bm_port(8, 1, true, 0x01 | (rnd(256) & 0xf6));
+    }
+    last_cmd = ref_status() & 0x88 ? -1 : cmd;
+    transfer_command(cmd, count);
+    if (late) {
+        settle();
+        bm_start(table, to_memory);
+    }
+    settle();
+    if (chance(50)) bm_port(2, 1, true, 0x06);
+    if (chance(70)) bm_port(0, 1, true, 0x00);
+    dma_action_running = false;
+}
+
 static void data_action(Dir dir) {
     bool whole = chance(85);
     for (;;) {
@@ -506,6 +749,7 @@ static void register_write_action() {
 // Accesses that must find both sides busy: the RTL is waiting for the
 // frozen card, 86Box has the step pending.
 static void busy_actions() {
+    if (is_dma(ref_command())) return;
     card.frozen = true;
     long n = 0;
     while (t->busy && t->phase == P_DELAY && n++ < 100000) tick();
@@ -557,6 +801,21 @@ static void invalidate_action() {
     tick();
     t->invalidate = 0;
     n_invalidate++;
+}
+
+static bool check_images_each_step = false;
+static void check_images_now() {
+    {
+        int64_t d = image_difference(rtl_image, ref_image);
+        if (d >= 0) {
+            uint8_t a[512], b[512];
+            for (int64_t x = d - 4; x < d + 20 && x < sectors; x++) {
+                image_read(rtl_image, x, a); image_read(ref_image, x, b);
+                std::printf("sector %lld %s\n", (long long)x, std::memcmp(a, b, 512) ? "differs" : "same");
+            }
+            std::printf("error %02x\n", ref_error());
+            FAIL("images differ at sector %lld after command %02x", (long long)d, ref_command()); std::exit(1); }
+    }
 }
 
 static void compare_images() {
@@ -688,6 +947,55 @@ static void errors_scenario() {
     for (int n = 0; n < 2000; n++) tick();
     rtl_command(6032, 8, 0x20);
     read_sectors("read before the ring", 6032, 8);
+
+    // A WRITE DMA whose second sector fails on the card: the first sector
+    // is written, the command ends with UNC.
+    for (uint32_t i = 0; i < 1536; i++) rtl_mem[0x20000 + i] = 0x40 + i / 512;
+    for (int b = 0; b < 8; b++) rtl_mem[0x1000 + b] = (b < 4 ? 0x20000u : 0x80000600u) >> (8 * (b & 3));
+    bm_port(0, 1, true, 0x00);
+    bm_port(4, 4, true, 0x1000);
+    bm_port(0, 1, true, 0x01);
+    card.fail_skip = 1;
+    card.fail_count = 1;
+    rtl_command(7000, 3, 0xca);
+    for (long n = 0; t->busy || t->bm_busy || (rtl_port(0x3f6, 1, false) & 0x88); n++) {
+        tick();
+        if (n > 20000000) {
+            FAIL("the DMA write does not end");
+            break;
+        }
+    }
+    expect_status("failed DMA write", 0x51, 0x40);
+    bm_port(0, 1, true, 0x00);
+    image_read(rtl_image, 7000, sector);
+    if (sector[0] != 0x40 || sector[511] != 0x40) FAIL("DMA write: first sector holds %02x", sector[0]);
+    image_read(rtl_image, 7001, sector);
+    if (sector[0] == 0x41) FAIL("DMA write: the failed sector was written");
+    if (card.fail_count != 0) FAIL("the DMA write's card error was not used");
+}
+
+// Bus master register traffic that 86Box and the RTL treat alike: the
+// primary channel's mode, status and unused bytes, any access to the
+// secondary channel, and reads anywhere.
+static void bm_register_action() {
+    int roll = rnd(100);
+    if (roll < 30) bm_port(2, 1, true, rnd(256));
+    else if (roll < 40) bm_port(chance(50) ? 1 : 3, 1, true, rnd(256));
+    else if (roll < 75) {
+        int offset = 8 + rnd(8);
+        int width = offset & 1 ? 1 : (offset & 2 ? 1 << rnd(2) : 1 << rnd(3));
+        // 86Box wraps the table pointer at the size of memory.
+        uint32_t value = rng();
+        if (offset >= 12) {
+            uint32_t pointer = rng() & (MEM_BYTES - 1);
+            value = pointer >> 8 * (offset - 12);
+        }
+        bm_port(offset, width, true, value);
+    } else {
+        int offset = rnd(16);
+        int width = offset & 1 ? 1 : (offset & 2 ? 1 << rnd(2) : 1 << rnd(3));
+        bm_port(offset, width, false);
+    }
 }
 
 static void fuzz(long steps) {
@@ -709,13 +1017,16 @@ static void fuzz(long steps) {
                 if (srst_on) write_devctl(false, nien_on);
                 else port(0x1f6, 1, true, (chance(50) ? 0xb0 : 0xa0) | rnd(16));
             } else if (roll < 73) invalidate_action();
-            else if (roll < 80 && (ref_selected() || !present())) port(0x1f0, 1 << rnd(3), chance(50), rng());
+            else if (roll < 77 && (ref_selected() || !present())) port(0x1f0, 1 << rnd(3), chance(50), rng());
+            else if (roll < 80) bm_register_action();
+            else if (roll < 90 && !srst_on) dma_action();
             else if (srst_on) write_devctl(false, nien_on);
             else command_action();
         }
         if (t->busy && t->phase == P_DELAY && t->delay > 20 && ref_device_pending() && chance(30))
             port(0x3f6, 1, false);
         if (t->busy && chance(25)) busy_actions();
+        if (check_images_each_step && !t->busy && !t->bm_busy) check_images_now();
         if (step % 256 == 255) {
             settle();
             compare_images();
@@ -740,11 +1051,15 @@ int main(int argc, char **argv) {
         return 2;
     }
     rng.seed(seed);
+    check_images_each_step = std::getenv("IDE_IMAGE_CHECK") != nullptr;
     if (std::getenv("IDE_DEBUG_FROM")) debug_from = std::strtoull(std::getenv("IDE_DEBUG_FROM"), nullptr, 0);
     t = new Vide_tb;
     rtl_image = image_new(sectors);
     ref_image = image_new(sectors);
     ref_init(ref_image);
+    ref_memory(ref_mem.data(), MEM_KIB);
+    for (uint32_t a = 0; a < MEM_BYTES; a++) rtl_mem[a] = ref_mem[a] = rng();
+    t->master_enable = 1;
 
     t->reset = 1;
     for (int i = 0; i < 4; i++) tick();
@@ -774,6 +1089,9 @@ int main(int argc, char **argv) {
                 errors ? "FAILED" : "PASSED", name, (unsigned long long)seed, steps, n_access, n_reads, n_busy_access,
                 n_reset_access, n_data_words, n_states, n_invalidate, n_card_reads, n_card_read_sectors,
                 n_card_writes, (unsigned long long)now, errors);
+    std::printf("  DMA: %ld commands (%ld started late, %ld short tables, %ld long), %ld descriptors, "
+                "%ld line reads, %ld line writes\n",
+                n_dma_cmd, n_dma_late, n_dma_short, n_dma_long, n_dma_prd, n_mem_reads, n_mem_writes);
     if (std::getenv("IDE_COVERAGE")) {
         for (int c = 0; c < 256; c++)
             if (n_cmd[c]) std::printf("  command %02x: %ld sent, %ld done, %ld failed\n", c, n_cmd[c], n_ok[c], n_failed[c]);
