@@ -19,6 +19,7 @@ add_executable(fp486
     cpu_reset.c
     hdmi.c
     main.c
+    net.c
     pico_link.c
     pico_mailbox.c
     ps2.c

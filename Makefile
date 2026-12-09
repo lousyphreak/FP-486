@@ -22,7 +22,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_
 	memory/rom_shadow.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv io/media_keys.sv \
 	io/i8042.sv io/ps2_host.sv io/uart16550.sv io/uart16550_line.sv \
-	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv io/fdc.sv \
+	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv io/fdc.sv io/rtl8029.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
 	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv storage/ide_busmaster.sv \
@@ -40,7 +40,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: all bios bitstream pico dos fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash
 
 all: bios
@@ -61,7 +61,7 @@ dos: build/dos/FP486.EXE
 FATFS_URL := http://elm-chan.org/fsw/ff/arc/ff15a.zip
 FATFS_SHA256 := 74737b1cafa1a67a3f722dd0d1a44767c5b54d37b6300ad3825a904cbe88fc3c
 FATFS_DIR := build/fatfs
-FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c card.c cfg.c)
+FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c card.c cfg.c wlan.c)
 FP486_HDR := $(wildcard firmware/dos/fp486/*.h) firmware/seabios/src/hw/qmtech_cue.h
 
 $(FATFS_DIR)/fetched:
@@ -514,6 +514,18 @@ build/mixer-tb/Vaudio_mixer: rtl/audio/audio_mixer.sv rtl/audio/sim/audio_mixer_
 	mkdir -p $(@D)
 	+verilator --cc --exe --build -j 8 --top-module audio_mixer --Mdir $(@D) -CFLAGS -O2 \
 	    rtl/audio/audio_mixer.sv $(abspath rtl/audio/sim/audio_mixer_tb.cpp)
+
+# The RTL8029 behind the Pico link, against a pin-level model of the Pico
+# firmware (rtl/io/sim/net_tb.cpp).
+NET_TB_RTL := rtl/board/pico_link_phy.sv rtl/board/pico_frame_io.sv rtl/board/pico_peripherals.sv \
+	rtl/io/rtl8029.sv rtl/io/sim/net_tb.sv
+net-test: build/net-tb/Vnet_tb
+	printf "%s\n" 1 2 3 4 | xargs -P 4 -L 1 $<
+
+build/net-tb/Vnet_tb: $(NET_TB_RTL) rtl/io/sim/net_tb.cpp
+	@mkdir -p $(@D)
+	+verilator --cc --exe --build -j 8 --top-module net_tb --Mdir $(@D) -Wno-fatal -Wno-lint -Wno-style \
+	    -CFLAGS "-O2 -std=c++20" $(NET_TB_RTL) $(abspath rtl/io/sim/net_tb.cpp)
 
 pci-test: build/pci-tb/Vpci_tb
 	printf "%s 200000\n" 1 2 3 4 | xargs -P 4 -L 1 $<

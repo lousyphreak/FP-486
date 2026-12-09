@@ -44,16 +44,23 @@ The normal FPGA image alternates a request and response. Both are 256 bytes and 
 | Offset | FPGA to Pico | Pico to FPGA |
 | --- | --- | --- |
 | 0–3 | `FPQ1` | `FPR1` |
-| 4 | Bits 0–1 accept a keyboard or mouse byte, bits 2–3 enable the PS/2 ports, bit 4 requests the RTC seed, bit 5 starts a new session | Bits 0–1 mark received PS/2 bytes, bit 2 marks a valid RTC seed, bit 3 reports HDMI hot-plug, bits 4–7 report keyboard, mouse, RTC write, and EDID errors |
+| 4 | Bits 0–1 accept a keyboard or mouse byte, bits 2–3 enable the PS/2 ports, bit 4 requests the RTC seed, bit 5 starts a new session, bit 6 grants an Ethernet frame | Bits 0–1 mark received PS/2 bytes, bit 2 marks a valid RTC seed, bit 3 reports HDMI hot-plug, bits 4–7 report keyboard, mouse, RTC write, and EDID errors |
 | 5–6 | COM1 byte count and receive credit | COM1 byte count and transmit credit for the next request |
 | 7–10 | Keyboard and mouse command tokens and command bytes | Completed command tokens and received bytes |
 | 11–19 | RTC write token and binary calendar | Completed write token and initial calendar |
 | 20–22 | EDID token, block number, and SRESET token | Completed EDID and SRESET tokens |
+| 23 | WLAN command token | WLAN state: bit 0 link up, bit 1 transmit room, bit 2 radio available |
 | 24–87 | COM1 bytes | COM1 bytes |
-| 88–215 | Reserved | 128-byte EDID block |
+| 88–215 | WLAN command while its token is set | 128-byte EDID block |
 | 216–217 | BIOS console byte count and receive credit | BIOS console byte count and transmit credit for the next request |
+| 218–219 | Length of the Ethernet frame after the request | Type (bits 15–12) and length (11–0) of the packet after the next reply |
 | 220–251 | BIOS console bytes | BIOS console bytes |
 | 252–255 | All ones | All ones |
+
+Either direction can append bytes after a frame's 256th byte, ahead of the closing all-high word:
+
+- **FPGA to Pico.** One raw Ethernet frame of 14 to 1,514 bytes, which bytes 218–219 size. Zeros pad it to a word, and an all-high word follows.
+- **Pico to FPGA.** One packet: type, token, and a little-endian length that includes this 4-byte header, then the body, zero padding to a word, and an all-high word. Type 1 is a received Ethernet frame, type 2 the station address (sent first in every session), and type 3 a WLAN command reply. A reply announces its next packet in bytes 218–219 and the reply after it carries the packet, so the FPGA knows the length before the transfer. The Pico sends a frame only when the request grants one, which the FPGA does while its ring has room for two full frames. A new session drops an announced packet.
 
 Calendar bytes are second, minute, hour, weekday (Sunday = 1), day, month, year within century, and century. Zero command tokens mean idle. The Pico acknowledges each PS/2 command after transmitting it on the wire or delivering it to the USB HID adapter. The device ACK and data still return through the i8042 output buffer. The FPGA advertises receive space before the Pico removes bytes from its queues.
 
@@ -64,7 +71,14 @@ Calendar bytes are second, minute, hour, weekday (Sunday = 1), day, month, year 
 - **BIOS console.** The SeaBIOS serial console uses a separate stream so that DOS programs own COM1. It has no UART registers. Port 55Ah reads or writes one byte, and port 55Bh reports a waiting received byte (bit 0), room in the transmit queue (bit 1) and the link (bit 7). The stream uses the last CDC interface, after the guest ports. Bytes written while the link is down or the interface is closed are dropped.
 - **RTC.** Ports 70h and 71h keep the PC calendar, alarms, and periodic IRQ8 in the FPGA. The first valid RX8130CE snapshot seeds the calendar. Calendar writes are coalesced and written back after DOS or the BIOS releases SET. The RX8130CE retains years 2000–2099 with a fitted CR2032.
 - **Monitor and reset.** Port 558h reports link (bit 0), HDMI hot-plug (1), EDID busy (2), EDID ready (3), RTC valid (4), RTC write error (5), and SRESET pending (6). Writing an EDID block number to 558h starts a read. Read the resulting 128 bytes from 55Ch. VGA BIOS VBE function 4F15h uses these ports. Writing bit 0 to 559h requests the Pico's 1 ms SRESET pulse. VGA timing and the existing full CPU reset paths stay in the FPGA.
-- **WLAN.** Wi-Fi configuration and radio diagnostics remain available on the Pico service console. The optional DOS networking interface is a separate integration.
+- **Network card.** An RTL8029AS (PCI NE2000, 10EC:8029) sits at 00:03.0 with a 32-byte I/O BAR and INTA, which PIIX3 PIRQC (ISA function register 62h) routes. SeaBIOS places it at C100h on IRQ 11. Its 32 KB of buffer RAM is the FPGA's. The link writes each received frame straight into the receive ring, and the card then filters it and commits the header. Its station address is the Pico's WLAN MAC, and the Pico bridges frames to the radio in raw mode with no stack of its own. The card has a link while the radio has joined a network. Without one, a transmission completes at once with carrier sense lost and the frame is dropped.
+- **WLAN control.** Writing 55Dh appends a command byte (up to 128). Writing 55Eh with bit 0 rewinds the command and the reply, and with bit 1 sends the command under a new token. Reading 55Dh returns the next byte of the reply packet (up to 1,024 bytes, header first). Reading 55Eh returns bit 0 command pending, bit 1 reply ready, bit 2 WLAN link, bit 3 radio available, bit 6 station address known, and bit 7 Pico link up. Every reply carries the op and a result (0 done, 1 no radio, 2 bad command, 3 failed). The commands are:
+  - **1, status.** State (0 off, 1 joining, 2 connected, 3 network not found, 4 wrong key, 5 failed, 6 no radio), RSSI, station address, SSID length and 32 bytes, then received, dropped, sent, and failed frame counts (32-bit).
+  - **2, connect.** SSID length and bytes, then key length and bytes (0 for an open network, otherwise 8–64). The Pico starts joining and replies at once. It keeps an existing link to the same network.
+  - **3, disconnect.** Leaves the network.
+  - **4, scan.** Replies when the scan ends with a count and up to 28 entries of 36 bytes: RSSI, channel, security (bit 0 privacy, bit 1 WPA, bit 2 WPA2), SSID length, and 32 SSID bytes.
+
+  SeaBIOS sends a connect at power-on from FP486.CFG's `WLAN_SSID` and `WLAN_KEY`. `FP486 WLAN` shows, scans, joins and leaves. The Pico service console keeps its own Wi-Fi diagnostics.
 
 The FPGA waits up to 250 ms for the Pico at power-on before releasing the CPU. If the link drops, the FPGA releases the bus, allows the Pico to retire the interrupted transfer, and exchanges a new session marker. The PC RTC keeps running during a link interruption.
 

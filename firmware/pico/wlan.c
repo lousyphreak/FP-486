@@ -6,7 +6,8 @@
 #include "lwip/pbuf.h"
 #include "pico/error.h"
 
-enum { FRAME_SLOTS = 8 };
+// Room for a TCP window's burst from the radio while the link drains it.
+enum { FRAME_SLOTS = 32 };
 
 struct frame_queue {
     struct wlan_frame frames[FRAME_SLOTS];
@@ -50,6 +51,9 @@ static err_t receive_raw(struct pbuf *packet, struct netif *netif)
 static void start_station(void)
 {
     cyw43_arch_enable_sta_mode();
+    // Power save holds frames for the radio's listen interval: the card's
+    // round trips would take up to 200 ms.
+    cyw43_wifi_pm(&cyw43_state, CYW43_NONE_PM);
     if (wlan.raw) {
         struct netif *netif = &cyw43_state.netif[CYW43_ITF_STA];
         dhcp_stop(netif);
@@ -58,8 +62,11 @@ static void start_station(void)
     }
 }
 
+// Raw mode, the 486's network card, unless the console asks for the Pico's
+// own DHCP client.
 void wlan_init(void)
 {
+    wlan.raw = true;
     wlan.init_result = cyw43_arch_init();
     if (!wlan.init_result)
         start_station();
@@ -69,10 +76,9 @@ void wlan_disconnect(void)
 {
     if (wlan.init_result)
         return;
-    cyw43_arch_disable_sta_mode();
+    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
     wlan.rx.count = 0;
     wlan.tx.count = 0;
-    start_station();
 }
 
 int wlan_set_raw(bool raw)
@@ -81,9 +87,41 @@ int wlan_set_raw(bool raw)
         return wlan.init_result;
     if (wlan.raw != raw) {
         wlan.raw = raw;
-        wlan_disconnect();
+        cyw43_arch_disable_sta_mode();
+        wlan.rx.count = 0;
+        wlan.tx.count = 0;
+        start_station();
     }
     return PICO_OK;
+}
+
+bool wlan_available(void)
+{
+    return !wlan.init_result;
+}
+
+// Joined, in raw mode: the 486's card has a link.
+bool wlan_link_up(void)
+{
+    return !wlan.init_result && wlan.raw && netif_is_link_up(&cyw43_state.netif[CYW43_ITF_STA]);
+}
+
+bool wlan_tx_room(void)
+{
+    return wlan.tx.count < FRAME_SLOTS;
+}
+
+int wlan_join_status(void)
+{
+    return wlan.init_result ? CYW43_LINK_FAIL : cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA);
+}
+
+int wlan_rssi(void)
+{
+    int32_t rssi = 0;
+    if (wlan.init_result || cyw43_wifi_get_rssi(&cyw43_state, &rssi))
+        return 0;
+    return rssi;
 }
 
 int wlan_connect(const char *ssid, const char *passphrase)

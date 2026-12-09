@@ -1,11 +1,13 @@
 // Drives pci_config through wb_io_decode with random configuration-space
-// traffic and checks every read against a model of the three functions
+// traffic and checks every read against a model of the four functions
 // (rtl/bus/pci_config.sv): the address register at CF8h for dword accesses
 // only, the data port's byte lanes, missing functions and buses, the read-
 // only headers, the 40h-7Fh registers and their reset values, the IDE
-// function's command bits and BAR4. Ports in the 16-byte block BAR4 names
-// must reach the bus master while command bit 0 is set, ahead of the PCI
-// ports and everything else; with the bit clear or BAR4 zero they must not.
+// function's command bits and BAR4, the NIC's command bits, BAR0 and
+// interrupt line. Ports in the 16-byte block BAR4 names must reach the bus
+// master while command bit 0 is set, ahead of the PCI ports and everything
+// else; with the bit clear or BAR4 zero they must not. The same holds for
+// the NIC's 32-byte block at BAR0, below the bus master's.
 #include "Vpci_tb.h"
 #include <cinttypes>
 #include <cstdint>
@@ -22,12 +24,14 @@ static unsigned rnd(unsigned n) { return rng() % n; }
 static bool chance(int percent) { return (int)rnd(100) < percent; }
 
 // The model.
-enum { HOST, ISA, IDE, NONE };
+enum { HOST, ISA, IDE, NIC, NONE };
 static bool enable;
 static uint32_t caddr;  // bits 23:2 of the address register, in place
 static uint8_t ide_command;
 static uint16_t bar;    // bits 15:4, in place
-static uint32_t scratch[3][16];
+static uint8_t nic_command, nic_line;
+static uint16_t nic_bar;  // bits 15:5, in place
+static uint32_t scratch[4][16];
 
 static uint32_t scratch_default(int f, int r) {
     if (f == HOST) return r == 5 ? 0x01000000 : r == 8 || r == 9 ? 0x02020202 : 0;
@@ -41,7 +45,9 @@ static void model_reset() {
     caddr = 0;
     ide_command = 0;
     bar = 0;
-    for (int f = 0; f < 3; f++)
+    nic_command = nic_line = 0;
+    nic_bar = 0;
+    for (int f = 0; f < 4; f++)
         for (int r = 0; r < 16; r++) scratch[f][r] = scratch_default(f, r);
 }
 
@@ -51,6 +57,7 @@ static int target() {
     if (dev == 0 && fn == 0) return HOST;
     if (dev == 1 && fn == 0) return ISA;
     if (dev == 1 && fn == 1) return IDE;
+    if (dev == 3 && fn == 0) return NIC;
     return NONE;
 }
 
@@ -63,6 +70,14 @@ static uint32_t config_read() {
     static const uint32_t isa[] = {0x70008086, 0x02800007, 0x06010000, 0x00800000};
     if (f == HOST) return r < 4 ? host[r] : 0;
     if (f == ISA) return r < 4 ? isa[r] : 0;
+    if (f == NIC) {
+        if (r == 0 || r == 0xb) return 0x802910ec;
+        if (r == 1) return 0x02000000u | nic_command;
+        if (r == 2) return 0x02000000;
+        if (r == 4) return nic_bar | 1;
+        if (r == 0xf) return 0x100 | nic_line;
+        return 0;
+    }
     if (r == 0) return 0x70108086;
     if (r == 1) return 0x02800000 | ide_command;
     if (r == 2) return 0x01018000;
@@ -85,6 +100,13 @@ static void config_write(unsigned sel, uint32_t value) {
     } else if (f == IDE && r == 8) {
         if (sel & 1) bar = (bar & 0xff00) | (value & 0xf0);
         if (sel & 2) bar = (bar & 0x00ff) | (value & 0xff00);
+    } else if (f == NIC && r == 1 && (sel & 1)) {
+        nic_command = value & 3;
+    } else if (f == NIC && r == 4) {
+        if (sel & 1) nic_bar = (nic_bar & 0xff00) | (value & 0xe0);
+        if (sel & 2) nic_bar = (nic_bar & 0x00ff) | (value & 0xff00);
+    } else if (f == NIC && r == 0xf && (sel & 1)) {
+        nic_line = value & 0xff;
     }
 }
 
@@ -92,6 +114,8 @@ static void config_write(unsigned sel, uint32_t value) {
 static uint32_t model_access(uint16_t port, unsigned sel, bool we, uint32_t value) {
     if ((ide_command & 1) && bar && (port & 0xfff0) == bar)
         return (port & 8 ? 0x0c0c0000 : 0x0b0b0000) | (port >> 4) << 4 | (port >> 2 & 3);
+    if ((nic_command & 1) && nic_bar && (port & 0xffe0) == nic_bar)
+        return 0x0e0e0000 | (port >> 4) << 4 | (port >> 2 & 3);
     if (port == 0xcf8 && sel == 0xf) {
         uint32_t got = (enable ? 0x80000000u : 0) | caddr;
         if (we) enable = value >> 31, caddr = value & 0x00fffffc;
@@ -113,14 +137,16 @@ static void tick() {
     t.eval();
 }
 
-static long n_access, n_bm, n_config;
+static long n_access, n_bm, n_nic, n_config;
 static void access(uint16_t port, unsigned sel, bool we, uint32_t value) {
     bool in_block = (ide_command & 1) && bar && (port & 0xfff0) == bar;
+    bool in_nic = !in_block && (nic_command & 1) && nic_bar && (port & 0xffe0) == nic_bar;
     uint32_t want = model_access(port, sel, we, value);
     bool to_bm = in_block && !(port & 8), to_cd = in_block && (port & 8);
     n_access++;
     n_bm += in_block;
-    n_config += !in_block && (port == 0xcfc || (port == 0xcf8 && sel == 0xf));
+    n_nic += in_nic;
+    n_config += !in_block && !in_nic && (port == 0xcfc || (port == 0xcf8 && sel == 0xf));
     t.addr = port >> 2;
     t.sel = sel;
     t.we = we;
@@ -130,16 +156,17 @@ static void access(uint16_t port, unsigned sel, bool we, uint32_t value) {
     t.load = 0;
     t.cyc = 1;
     t.stb = 1;
-    bool seen_bm = false, seen_cd = false;
+    bool seen_bm = false, seen_cd = false, seen_nic = false;
     for (int n = 0;; n++) {
         t.eval();
         seen_bm |= t.bm_selected;
         seen_cd |= t.cd_selected;
+        seen_nic |= t.nic_selected;
         if (t.ack) break;
         tick();
         t.stb = 0;
         if (n > 10) {
-            CHECK(false, "no acknowledge for port %03x", port);
+            CHECK(false, "no acknowledge for port %03x (bar %04x cmd %x nic %04x cmd %x)", port, bar, ide_command, nic_bar, nic_command);
             break;
         }
     }
@@ -150,6 +177,7 @@ static void access(uint16_t port, unsigned sel, bool we, uint32_t value) {
     t.eval();
     CHECK(seen_bm == to_bm, "port %04x sel %x: bus master %s", port, sel, to_bm ? "not selected" : "selected");
     CHECK(seen_cd == to_cd, "port %04x sel %x: CD-ROM bus master %s", port, sel, to_cd ? "not selected" : "selected");
+    CHECK(seen_nic == in_nic, "port %04x sel %x: NIC %s", port, sel, in_nic ? "not selected" : "selected");
     if (!we) {
         uint32_t mask = 0;
         for (int lane = 0; lane < 4; lane++)
@@ -160,6 +188,10 @@ static void access(uint16_t port, unsigned sel, bool we, uint32_t value) {
     CHECK(t.bmiba == bar >> 4 && t.bm_io_enable == (ide_command & 1) && t.bm_master_enable == (ide_command >> 2 & 1),
           "outputs: BMIBA %03x io %d master %d, model %03x %d %d", t.bmiba, t.bm_io_enable, t.bm_master_enable,
           bar >> 4, ide_command & 1, ide_command >> 2 & 1);
+    CHECK(t.nic_base == nic_bar >> 5 && t.nic_io_enable == (nic_command & 1) &&
+          t.nic_irq_route == (scratch[ISA][8] >> 16 & 0xff),
+          "NIC outputs: base %03x io %d route %02x, model %03x %d %02x", t.nic_base, t.nic_io_enable,
+          t.nic_irq_route, nic_bar >> 5, nic_command & 1, scratch[ISA][8] >> 16 & 0xff);
 }
 
 static unsigned random_lanes() {
@@ -169,7 +201,7 @@ static unsigned random_lanes() {
 
 static uint32_t random_address() {
     uint32_t bus = chance(90) ? 0 : rnd(256);
-    uint32_t dev = chance(80) ? rnd(2) : rnd(32);
+    uint32_t dev = chance(80) ? (chance(75) ? rnd(2) : 3) : rnd(32);
     uint32_t fn = chance(80) ? rnd(2) : rnd(8);
     uint32_t reg = chance(30) ? rnd(4) : chance(30) ? 8 : chance(60) ? 0x10 + rnd(16) : rnd(64);
     return (chance(90) ? 0x80000000u : 0) | (uint32_t)rnd(128) << 24 * chance(10) | bus << 16 | dev << 11 | fn << 8 |
@@ -189,19 +221,23 @@ int main(int argc, char **argv) {
     long steps = argc > 2 ? std::atol(argv[2]) : 200000;
     rng.seed(seed);
     do_reset();
-    // Directed: the IDs of the three functions, then BAR4 and the block.
-    const uint32_t ids[] = {0x12378086, 0x70008086, 0x70108086};
-    for (int f = 0; f < 3; f++) {
-        access(0xcf8, 0xf, true, 0x80000000u | (f ? 1u << 11 | (f - 1u) << 8 : 0));
+    // Directed: the IDs of the four functions, then BAR4 and the block,
+    // then BAR0 and the NIC's.
+    for (int f = 0; f < 4; f++) {
+        access(0xcf8, 0xf, true, 0x80000000u | (f == 3 ? 3u << 11 : f ? 1u << 11 | (f - 1u) << 8 : 0));
         access(0xcfc, 0xf, false, 0);
     }
-    (void)ids;
     access(0xcf8, 0xf, true, 0x80000920);
     access(0xcfc, 0xf, true, 0xc001);
     access(0xcf8, 0xf, true, 0x80000904);
     access(0xcfc, 0x1, true, 0x05);
     for (int p = 0; p < 16; p += 4) access(0xc000 + p, 0xf, false, 0);
     access(0xc010, 0xf, false, 0);
+    access(0xcf8, 0xf, true, 0x80001810);
+    access(0xcfc, 0xf, true, 0xc101);
+    access(0xcf8, 0xf, true, 0x80001804);
+    access(0xcfc, 0x1, true, 0x01);
+    for (int p = 0; p < 32; p += 4) access(0xc100 + p, 0xf, false, 0);
     for (long step = 0; step < steps; step++) {
         int roll = rnd(100);
         if (roll < 20) access(0xcf8, 0xf, true, random_address());
@@ -213,25 +249,33 @@ int main(int argc, char **argv) {
             // Mostly plausible BARs and commands so the block moves around.
             if ((caddr >> 2 & 63) == 8 && chance(70)) value = (chance(80) ? 0xc000 + rnd(64) * 16 : rnd(4096) * 16) | 1;
             access(0xcfc, random_lanes(), true, value);
-        } else if (roll < 92 && bar) {
+        } else if (roll < 92 && (bar || nic_bar)) {
             // Board devices below C00h are stubs without an acknowledge.
-            uint16_t port = bar + rnd(4) * 4 + (chance(10) ? 16 : 0);
-            if (port >= 0xc00 || ((ide_command & 1) && (port & 0xfff0) == bar))
+            uint16_t port = chance(50) && nic_bar ? nic_bar + rnd(8) * 4 + (chance(10) ? 32 : 0)
+                                                  : bar + rnd(4) * 4 + (chance(10) ? 16 : 0);
+            if (port >= 0xc00 || ((ide_command & 1) && bar && (port & 0xfff0) == bar) ||
+                ((nic_command & 1) && nic_bar && (port & 0xffe0) == nic_bar))
                 access(port, random_lanes(), chance(30), rng());
         }
         else if (roll < 96) {
             // Ports no board device claims, so only the decode under test can.
             uint16_t port = 0x0c00 + rnd(0x3d00) * 4;
             access(port, random_lanes(), chance(30), rng());
-        } else if (roll < 99) {
+        } else if (roll < 99 && chance(50)) {
             // Place and enable the block, sometimes over a board device.
             access(0xcf8, 0xf, true, 0x80000920);
             access(0xcfc, chance(80) ? 0xf : 0x3, true, (chance(20) ? rnd(0x100) * 16 : 0xc000 + rnd(256) * 16) | 1);
             access(0xcf8, 0xf, true, 0x80000904);
             access(0xcfc, 0x1, true, chance(90) ? 5 : rnd(8));
+        } else if (roll < 99) {
+            // Place and enable the NIC's block, sometimes over the bus master's.
+            access(0xcf8, 0xf, true, 0x80001810);
+            access(0xcfc, chance(80) ? 0xf : 0x3, true, (chance(20) ? rnd(0x100) * 32 : 0xc000 + rnd(128) * 32) | 1);
+            access(0xcf8, 0xf, true, 0x80001804);
+            access(0xcfc, 0x1, true, chance(90) ? 1 : rnd(4));
         } else if (chance(10)) do_reset();
     }
-    std::printf("%s seed %u: %ld accesses, %ld configuration, %ld bus master, %d errors\n", errors ? "FAILED" : "PASSED",
-                seed, n_access, n_config, n_bm, errors);
+    std::printf("%s seed %u: %ld accesses, %ld configuration, %ld bus master, %ld NIC, %d errors\n",
+                errors ? "FAILED" : "PASSED", seed, n_access, n_config, n_bm, n_nic, errors);
     return errors != 0;
 }

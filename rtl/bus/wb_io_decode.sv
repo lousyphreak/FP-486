@@ -8,6 +8,12 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     // The bus master's I/O block (PCI 00:01.1 BAR4 and its command bit 0).
     input  wire [15:4]  bmiba,
     input  wire         bm_io_enable,
+    // The NIC's I/O block (PCI 00:03.0 BAR0 and its command bit 0).
+    input  wire [15:5]  nic_base,
+    input  wire         nic_io_enable,
+    output wire         nic_cyc,
+    input  wire         nic_ack,
+    input  wire [31:0]  nic_rdata,
     output wire         com_cyc, com_baud_port, pic_cyc, pit_cyc, pit_system_port, rtc_cyc, kbd_cyc, fast_a20_port, sd_cyc, perf_cyc, vga_cyc,
     output wire         dma_cyc, dma_page_port, mixer_cyc, opl_cyc, dsp_cyc, vga_timing_port, vesa_port,
     output wire         mpu_cyc, sc55_cyc, sbcfg_cyc,
@@ -28,12 +34,12 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     typedef struct packed {
         logic vga, vga_timing, vesa, vga_status;
         logic pic, pit_system, pit, rtc, dma_page, dma, mixer, opl, dsp, mpu, sc55, sbcfg, pico;
-        logic fast_a20, kbd, com_baud, com, sd, perf, ide_cmd, ide_ctrl, fdc, pci, bm, cd;
+        logic fast_a20, kbd, com_baud, com, sd, perf, ide_cmd, ide_ctrl, fdc, pci, bm, cd, nic;
         logic [1:0] cd_region;
     } decode_t;
 
     function automatic decode_t decode(input logic [15:2] addr, input logic [3:0] sel, input logic [15:4] bm_base,
-                                       input logic bm_enabled);
+                                       input logic bm_enabled, input logic [15:5] net_base, input logic net_enabled);
         logic [15:0] port_addr;
         decode_t d;
         port_addr = {addr, 2'b00};
@@ -78,6 +84,10 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
         // A PCI function decodes positively: its block wins over the ports
         // of the board's ISA-style devices. The secondary channel's half
         // belongs to the CD-ROM drive.
+        if (net_enabled && net_base != 0 && port_addr[15:5] == net_base) begin
+            d = '0;
+            d.nic = 1'b1;
+        end
         if (bm_enabled && bm_base != 0 && port_addr[15:4] == bm_base) begin
             d = '0;
             d.bm = !port_addr[3];
@@ -89,7 +99,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
 
     decode_t d = '0;
     always_ff @(posedge clk)
-        if (load) d <= decode(load_addr, load_sel, bmiba, bm_io_enable);
+        if (load) d <= decode(load_addr, load_sel, bmiba, bm_io_enable, nic_base, nic_io_enable);
 
     wire vga_selected = d.vga;
     assign vga_timing_port = d.vga_timing;
@@ -129,6 +139,8 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     wire pci_selected = d.pci;
     wire bm_selected = d.bm;
     wire cd_selected = d.cd;
+    wire nic_selected = d.nic;
+    assign nic_cyc = cyc && nic_selected;
     assign cd_region = d.cd_region;
     wire [31:0] ide_fdc_rdata = !fdc_selected ? ide_rdata :
                                 ide_ctrl_selected ? {fdc_rdata[31:24], ide_rdata[23:16], fdc_rdata[15:0]} : fdc_rdata;
@@ -160,13 +172,15 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
                         !com_selected && !pic_selected && !pit_selected && !rtc_selected &&
                         !dma_selected && !sound_selected && !mpu_selected && !sc55_selected && !sbcfg_selected &&
                         !kbd_selected && !sd_selected && !perf_selected && !vga_selected && !pico_selected &&
-                        !ide_selected && !fdc_selected && !pci_selected && !bm_selected && !cd_selected;
+                        !ide_selected && !fdc_selected && !pci_selected && !bm_selected && !cd_selected &&
+                        !nic_selected;
 
     assign ack = com_ack || pic_ack || kbd_pit_ack || rtc_ack || dma_ack || sound_ack ||
                  mpu_ack || sc55_ack || sbcfg_ack || sd_ack || perf_ack || vga_ack || pico_ack || ide_fdc_ack ||
-                 pci_ack || bm_ack || cd_ack || unmapped_ack;
+                 pci_ack || bm_ack || cd_ack || nic_ack || unmapped_ack;
     assign stall = (dma_selected && dma_busy) || (vga_selected && vga_stall);
     assign rdata = bm_selected ? bm_rdata :
+                   nic_selected ? nic_rdata :
                    cd_selected ? cd_rdata :
                    pci_selected ? pci_rdata :
                    vga_status ? {30'b0, vga_frame_visible, vga_underrun} :

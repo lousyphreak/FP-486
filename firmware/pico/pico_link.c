@@ -9,6 +9,7 @@
 #include "hardware/pio.h"
 #include "pico/time.h"
 #include "pico_link.pio.h"
+#include "net.h"
 #include "pico_mailbox.h"
 #include "ps2.h"
 
@@ -18,13 +19,17 @@ enum {
     SELECT_PIN = 5,
     DATA_PINS = 4,
     FRAME_WORDS = 385,
+    // A mailbox exchange: up to the mailbox and a network packet each way.
+    LINK_WORDS = NET_LINK_BYTES / 4,
+    BUFFER_WORDS = LINK_WORDS > FRAME_WORDS ? LINK_WORDS : FRAME_WORDS,
 };
 
 enum phase { IDLE, WAIT_IDLE, WAIT_GRANT, RECEIVE, TRANSMIT };
 
 static const PIO link_pio = pio2;
 static uint sm, rx_offset, tx_offset, rx_dma, tx_dma;
-static uint32_t rx_words[FRAME_WORDS], expected_words[FRAME_WORDS], tx_words[FRAME_WORDS];
+static uint32_t rx_words[BUFFER_WORDS], expected_words[FRAME_WORDS], tx_words[BUFFER_WORDS];
+static uint reply_words = MAILBOX_BYTES / sizeof(uint32_t);
 static enum phase phase = WAIT_GRANT;
 static bool online;
 static absolute_time_t deadline;
@@ -85,7 +90,9 @@ static void start_frame(bool transmit)
     pio_sm_init(link_pio, sm, offset, &config);
 
     uint channel = transmit ? tx_dma : rx_dma;
-    uint count = target ? FRAME_WORDS : MAILBOX_BYTES / sizeof(uint32_t);
+    // A request's length shows when the FPGA hands the bus back, so the
+    // receive takes up to the longest; a reply goes out at its own.
+    uint count = target ? FRAME_WORDS : transmit ? reply_words : LINK_WORDS;
     dma_channel_config dma = dma_channel_get_default_config(channel);
     channel_config_set_dreq(&dma, pio_get_dreq(link_pio, sm, transmit));
     channel_config_set_read_increment(&dma, transmit);
@@ -147,20 +154,29 @@ void pico_link_poll(void)
         break;
     case RECEIVE:
         if (pico_turn) {
-            if (dma_channel_is_busy(rx_dma)) {
-                dma_channel_abort(rx_dma);
-                ++faults;
-                if (!target) {
-                    stop();
-                    break;
-                }
-            }
-            ++received;
             if (target) {
+                if (dma_channel_is_busy(rx_dma)) {
+                    dma_channel_abort(rx_dma);
+                    ++faults;
+                }
+                ++received;
                 for (unsigned word = 0; word < FRAME_WORDS; ++word)
                     rx_errors += rx_words[word] != expected_words[word];
             } else {
-                pico_mailbox_reply((const uint8_t *)rx_words, (uint8_t *)tx_words);
+                // The last word may still be on its way from the FIFO.
+                for (unsigned spin = 0; spin < 64 && !pio_sm_is_rx_fifo_empty(link_pio, sm); ++spin)
+                    tight_loop_contents();
+                uint left = dma_channel_hw_addr(rx_dma)->transfer_count & DMA_CH0_TRANS_COUNT_COUNT_BITS;
+                dma_channel_abort(rx_dma);
+                size_t bytes = (LINK_WORDS - left) * sizeof(uint32_t);
+                if (bytes < MAILBOX_BYTES) {
+                    ++faults;
+                    stop();
+                    break;
+                }
+                ++received;
+                size_t reply = pico_mailbox_reply((const uint8_t *)rx_words, bytes, (uint8_t *)tx_words);
+                reply_words = reply / sizeof(uint32_t);
                 online = !memcmp(tx_words, "FPR1", 4);
             }
             start_frame(true);

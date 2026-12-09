@@ -322,6 +322,11 @@ module qmtech_486 #(
     wire [127:0] cd_mem_wdata, ide_mem_wdata;
     wire [15:0] cd_mem_sel, ide_mem_sel;
     wire [15:4] bmiba;
+    // The RTL8029 NIC (PCI 00:03.0) and its block, interrupt and link.
+    wire nic_cyc, nic_ack, nic_irq, nic_io_enable;
+    wire [31:0] nic_rdata;
+    wire [15:5] nic_base;
+    wire [7:0] nic_irq_route;
     wire isa_mem_req, isa_mem_we, isa_mem_ack, bm_mem_req, bm_mem_we, bm_mem_ack;
     wire [23:4] isa_mem_addr;
     wire [31:4] bm_mem_addr;
@@ -338,6 +343,7 @@ module qmtech_486 #(
     wb_io_decode #(.VGA_ENABLED(DDR3_ENABLED)) io_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb),
         .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel), .bmiba, .bm_io_enable,
+        .nic_base, .nic_io_enable, .nic_cyc, .nic_ack, .nic_rdata,
         .com_cyc, .com_baud_port, .pic_cyc, .pit_cyc, .pit_system_port, .rtc_cyc,
         .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc,
         .com_ack, .pic_ack, .pit_ack, .rtc_ack, .kbd_ack, .sd_ack, .perf_ack,
@@ -555,7 +561,7 @@ module qmtech_486 #(
     pci_config chipset (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pci_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[2]),
         .sel(io_sel), .wdata(io_wdata), .ack(pci_ack), .rdata(pci_rdata),
-        .bmiba, .bm_io_enable, .bm_master_enable
+        .bmiba, .bm_io_enable, .bm_master_enable, .nic_base, .nic_io_enable, .nic_irq_route
     );
     ide_busmaster ide_dma (
         .clk(wb_clk), .reset(cpu_reset), .cyc(bm_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[3:2]),
@@ -632,6 +638,26 @@ module qmtech_486 #(
     wire [7:0] link_rx_data [0:1];
     wire rtc_seed, rtc_write, rtc_set;
     wire [63:0] rtc_current, rtc_calendar;
+    // The NIC's frames travel over the Pico link to its WLAN station.
+    wire [47:0] wlan_mac, nic_rx_destination;
+    wire nic_tx_request, nic_tx_done, nic_tx_carrier, nic_rx_enabled, nic_rx_room, nic_rx_busy, nic_rx_frame;
+    wire [6:0] nic_tx_page;
+    wire [7:0] nic_rx_page, nic_rx_start, nic_rx_stop, nic_rx_frame_page;
+    wire [10:0] nic_tx_length, nic_rx_length;
+    wire [14:0] nic_ram_addr;
+    wire nic_ram_we;
+    wire [7:0] nic_ram_wdata, nic_ram_rdata;
+    rtl8029 nic (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(nic_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[4:2]),
+        .sel(io_sel), .wdata(io_wdata), .ack(nic_ack), .rdata(nic_rdata), .irq(nic_irq), .station(wlan_mac),
+        .tx_request(nic_tx_request), .tx_page(nic_tx_page), .tx_length(nic_tx_length),
+        .tx_done(nic_tx_done), .tx_carrier(nic_tx_carrier),
+        .rx_enabled(nic_rx_enabled), .rx_room(nic_rx_room), .rx_page(nic_rx_page), .rx_start(nic_rx_start),
+        .rx_stop(nic_rx_stop), .rx_frame(nic_rx_frame), .rx_frame_page(nic_rx_frame_page),
+        .rx_length(nic_rx_length), .rx_destination(nic_rx_destination), .rx_busy(nic_rx_busy),
+        .link_clk(ref_clk), .link_addr(nic_ram_addr), .link_we(nic_ram_we), .link_wdata(nic_ram_wdata),
+        .link_rdata(nic_ram_rdata)
+    );
     pico_peripherals #(.WB_HZ(WB_HZ)) pico (
         .clk(wb_clk), .reset(!clock_ready), .ref_clk, .pico_sck, .pico_cs_n, .pico_data,
         .boot_wait(pico_boot_wait), .uart_tx_valid, .uart_tx_ready, .uart_tx_data,
@@ -640,7 +666,11 @@ module qmtech_486 #(
         .ps2_rx_valid(link_rx_valid), .ps2_rx_ready(link_rx_ready), .ps2_rx_data(link_rx_data),
         .rtc_write, .rtc_set, .rtc_current, .rtc_seed, .rtc_calendar,
         .io_cyc(pico_cyc), .io_stb, .io_we, .io_data_port(io_addr[2]),
-        .io_sel, .io_wdata, .io_ack(pico_ack), .io_rdata(pico_rdata)
+        .io_sel, .io_wdata, .io_ack(pico_ack), .io_rdata(pico_rdata),
+        .wlan_mac, .nic_tx_request, .nic_tx_page, .nic_tx_length, .nic_tx_done, .nic_tx_carrier,
+        .nic_rx_enabled, .nic_rx_room, .nic_rx_busy, .nic_rx_page, .nic_rx_start, .nic_rx_stop,
+        .nic_rx_frame, .nic_rx_frame_page, .nic_rx_length, .nic_rx_destination,
+        .nic_ram_addr, .nic_ram_we, .nic_ram_wdata, .nic_ram_rdata
     );
     uart16550 #(.WB_HZ(WB_HZ)) com1 (
         .clk(wb_clk), .reset(cpu_reset), .cyc(com_cyc), .stb(io_stb), .we(io_we),
@@ -651,10 +681,12 @@ module qmtech_486 #(
     );
     // The IRQ lines reach the PIC a fabric clock late, from registers, so
     // that no device's status decode joins the PIC's priority logic.
+    // The NIC's INTA takes the IRQ its PIIX3 PIRQ route names (bit 7 off).
     logic [15:0] irq_lines = '0;
+    wire [15:0] nic_irq_line = nic_irq && !nic_irq_route[7] ? 16'(1) << nic_irq_route[3:0] : 16'h0;
     always_ff @(posedge wb_clk)
         irq_lines <= {cd_irq, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], fdc_irq,
-                      sb_irq[5], com_irq, 2'b0, kbd_irq, pit_irq};
+                      sb_irq[5], com_irq, 2'b0, kbd_irq, pit_irq} | (nic_irq_line & 16'hdef8);
     dual_pic interrupt_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),

@@ -1,6 +1,7 @@
 #ifndef FP486_PICO_MAILBOX_H
 #define FP486_PICO_MAILBOX_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 enum {
@@ -28,6 +29,7 @@ enum {
 
 void pico_mailbox_reset(void);
 void pico_mailbox_rtc_changed(void);
-void pico_mailbox_reply(const uint8_t *request, uint8_t *reply);
+// Answers a request of request_bytes; returns the reply's length.
+size_t pico_mailbox_reply(const uint8_t *request, size_t request_bytes, uint8_t *reply);
 
 #endif

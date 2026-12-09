@@ -33,14 +33,25 @@ qmtech_uart_setup(void)
 }
 
 // The board presents an i440FX and a PIIX3 whose IDE function (00:01.1)
-// fronts the primary channel's drive. The legacy ports are always decoded;
-// only the bus master block needs a place.
+// fronts the primary channel's drive, and an RTL8029AS (00:03.0) for the
+// WLAN. The legacy ports are always decoded; the bus master's block and the
+// NIC's need places, and the NIC its IRQ through PIRQC.
 void
 qmtech_pci_setup(void)
 {
     pci_probe_devices();
     struct pci_device *pci;
     foreachpci(pci) {
+        if (pci->vendor == PCI_VENDOR_ID_REALTEK) {
+            pci_config_writel(pci->bdf, PCI_BASE_ADDRESS_0
+                              , QMTECH_NIC_BASE | PCI_BASE_ADDRESS_SPACE_IO);
+            pci_config_writeb(pci->bdf, PCI_INTERRUPT_LINE, QMTECH_NIC_IRQ);
+            pci_config_writew(pci->bdf, PCI_COMMAND, PCI_COMMAND_IO);
+            continue;
+        }
+        if (pci->vendor == PCI_VENDOR_ID_INTEL
+            && pci->device == PCI_DEVICE_ID_INTEL_82371SB_0)
+            pci_config_writeb(pci->bdf, QMTECH_PIIX_PIRQC, QMTECH_NIC_IRQ);
         if (pci->vendor != PCI_VENDOR_ID_INTEL
             || pci->device != PCI_DEVICE_ID_INTEL_82371SB_1)
             continue;

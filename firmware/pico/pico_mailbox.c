@@ -5,6 +5,7 @@
 
 #include "cpu_reset.h"
 #include "hdmi.h"
+#include "net.h"
 #include "pico/error.h"
 #include "pico/time.h"
 #include "ps2.h"
@@ -47,6 +48,7 @@ void pico_mailbox_reset(void)
     rtc_token = edid_token = reset_token = 0;
     rtc_failed = edid_failed = false;
     pico_mailbox_rtc_changed();
+    net_reset();
 }
 
 static void service_ps2(enum ps2_device device, const uint8_t *request, uint8_t *reply)
@@ -142,12 +144,12 @@ static void service_rtc(const uint8_t *request, uint8_t *reply)
     }
 }
 
-void pico_mailbox_reply(const uint8_t *request, uint8_t *reply)
+size_t pico_mailbox_reply(const uint8_t *request, size_t request_bytes, uint8_t *reply)
 {
     memset(reply, 0, MAILBOX_BYTES);
     memset(reply + MAILBOX_BYTES - 4, 0xff, 4);
-    if (memcmp(request, "FPQ1", 4))
-        return;
+    if (request_bytes < MAILBOX_BYTES || memcmp(request, "FPQ1", 4))
+        return MAILBOX_BYTES;
 
     if (request[MB_FLAGS] & NEW_SESSION)
         pico_mailbox_reset();
@@ -173,4 +175,5 @@ void pico_mailbox_reply(const uint8_t *request, uint8_t *reply)
         cpu_reset_pulse();
     }
     reply[MB_RESET_TOKEN] = reset_token;
+    return MAILBOX_BYTES + net_service(request, request_bytes, reply);
 }

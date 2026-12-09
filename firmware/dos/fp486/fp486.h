@@ -13,6 +13,7 @@ void show_drives(void);
 void show_boot(void);
 void show_sound(void);
 void show_synth(void);
+void show_wlan(void);
 const char *slot_name(int slot, const struct slot *s);
 
 int cmd_dir(int argc, char **argv);
@@ -29,5 +30,6 @@ int cmd_get(int argc, char **argv);
 int cmd_cfg(int argc, char **argv);
 int cmd_sb(int argc, char **argv);
 int cmd_synth(int argc, char **argv);
+int cmd_wlan(int argc, char **argv);
 
 #endif

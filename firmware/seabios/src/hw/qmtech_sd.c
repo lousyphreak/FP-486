@@ -516,9 +516,10 @@ qmtech_register_image(struct qmtech_fat *fat, u32 root, const char *label, u32 s
 
 // FP486.CFG in the card's root: lines of KEY=VALUE, ; starts a comment.
 // HDD, FDD and CD name the images by their paths (an empty value: no image)
-// and BOOT (HDD, FDD or CD) the device to boot first. Other keys are the DOS
-// tool's. Each value found replaces cfg[] (HDD, FDD, CD, BOOT) with a pointer
-// into the returned text, which the caller frees.
+// and BOOT (HDD, FDD or CD) the device to boot first; WLAN_SSID and WLAN_KEY
+// the network the Pico joins for the NIC. Other keys are the DOS tool's. Each
+// value found replaces cfg[] (in keys[] order) with a pointer into the
+// returned text, which the caller frees.
 static char *
 qmtech_cfg_trim(char *s, char *end)
 {
@@ -533,7 +534,7 @@ qmtech_cfg_trim(char *s, char *end)
 static char *
 qmtech_cfg_load(struct qmtech_fat *fat, u32 root, char **cfg)
 {
-    static const char *const keys[] = { "HDD", "FDD", "CD", "BOOT" };
+    static const char *const keys[] = { "HDD", "FDD", "CD", "BOOT", "WLAN_SSID", "WLAN_KEY" };
     u32 first, bytes, sector, dir;
     if (qmtech_find_path(fat, root, "FP486.CFG", &first, &bytes, &dir))
         return NULL;
@@ -555,13 +556,43 @@ qmtech_cfg_load(struct qmtech_fat *fat, u32 root, char **cfg)
                 eq = end;
         if (eq) {
             char *key = qmtech_cfg_trim(line, eq), *value = qmtech_cfg_trim(eq + 1, end);
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 6; i++)
                 if (qmtech_same(key, keys[i]))
                     cfg[i] = value;
         }
         line = next;
     }
     return text;
+}
+
+// The WLAN control channel (55Dh data, 55Eh control): CONNECT with the
+// SSID and key, each a length and its bytes. The FPGA holds the command
+// until the Pico link carries it; the Pico joins in the background and keeps
+// an existing link to the same network. FP486 WLAN shows how it went.
+#define QMTECH_WLAN_DATA 0x55d
+#define QMTECH_WLAN_CONTROL 0x55e
+
+static void
+qmtech_wlan_string(const char *s, int max)
+{
+    int n = strlen(s);
+    if (n > max)
+        n = max;
+    outb(n, QMTECH_WLAN_DATA);
+    while (n--)
+        outb(*s++, QMTECH_WLAN_DATA);
+}
+
+static void
+qmtech_wlan_connect(const char *ssid, const char *key)
+{
+    if (!ssid || !*ssid)
+        return;
+    outb(1, QMTECH_WLAN_CONTROL);
+    outb(2, QMTECH_WLAN_DATA);
+    qmtech_wlan_string(ssid, 32);
+    qmtech_wlan_string(key ? key : "", 64);
+    outb(2, QMTECH_WLAN_CONTROL);
 }
 
 void
@@ -579,7 +610,7 @@ qmtech_sd_setup(void)
         printf("%s\n", error);
         return;
     }
-    char *cfg[4] = { "HDD.IMG", "FDD.IMG", NULL, NULL };
+    char *cfg[6] = { "HDD.IMG", "FDD.IMG", NULL, NULL, NULL, NULL };
     char *text = qmtech_cfg_load(&fat, root, cfg);
     qmtech_register_image(&fat, root, cfg[0], 0);
     // The hard disk stays until the next reset: programs may change the
@@ -596,6 +627,7 @@ qmtech_sd_setup(void)
             QmtechBootFirst = i + 1;
     if (once >= QMTECH_BOOT_HDD && once <= QMTECH_BOOT_CD)
         QmtechBootFirst = once;
+    qmtech_wlan_connect(cfg[4], cfg[5]);
     free(text);
 }
 

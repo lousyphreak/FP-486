@@ -23,6 +23,8 @@ enum {
     SYNTH_ID = 0x530, SYNTH_CONTROL = 0x534, SYNTH_ADDRESS = 0x538, SYNTH_DATA = 0x53c,
     /* Pico link status (docs/pico-link.md) */
     PICO_STATUS = 0x558,
+    /* WLAN control channel (docs/pico-link.md) */
+    WLAN_DATA = 0x55d, WLAN_CONTROL = 0x55e,
     /* CD-ROM drive configuration (rtl/storage/cdrom_drive.sv) */
     CD_CONFIG = 0x560, CD_DATA = 0x564,
     /* Keyboard controller, for a reboot */

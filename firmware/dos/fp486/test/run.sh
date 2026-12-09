@@ -9,7 +9,7 @@ work=$2
 rm -rf "$work" && mkdir -p "$work"
 work=$(cd "$work" && pwd)
 cc -std=c99 -D_DEFAULT_SOURCE -DFP486_HOST -O1 -g -Wall -Wno-format-truncation -I"$src" -I"$fatfs" \
-    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/card.c "$src"/cfg.c \
+    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c \
     "$here"/host.c "$fatfs"/ff.c "$fatfs"/ffunicode.c
 
 export FP486_CARD=$work/card.img FP486_STATE=$work/state FP486_CD_LOG=$work/cd.log MTOOLS_SKIP_CHECK=1
@@ -99,6 +99,22 @@ fp BOOT HDD
 fp CFG
 fp SB /T:4 /I:7
 fp SB
+# WLAN: scan, a wrong key, a short key, a join saved for the BIOS, leaving.
+fp WLAN /SCAN
+fp WLAN Home wrongkey1
+fails_with WLAN Home short
+fp WLAN Home secret123
+mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+expect 'WLAN_SSID=Home' "$work/cfg.txt"
+expect 'WLAN_KEY=secret123' "$work/cfg.txt"
+fp WLAN "Cafe Guest" /NS
+mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+expect 'WLAN_SSID=Home' "$work/cfg.txt"
+fp WLAN
+fp WLAN /OFF
+mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+check '! grep -q WLAN "$work/cfg.txt"'
+fails_with WLAN a b c
 fp
 fp BOOT /R
 fails_with BOGUS

@@ -9,6 +9,7 @@
 #include "tusb.h"
 #include "cpu_reset.h"
 #include "hdmi.h"
+#include "net.h"
 #include "pico_link.h"
 #include "pico_mailbox.h"
 #include "ps2.h"
@@ -26,6 +27,7 @@ static void poll_peripherals(void)
     usb_hid_ps2_poll();
     serial_poll();
     wlan_poll();
+    net_poll();
 }
 
 static bool read_line(char *line, size_t capacity, bool echo)
