@@ -290,14 +290,16 @@ ata_pio_transfer(struct disk_op_s *op, int iswrite, int blocksize)
         if (iswrite) {
             // Write data to controller
             dprintf(16, "Write sector id=%p dest=%p\n", op->drive_fl, buf_fl);
-            if (CONFIG_ATA_PIO32)
+            // 32-bit transfers only for whole dwords: an ATAPI REQUEST
+            // SENSE moves 18 bytes.
+            if (CONFIG_ATA_PIO32 && !(blocksize & 3))
                 outsl_fl(iobase1, buf_fl, blocksize / 4);
             else
                 outsw_fl(iobase1, buf_fl, blocksize / 2);
         } else {
             // Read data from controller
             dprintf(16, "Read sector id=%p dest=%p\n", op->drive_fl, buf_fl);
-            if (CONFIG_ATA_PIO32)
+            if (CONFIG_ATA_PIO32 && !(blocksize & 3))
                 insl_fl(iobase1, buf_fl, blocksize / 4);
             else
                 insw_fl(iobase1, buf_fl, blocksize / 2);
