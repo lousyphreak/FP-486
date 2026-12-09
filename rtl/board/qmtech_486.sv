@@ -286,7 +286,6 @@ module qmtech_486 #(
     wire [31:0] pico_rdata;
     wire sd_cyc, sd_ack;
     wire perf_cyc, perf_ack;
-    wire [1:0] led_cyc, led_ack;
     wire [31:0] com_rdata, pic_rdata, pit_rdata, rtc_rdata, kbd_rdata, sd_rdata, perf_rdata;
     // The IDE drive's bus and its card transfers through the SD engine.
     wire ide_cyc, ide_ctrl_cyc, ide_ack, ide_irq, ide_req, ide_write, ide_accept, ide_done, ide_buf_we;
@@ -332,16 +331,17 @@ module qmtech_486 #(
     wire [31:0] fdc_rdata, fdc_lba, fdc_buf_wdata, fdc_buf_rdata, fdc_sectors;
     wire [7:0] fdc_error, fdc_dma_wdata, dma_terminal;
     wire [11:0] fdc_buf_addr;
-    wire [7:0] led_brightness [0:1];
+    wire card_active, fdc_read_only;
+    wire [7:0] fdc_dor;
     wire vga_io_cyc, vga_io_ack, vga_io_stall, vga_underrun, vga_frame_visible, vga_timing_port, vesa_port;
     wire [31:0] vga_io_rdata;
     wb_io_decode #(.VGA_ENABLED(DDR3_ENABLED)) io_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb),
         .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel), .bmiba, .bm_io_enable,
         .com_cyc, .com_baud_port, .pic_cyc, .pit_cyc, .pit_system_port, .rtc_cyc,
-        .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc, .led_cyc,
-        .com_ack, .pic_ack, .pit_ack, .rtc_ack, .kbd_ack, .sd_ack, .perf_ack, .led_ack,
-        .com_rdata, .pic_rdata, .pit_rdata, .rtc_rdata, .kbd_rdata, .sd_rdata, .perf_rdata, .led_brightness,
+        .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc,
+        .com_ack, .pic_ack, .pit_ack, .rtc_ack, .kbd_ack, .sd_ack, .perf_ack,
+        .com_rdata, .pic_rdata, .pit_rdata, .rtc_rdata, .kbd_rdata, .sd_rdata, .perf_rdata,
         .vga_cyc(vga_io_cyc), .vga_ack(vga_io_ack), .vga_rdata(vga_io_rdata),
         .vga_stall(vga_io_stall), .vga_underrun, .vga_frame_visible,
         .vga_timing_port, .vesa_port,
@@ -523,18 +523,18 @@ module qmtech_486 #(
         .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_id, .ddr_ack_id
     );
     sd_disk #(.WB_HZ(WB_HZ)) storage (
-        .clk(wb_clk), .reset(cpu_reset), .cyc(sd_cyc), .stb(io_stb), .we(io_we),
+        .clk(wb_clk), .reset(cpu_reset), .power_reset(!clock_ready), .cyc(sd_cyc), .stb(io_stb), .we(io_we),
         .addr(io_addr[4:2]), .sel(io_sel), .wdata(io_wdata), .ack(sd_ack), .rdata(sd_rdata),
         .sd_clk, .sd_cmd, .sd_dat0,
         .ide_req, .ide_write, .ide_lba, .ide_count, .ide_accept, .ide_done, .ide_error,
         .ide_buf_addr, .ide_buf_we, .ide_buf_wdata, .ide_buf_rdata,
         .ide_mount, .ide_invalidate, .ide_sectors,
         .fdc_req, .fdc_write, .fdc_lba, .fdc_accept, .fdc_done, .fdc_error,
-        .fdc_buf_addr, .fdc_buf_we, .fdc_buf_wdata, .fdc_buf_rdata, .fdc_mount, .fdc_sectors,
+        .fdc_buf_addr, .fdc_buf_we, .fdc_buf_wdata, .fdc_buf_rdata, .fdc_mount, .fdc_sectors, .fdc_read_only,
         .cd_req, .cd_lba, .cd_count, .cd_accept, .cd_done, .cd_error,
         .cd_buf_addr, .cd_buf_we, .cd_buf_wdata, .cd_mount, .cd_sectors,
         .audio_req, .audio_lba, .audio_count, .audio_accept, .audio_done, .audio_error,
-        .audio_buf_addr, .audio_buf_we, .audio_buf_wdata
+        .audio_buf_addr, .audio_buf_we, .audio_buf_wdata, .card_active
     );
     // The primary IDE hard disk, backed by HDD.IMG in the SD engine's slot 0.
     ide_disk #(.CLOCK_HZ(WB_HZ)) hard_disk (
@@ -616,10 +616,10 @@ module qmtech_486 #(
         .clk(wb_clk), .reset(cpu_reset), .cyc(fdc_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[2]),
         .sel(io_sel), .wdata(io_wdata), .ack(fdc_ack), .rdata(fdc_rdata), .irq(fdc_irq),
         .dreq(fdc_dreq), .dack(fdc_dack), .terminal(dma_terminal[2]), .dma_rdata(dma_read_data[7:0]),
-        .dma_wdata(fdc_dma_wdata), .mount(fdc_mount), .read_only(1'b0), .image_sectors(fdc_sectors),
+        .dma_wdata(fdc_dma_wdata), .mount(fdc_mount), .read_only(fdc_read_only), .image_sectors(fdc_sectors),
         .sd_req(fdc_req), .sd_write(fdc_write), .sd_lba(fdc_lba), .sd_accept(fdc_accept), .sd_done(fdc_done),
         .sd_error(fdc_error), .sd_buf_addr(fdc_buf_addr), .sd_buf_we(fdc_buf_we), .sd_buf_wdata(fdc_buf_wdata),
-        .sd_buf_rdata(fdc_buf_rdata), .busy(), .dbg_msr(), .dbg_dor(), .dbg_phase(), .dbg_dir(), .dbg_pos(),
+        .sd_buf_rdata(fdc_buf_rdata), .busy(), .dbg_msr(), .dbg_dor(fdc_dor), .dbg_phase(), .dbg_dir(), .dbg_pos(),
         .dbg_len(), .dbg_timer(), .dbg_drives()
     );
     wire uart_tx_valid, uart_tx_ready, uart_rx_valid, uart_rx_ready;
@@ -700,18 +700,16 @@ module qmtech_486 #(
         .mem_sel(isa_mem_sel), .mem_ack(isa_mem_ack), .mem_rdata(dma_mem_rdata)
     );
 
-    localparam int PWM_COUNTER_BITS = WB_HZ >= 75_000_000 ? 17 : 16;
-    logic [PWM_COUNTER_BITS-1:0] pwm_counter = '0;
+    // The core board's LEDs, driven by the board alone: LED 0 is the disk
+    // light, lit while the SD card moves data for anyone and for 40 ms after;
+    // LED 1 is drive A's light, lit while its motor runs (DOR bit 4).
+    localparam int ACTIVITY_CLOCKS = WB_HZ / 25;
+    logic [$clog2(ACTIVITY_CLOCKS + 1)-1:0] activity_hold = '0;
     always_ff @(posedge wb_clk)
-        pwm_counter <= pwm_counter + 1'b1;
-
-    for (genvar led = 0; led < 2; led++) begin : indicators
-        wire pwm;
-        led_pwm controller (
-            .clk(wb_clk), .reset(cpu_reset), .cyc(led_cyc[led]), .stb(io_stb), .we(io_we),
-            .wdata(io_wdata[7:0]), .phase(pwm_counter[PWM_COUNTER_BITS-1 -: 12]),
-            .rdata(led_brightness[led]), .ack(led_ack[led]), .pwm
-        );
-        assign led_n[led] = !pwm;
-    end
+        if (card_active)
+            activity_hold <= ACTIVITY_CLOCKS;
+        else if (activity_hold != 0)
+            activity_hold <= activity_hold - 1'b1;
+    assign led_n[0] = activity_hold == 0;
+    assign led_n[1] = !fdc_dor[4];
 endmodule

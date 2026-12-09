@@ -51,17 +51,17 @@ module dma_tb (
         .bm_rdata('1), .cd_cyc(), .cd_region(), .cd_ack(1'b0), .cd_rdata('1),
         .com_cyc(), .com_baud_port(), .pic_cyc(), .pit_cyc(), .pit_system_port(), .rtc_cyc(), .kbd_cyc(),
         .fast_a20_port(), .sd_cyc(), .perf_cyc(), .vga_cyc(), .dma_cyc, .dma_page_port(), .mixer_cyc(),
-        .opl_cyc(), .dsp_cyc(), .vga_timing_port(), .vesa_port(), .mpu_cyc(), .sc55_cyc(), .sbcfg_cyc(), .led_cyc(),
+        .opl_cyc(), .dsp_cyc(), .vga_timing_port(), .vesa_port(), .mpu_cyc(), .sc55_cyc(), .sbcfg_cyc(),
         .com_ack(1'b0), .pic_ack(1'b0), .pit_ack(1'b0), .rtc_ack(1'b0), .kbd_ack(1'b0), .sd_ack(1'b0),
         .perf_ack(1'b0), .vga_ack(1'b0), .dma_ack, .dma_busy(1'b0), .mixer_ack(1'b0), .opl_ack(1'b0),
-        .dsp_ack(1'b0), .mpu_ack(1'b0), .sc55_ack(1'b0), .sbcfg_ack(1'b0), .led_ack(2'b00),
+        .dsp_ack(1'b0), .mpu_ack(1'b0), .sc55_ack(1'b0), .sbcfg_ack(1'b0),
         .com_rdata('1), .pic_rdata('1), .pit_rdata('1), .rtc_rdata('1), .kbd_rdata('1), .sd_rdata('1),
         .perf_rdata('1), .vga_rdata('1), .dma_rdata, .mixer_rdata('1), .opl_rdata('1), .dsp_rdata('1),
         .mpu_rdata('1), .sc55_rdata('1), .sbcfg_rdata('1),
         .pico_cyc(), .pico_ack(1'b0), .pico_rdata('1),
         .ide_cyc(), .ide_ctrl_cyc(), .ide_ack(1'b0), .ide_rdata('1),
         .fdc_cyc(), .fdc_ack(1'b0), .fdc_rdata('1),
-        .vga_underrun(1'b0), .vga_frame_visible(1'b0), .vga_stall(1'b0), .led_brightness('{8'h00, 8'h00}),
+        .vga_underrun(1'b0), .vga_frame_visible(1'b0), .vga_stall(1'b0),
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );
 

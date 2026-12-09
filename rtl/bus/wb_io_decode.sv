@@ -15,22 +15,18 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     // The CD-ROM drive (cdrom_drive): its region as that module numbers them.
     output wire         cd_cyc,
     output wire [1:0]   cd_region,
-    output wire [1:0]   led_cyc,
     input  wire         com_ack, pic_ack, pit_ack, rtc_ack, kbd_ack, sd_ack, perf_ack, vga_ack,
     input  wire         dma_ack, dma_busy, mixer_ack, opl_ack, dsp_ack, mpu_ack, sc55_ack, sbcfg_ack,
     input  wire         pico_ack, ide_ack, fdc_ack, pci_ack, bm_ack, cd_ack,
-    input  wire [1:0]   led_ack,
     input  wire [31:0]  com_rdata, pic_rdata, pit_rdata, rtc_rdata, kbd_rdata, sd_rdata, perf_rdata, vga_rdata,
     input  wire [31:0]  dma_rdata, mixer_rdata, opl_rdata, dsp_rdata, mpu_rdata, sc55_rdata, sbcfg_rdata,
     input  wire [31:0]  pico_rdata, ide_rdata, fdc_rdata, pci_rdata, bm_rdata, cd_rdata,
     input  wire         vga_underrun, vga_frame_visible, vga_stall,
-    input  wire [7:0]   led_brightness [0:1],
     output wire         ack, stall,
     output wire [31:0]  rdata
 );
     typedef struct packed {
         logic vga, vga_timing, vesa, vga_status;
-        logic [1:0] led;
         logic pic, pit_system, pit, rtc, dma_page, dma, mixer, opl, dsp, mpu, sc55, sbcfg, pico;
         logic fast_a20, kbd, com_baud, com, sd, perf, ide_cmd, ide_ctrl, fdc, pci, bm, cd;
         logic [1:0] cd_region;
@@ -46,7 +42,6 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
         d.vga = VGA_ENABLED && (port_addr[15:4] == 12'h03b || port_addr[15:4] == 12'h03c ||
                                 port_addr[15:4] == 12'h03d || d.vga_timing || d.vesa);
         d.vga_status = VGA_ENABLED && port_addr == 16'h0524;
-        d.led = {port_addr == 16'h00e4, port_addr == 16'h00e0} & {2{sel[0]}};
         d.pic = (port_addr == 16'h0020 || port_addr == 16'h00a0) && |sel[1:0];
         d.pit_system = port_addr == 16'h0060 && sel[1];
         d.pit = port_addr == 16'h0040 || d.pit_system;
@@ -101,7 +96,6 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     assign vesa_port = d.vesa;
     wire vga_status = d.vga_status;
     assign vga_cyc = cyc && vga_selected;
-    wire [1:0] led_selected = d.led;
     wire pic_selected = d.pic;
     assign pit_system_port = d.pit_system;
     wire pit_selected = d.pit;
@@ -138,7 +132,6 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
     assign cd_region = d.cd_region;
     wire [31:0] ide_fdc_rdata = !fdc_selected ? ide_rdata :
                                 ide_ctrl_selected ? {fdc_rdata[31:24], ide_rdata[23:16], fdc_rdata[15:0]} : fdc_rdata;
-    assign led_cyc = {2{cyc}} & led_selected;
     assign pic_cyc = cyc && pic_selected;
     assign pit_cyc = cyc && pit_selected;
     assign rtc_cyc = cyc && rtc_selected;
@@ -163,13 +156,13 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
 
     logic unmapped_ack = 1'b0;
     always_ff @(posedge clk)
-        unmapped_ack <= !reset && cyc && stb && led_selected == 0 &&
+        unmapped_ack <= !reset && cyc && stb &&
                         !com_selected && !pic_selected && !pit_selected && !rtc_selected &&
                         !dma_selected && !sound_selected && !mpu_selected && !sc55_selected && !sbcfg_selected &&
                         !kbd_selected && !sd_selected && !perf_selected && !vga_selected && !pico_selected &&
                         !ide_selected && !fdc_selected && !pci_selected && !bm_selected && !cd_selected;
 
-    assign ack = |led_ack || com_ack || pic_ack || kbd_pit_ack || rtc_ack || dma_ack || sound_ack ||
+    assign ack = com_ack || pic_ack || kbd_pit_ack || rtc_ack || dma_ack || sound_ack ||
                  mpu_ack || sc55_ack || sbcfg_ack || sd_ack || perf_ack || vga_ack || pico_ack || ide_fdc_ack ||
                  pci_ack || bm_ack || cd_ack || unmapped_ack;
     assign stall = (dma_selected && dma_busy) || (vga_selected && vga_stall);
@@ -179,8 +172,6 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1) (
                    vga_status ? {30'b0, vga_frame_visible, vga_underrun} :
                    vga_selected ? vga_rdata :
                    com_selected ? com_rdata :
-                   led_selected[0] ? {24'hffffff, led_brightness[0]} :
-                   led_selected[1] ? {24'hffffff, led_brightness[1]} :
                    perf_selected ? perf_rdata :
                    sd_selected ? sd_rdata :
                    pic_selected ? pic_rdata :

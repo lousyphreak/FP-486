@@ -5,10 +5,17 @@
 // the image as the bench has written it. At the end the card itself must hold
 // exactly what the bench wrote. The floppy moves single sectors of FDD.IMG
 // (slot 1) by DMA, which the bench serves. The bench is also the CD-ROM
-// drive, reading slot 2 (the whole card, as the BIOS mounts it) where neither
-// image lies, up to 32 sectors at a time, through both its data port and its
-// audio output's port; the audio output must not take two turns running
-// while the CD-ROM read waits.
+// drive, reading slot 2 (the disc's files, as the BIOS mounts them) up to 32
+// sectors at a time, through both its data port and its audio output's port;
+// the audio output must not take two turns running while the CD-ROM read
+// waits.
+//
+// The BIOS engine also reads and writes the card itself (READ_CARD and
+// WRITE_CARD, as the board's DOS tool does), mostly where no image lies; a
+// card write that touches a mounted image must be refused and leave the card
+// alone. Directed checks cover the slot query, a read-only floppy, a locked
+// hard disk slot, ejecting, a write the next command drops, and the boot word
+// across a CPU reset and a power-on.
 //
 // Usage: Vsd_ide_tb [SEED] [STEPS]
 #include "Vsd_ide_tb.h"
@@ -122,7 +129,7 @@ struct Reader {
 };
 static Reader cd, audio;
 static int audio_percent;  // how often an idle audio port starts a read; 100: at once
-static uint32_t cd_from, cd_to;  // the sectors they may read
+static uint32_t cd_base, cd_size;  // slot 2: the disc's files on the card
 static long n_cd_mounts, n_audio_waits;
 
 static void reader_clock(Reader &r) {
@@ -149,10 +156,10 @@ static void reader_clock(Reader &r) {
             r.failures++;
         } else
             for (unsigned w = 0; w < r.n * 128; w++)
-                if (!r.seen[w] || r.buffer[w] != expected_word(r.lba_r + w / 128, w % 128)) {
+                if (!r.seen[w] || r.buffer[w] != expected_word(cd_base + r.lba_r + w / 128, w % 128)) {
                     fail("%s read at %u: sector %u word %u %s %08x, expected %08x", r.name, r.lba_r,
                          r.lba_r + w / 128, w % 128, r.seen[w] ? "is" : "missing,", r.buffer[w],
-                         expected_word(r.lba_r + w / 128, w % 128));
+                         expected_word(cd_base + r.lba_r + w / 128, w % 128));
                     break;
                 }
         r.active = false;
@@ -183,7 +190,7 @@ static void audio_clock() {
 
 static void reader_start(Reader &r) {
     r.n = chance(30) ? 1 + rnd(5) : 1 + rnd(32);
-    r.lba_r = chance(20) ? cd_to - r.n : cd_from + rnd(cd_to - cd_from - r.n);
+    r.lba_r = chance(20) ? cd_size - r.n : rnd(cd_size - r.n);
     std::memset(r.seen, 0, sizeof r.seen);
     r.active = true;
     r.accepted = false;
@@ -196,6 +203,7 @@ static void reader_start(Reader &r) {
 
 // ---- The bus -------------------------------------------------------------------
 static void cd_clock();
+static long n_active_clocks;
 static void tick() {
     t->fdc_dack = 0;
     t->fdc_terminal = 0;
@@ -211,6 +219,7 @@ static void tick() {
     t->clk = 1;
     t->eval();
     now++;
+    if (t->card_active) n_active_clocks++;
     cd_clock();
     audio_clock();
     t->clk = 0;
@@ -264,7 +273,7 @@ static uint32_t bios_settle() {
 
 // One BIOS command in steps: issue, then the data in chunks.
 struct BiosOp {
-    bool active = false, write = false;
+    bool active = false, write = false, card = false;  // card: READ_CARD or WRITE_CARD
     int slot = 0;
     uint32_t lba = 0, n = 0, word = 0;
     std::vector<uint32_t> data;
@@ -339,13 +348,42 @@ static uint32_t inside(const Range &r, uint32_t n, uint32_t margin, int slot) {
 }
 
 static long n_bios_reads, n_bios_writes, n_ide_reads, n_ide_writes, n_words;
+static long n_card_reads, n_card_writes, n_refused;
+
+// Card sectors no image holds: below the floppy's image, and past the CD's
+// files.
+static uint32_t free_from, free_to;
+static bool touches_image(uint32_t lba, uint32_t n) {
+    return overlaps(lba, n, base[0], count[0]) || overlaps(lba, n, base[1], count[1]) ||
+           overlaps(lba, n, cd_base, cd_size);
+}
 
 static void bios_issue(BiosOp op);
+static void card_op_start() {
+    BiosOp op;
+    op.card = true;
+    op.write = chance(50);
+    op.n = chance(50) ? 1 + rnd(4) : 1 + rnd(32);
+    if (op.write && chance(30)) {
+        // Over the first or last sector of a mounted image: refused.
+        int slot = rnd(3);
+        uint32_t b = slot == 2 ? cd_base : base[slot], c = slot == 2 ? cd_size : count[slot];
+        if (!c) return;
+        uint32_t edge = chance(50) ? b : b + c - 1;
+        op.lba = edge - rnd(std::min<uint32_t>(op.n, edge + 1));
+    } else if (chance(60))
+        op.lba = free_from + (chance(70) ? rnd(200) : rnd(free_to - free_from - op.n));
+    else
+        op.lba = rnd(base[1] - op.n + 1);
+    bios_issue(op);
+}
+
 static void bios_start() {
+    if (chance(35)) return card_op_start();
     BiosOp op;
     op.write = chance(35);
     op.slot = chance(60) ? 0 : 1;
-    op.n = op.write ? 1 : chance(50) ? 1 + rnd(4) : 1 + rnd(32);
+    op.n = op.write ? (chance(60) ? 1 : 1 + rnd(32)) : chance(50) ? 1 + rnd(4) : 1 + rnd(32);
     for (int tries = 0;; tries++) {
         op.lba = pick_lba(op.slot, op.n);
         // Into what the drive read and holds, or what the BIOS just cached.
@@ -366,16 +404,22 @@ static void bios_start() {
 }
 
 static void bios_issue(BiosOp op) {
-    if (!op.write) recent_bios_read = {op.slot, op.lba, op.n};
+    if (!op.write && !op.card) recent_bios_read = {op.slot, op.lba, op.n};
     if (bios_control() & 2) fail("BIOS engine busy between commands");
     bus(SD, LBA, 0xf, true, op.lba);
     bus(SD, COUNT, 0xf, true, op.n);
-    bus(SD, CONTROL, 0xf, true, (op.write ? 4 : 2) | op.slot << 3);
+    bus(SD, CONTROL, 0xf, true, op.card ? (op.write ? 5 : 1) : (op.write ? 4 : 2) | op.slot << 3);
     uint32_t c = bios_settle();
+    if (op.card && op.write && touches_image(op.lba, op.n)) {
+        if ((c >> 8 & 0xff) != 9 || (c & 8))
+            fail("card write of %u sectors at %u over an image: control %08x", op.n, op.lba, c);
+        n_refused++;
+        return;
+    }
     if (op.write) {
         if (!(c & 8) || (c >> 8 & 0xff)) fail("BIOS write not loading: control %08x", c);
-        for (int w = 0; w < 128; w++) op.data.push_back((uint32_t)rng());
-        n_bios_writes++;
+        for (unsigned w = 0; w < op.n * 128; w++) op.data.push_back((uint32_t)rng());
+        (op.card ? n_card_writes : n_bios_writes)++;
     } else {
         if (c >> 8 & 0xff) {
             if (n_failures >= n_injected) fail("BIOS read failed with %02x, no card error left", c >> 8 & 0xff);
@@ -383,7 +427,7 @@ static void bios_issue(BiosOp op) {
             return;
         }
         if (!(c & 4)) fail("BIOS read without data: control %08x", c);
-        n_bios_reads++;
+        (op.card ? n_card_reads : n_bios_reads)++;
     }
     op.active = true;
     bios = op;
@@ -392,14 +436,14 @@ static void bios_issue(BiosOp op) {
 static void bios_step() {
     unsigned total = bios.n * 128;
     for (unsigned chunk = 1 + rnd(96); chunk > 0 && bios.word < total; chunk--, bios.word++) {
-        uint32_t sector = base[bios.slot] + bios.lba + bios.word / 128;
+        uint32_t sector = (bios.card ? 0 : base[bios.slot]) + bios.lba + bios.word / 128;
         if (bios.write)
             bus(SD, DATA, 0xf, true, bios.data[bios.word]);
         else {
             uint32_t got = bus(SD, DATA, 0xf, false), want = expected_word(sector, bios.word % 128);
             if (got != want) {
-                fail("BIOS read slot %d sector %u word %u: %08x, expected %08x", bios.slot, bios.lba + bios.word / 128,
-                     bios.word % 128, got, want);
+                fail("BIOS read %s %d sector %u word %u: %08x, expected %08x", bios.card ? "card" : "slot",
+                     bios.slot, bios.lba + bios.word / 128, bios.word % 128, got, want);
                 bios.active = false;
                 return;
             }
@@ -408,8 +452,9 @@ static void bios_step() {
     }
     if (bios.word < total) return;
     if (bios.write) {
-        expect(base[bios.slot] + bios.lba, bios.data.data());
-        recent_write = {bios.slot, bios.lba, 1};
+        for (unsigned s = 0; s < bios.n; s++)
+            expect((bios.card ? 0 : base[bios.slot]) + bios.lba + s, bios.data.data() + s * 128);
+        if (!bios.card) recent_write = {bios.slot, bios.lba, bios.n};
         uint32_t c = bios_settle();
         if (c >> 8 & 0xff) fail("BIOS write failed: control %08x", c);
     } else if (bios_control() & 4)
@@ -597,9 +642,156 @@ static void run_ide(bool write, uint32_t lba, uint32_t n) {
     ide_issue(op);
     while (ide.active) ide_step();
 }
+// ---- Slots, protection and the boot word -----------------------------------------
+static bool floppy_read_only, hdd_locked;
+static long n_queries, n_read_only, n_ejects, n_dropped, n_lock_refusals;
+
+static uint32_t sd_command(uint32_t control) {
+    bus(SD, CONTROL, 0xf, true, control);
+    return bios_settle();
+}
+
+// QUERY_SLOT on every slot: what the bench mounted, and the status bits.
+static void check_slots() {
+    for (int slot = 0; slot < 4; slot++) {
+        bus(SD, LBA, 0xf, true, (uint32_t)rng());
+        bus(SD, COUNT, 0xf, true, (uint32_t)rng());
+        uint32_t c = sd_command(6 | slot << 3);
+        uint32_t b = bus(SD, LBA, 0xf, false), n = bus(SD, COUNT, 0xf, false);
+        uint32_t want_b = slot == 2 ? cd_base : slot < 2 ? base[slot] : 0;
+        uint32_t want_n = slot == 2 ? cd_size : slot < 2 ? count[slot] : 0;
+        bool ro = slot == 1 && floppy_read_only, lk = slot == 0 && hdd_locked;
+        if ((c >> 8 & 0xff) || n != want_n || (n && b != want_b) || !!(c & 0x10) != (n != 0) ||
+            !!(c & 0x20) != ro || !!(c & 0x40) != lk)
+            fail("query slot %d: control %08x, %u sectors at %u, expected %u at %u%s%s", slot, c, n, b, want_n,
+                 want_b, ro ? ", read-only" : "", lk ? ", locked" : "");
+        n_queries++;
+    }
+}
+
+static void mount(int slot, uint32_t lba, uint32_t n, bool read_only = false) {
+    bios_settle();
+    bus(SD, LBA, 0xf, true, lba);
+    bus(SD, COUNT, 0xf, true, n);
+    uint32_t c = sd_command(3 | slot << 3 | (read_only ? 0x20 : 0));
+    if (slot == 3) {
+        if ((c >> 8 & 0xff) != 8) fail("slot 3 mounted: control %08x", c);
+        return;
+    }
+    if ((c >> 8 & 0xff) || !(c & 0x10) != (n == 0) || !!(c & 0x20) != (read_only && n))
+        fail("mount slot %d (%u sectors%s): control %08x", slot, n, read_only ? ", read-only" : "", c);
+    if (slot < 2) {
+        base[slot] = lba;
+        count[slot] = n;
+    } else {
+        cd_base = lba;
+        cd_size = n;
+    }
+    if (slot == 1) floppy_read_only = read_only && n;
+}
+
+static void fdc_result(uint8_t *result) {
+    for (long n = 0; (fdc_in(4) & 0xc0) != 0xc0; n++) {
+        if (n > 100000) {
+            fail("no floppy result");
+            std::exit(1);
+        }
+        for (int i = rnd(300); i > 0; i--) tick();
+    }
+    for (int i = 0; i < 7; i++) result[i] = fdc_in(5);
+}
+
+// The floppy remounted read-only: the BIOS engine's writes into it are
+// refused, and the controller reports a write-protected disk.
+static void read_only_floppy() {
+    n_read_only++;
+    mount(1, base[1], count[1], true);
+    bus(SD, LBA, 0xf, true, rnd(count[1]));
+    bus(SD, COUNT, 0xf, true, 1);
+    uint32_t c = sd_command(4 | 1 << 3);
+    if ((c >> 8 & 0xff) != 11 || (c & 8)) fail("write into a read-only floppy: control %08x", c);
+    // The new medium: the drive's disk-change line, cleared by a seek.
+    fdc_issue(true, rnd(count[1]));
+    uint8_t result[7];
+    fdc_result(result);
+    if ((result[0] & 0xc0) != 0x40 || !(result[1] & 0x02))
+        fail("floppy write to a read-only disk: ST0 %02x ST1 %02x", result[0], result[1]);
+    fdc.active = false;
+    check_slots();
+    mount(1, base[1], count[1]);
+}
+
+// Eject the floppy (COUNT 0) and insert it again.
+static void eject_floppy() {
+    n_ejects++;
+    uint32_t b = base[1], n = count[1];
+    mount(1, 0, 0);
+    check_slots();
+    mount(1, b, n);
+}
+
+// A card write whose data the next command drops: nothing reaches the card.
+static void dropped_write() {
+    n_dropped++;
+    uint32_t lba = free_from + rnd(200), n = 1 + rnd(8);
+    bus(SD, LBA, 0xf, true, lba);
+    bus(SD, COUNT, 0xf, true, n);
+    uint32_t c = sd_command(5);
+    if (!(c & 8) || (c >> 8 & 0xff)) fail("card write not loading: control %08x", c);
+    for (unsigned w = rnd(n * 128); w > 0; w--) bus(SD, DATA, 0xf, true, (uint32_t)rng());
+    c = sd_command(6);
+    if ((c & 8) || (c >> 8 & 0xff)) fail("dropped card write: control %08x", c);
+    BiosOp op;
+    op.card = true;
+    op.lba = lba;
+    op.n = n;
+    bios_issue(op);
+    while (bios.active) bios_step();
+}
+
+// The hard disk's slot is locked: another mount is refused and changes
+// nothing.
+static void mount_locked() {
+    n_lock_refusals++;
+    bus(SD, LBA, 0xf, true, free_from);
+    bus(SD, COUNT, 0xf, true, chance(50) ? 2016 : 0);
+    uint32_t c = sd_command(3);
+    if ((c >> 8 & 0xff) != 10 || !(c & 0x10) || !(c & 0x40)) fail("mount of the locked slot 0: control %08x", c);
+    check_slots();
+}
+
+// Card writes right next to each mounted image are taken; the bench refuses
+// to expect it where the neighbour is another image.
+static long n_edges;
+static void guard_edges() {
+    n_edges++;
+    const uint32_t b[3] = {base[0], base[1], cd_base}, c[3] = {count[0], count[1], cd_size};
+    for (int slot = 0; slot < 3; slot++) {
+        if (!c[slot]) continue;
+        for (int after = 0; after < 2; after++) {
+            BiosOp op;
+            op.card = op.write = true;
+            op.n = 1 + rnd(4);
+            if (!after && b[slot] < op.n) continue;
+            op.lba = after ? b[slot] + c[slot] : b[slot] - op.n;
+            bios_issue(op);
+            while (bios.active) bios_step();
+        }
+    }
+}
+
 static long n_directed;
 static void directed() {
     n_directed++;
+    switch (rnd(10)) {
+    case 0: return read_only_floppy();
+    case 1: return eject_floppy();
+    case 2: return dropped_write();
+    case 3: return mount_locked();
+    case 4: return check_slots();
+    case 5: return guard_edges();
+    default: break;
+    }
     uint32_t lba = rnd(count[0] - 64);
     if (chance(30)) {
         // A floppy write into what the BIOS engine cached from FDD.IMG.
@@ -623,23 +815,6 @@ static void directed() {
     }
 }
 
-static void mount(int slot, uint32_t lba, uint32_t n) {
-    bios_settle();
-    bus(SD, LBA, 0xf, true, lba);
-    bus(SD, COUNT, 0xf, true, n);
-    bus(SD, CONTROL, 0xf, true, 3 | slot << 3);
-    uint32_t c = bios_settle();
-    if (slot == 3) {
-        if (!(c >> 8 & 0xff)) fail("slot 3 mounted: control %08x", c);
-        return;
-    }
-    if ((c >> 8 & 0xff) || !(c & 0x10)) fail("mount slot %d: control %08x", slot, c);
-    if (slot < 2) {
-        base[slot] = lba;
-        count[slot] = n;
-    }
-}
-
 int main(int argc, char **argv) {
     uint64_t seed = argc > 1 ? std::strtoull(argv[1], nullptr, 0) : 1;
     long steps = argc > 2 ? std::strtol(argv[2], nullptr, 0) : 4000;
@@ -658,11 +833,15 @@ int main(int argc, char **argv) {
     mount(1, 1000 + rnd(1000), 2880);
     mount(0, base[1] + 2880 + rnd(5000), 1008 * (40 + rnd(10)) + rnd(500));
     mount(3, 0, 100);
-    mount(2, 0, CARD_SECTORS);
-    if (n_cd_mounts != 1 || t->cd_sectors != CARD_SECTORS)
+    mount(2, base[0] + count[0] + rnd(100), 20000);
+    if (n_cd_mounts != 1 || t->cd_sectors != cd_size)
         fail("slot 2: %ld mount pulses, %u sectors", n_cd_mounts, t->cd_sectors);
-    cd_from = base[0] + count[0];
-    cd_to = cd_from + 20000;
+    free_from = cd_base + cd_size;
+    free_to = free_from + 40000;
+    // The BIOS locks the hard disk's slot once it has mounted it.
+    if (sd_command(7) >> 8 & 0xff) fail("lock of slot 0 refused");
+    hdd_locked = true;
+    check_slots();
     // Some seeds play audio all the time, as during CD audio.
     audio_percent = seed % 3 ? 20 : 100;
     // The drive reads as absent (7Fh) until it has sized the image.
@@ -709,6 +888,22 @@ int main(int argc, char **argv) {
         tick();
     }
     for (int n = 0; n < 5000; n++) tick();
+    check_slots();
+
+    // The boot word survives a CPU reset, not a power-on.
+    bus(SD, 6, 0xf, true, 0x5a0000a5u ^ (uint32_t)seed);
+    t->reset = 1;
+    for (int i = 0; i < 4; i++) tick();
+    t->reset = 0;
+    for (int i = 0; i < 4; i++) tick();
+    if (bus(SD, 6, 0xf, false) != (0x5a0000a5u ^ (uint32_t)seed)) fail("boot word lost in a CPU reset");
+    if (bus(SD, CONTROL, 0xf, false) & 0x10) fail("slot 0 still mounted after a CPU reset");
+    t->power_reset = 1;
+    tick();
+    t->power_reset = 0;
+    if (bus(SD, 6, 0xf, false) != 0) fail("boot word kept through a power-on");
+    if (!n_active_clocks) fail("card_active never set");
+
     for (auto &[sector, data] : expected)
         for (int w = 0; w < 128; w++)
             if (card_word(sector, w) != data[w]) {
@@ -718,13 +913,15 @@ int main(int argc, char **argv) {
     for (auto &[sector, data] : written)
         if (!expected.count(sector)) fail("card sector %u written behind the bench's back", sector);
 
-    std::printf("%s seed %llu: %ld steps, BIOS %ld reads %ld writes, IDE %ld reads %ld writes, floppy %ld reads %ld "
-                "writes, %ld words, "
+    std::printf("%s seed %llu: %ld steps, BIOS %ld reads %ld writes, card %ld reads %ld writes %ld refused, "
+                "IDE %ld reads %ld writes, floppy %ld reads %ld writes, %ld words, "
+                "%ld queries, %ld read-only, %ld ejects, %ld dropped writes, %ld locked mounts, %ld edge checks, "
                 "CD-ROM %ld reads (%ld sectors, %ld failed), audio %ld reads (%ld sectors, %ld failed, %ld ahead "
                 "of the CD-ROM), "
                 "%ld directed, %ld card transfers, %ld/%ld card errors seen, %llu clocks, %d errors\n",
                 errors ? "FAILED" : "PASSED", (unsigned long long)seed, steps, n_bios_reads, n_bios_writes,
-                n_ide_reads, n_ide_writes, n_fdc_reads, n_fdc_writes, n_words, cd.reads, cd.sectors, cd.failures,
+                n_card_reads, n_card_writes, n_refused, n_ide_reads, n_ide_writes, n_fdc_reads, n_fdc_writes, n_words,
+                n_queries, n_read_only, n_ejects, n_dropped, n_lock_refusals, n_edges, cd.reads, cd.sectors, cd.failures,
                 audio.reads, audio.sectors, audio.failures, n_audio_waits,
                 n_directed, n_transfers, n_failures, n_injected, (unsigned long long)now,
                 errors);
