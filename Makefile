@@ -51,7 +51,7 @@ bitstream: $(BITSTREAM)
 
 # DOS tools, built with Open Watcom (WATCOM, default /opt/watcom).
 WATCOM ?= /opt/watcom
-dos: build/dos/SYNTH.EXE build/dos/SBCFG.EXE
+dos: build/dos/SYNTH.EXE build/dos/SBCFG.EXE build/dos/CDSWAP.EXE
 
 build/dos/SYNTH.EXE: firmware/dos/synth.c
 	mkdir -p $(@D)
@@ -62,6 +62,11 @@ build/dos/SBCFG.EXE: firmware/dos/sbcfg.c
 	mkdir -p $(@D)
 	cd $(@D) && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$$PATH \
 	    wcl -q -bt=dos -ms -os -wx -we -fe=SBCFG.EXE $(abspath $<)
+
+build/dos/CDSWAP.EXE: firmware/dos/cdswap.c firmware/seabios/src/hw/qmtech_cue.h
+	mkdir -p $(@D)
+	cd $(@D) && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$$PATH \
+	    wcl -q -bt=dos -ml -3 -os -za99 -wx -we -fe=CDSWAP.EXE $(abspath $<)
 
 pico:
 	cmake -S firmware/pico -B build/pico

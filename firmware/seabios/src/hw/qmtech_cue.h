@@ -13,9 +13,16 @@
 // FLAGS, REM, CATALOG, PERFORMER, TITLE, SONGWRITER, ISRC, CDTEXTFILE.
 // Rejected: other file types and track modes, POSTGAP, PAUSE/ZERO, multiple
 // sessions.
+// Frames, bytes and sectors need 32 bits: a 16-bit includer (the DOS tool
+// firmware/dos/cdswap.c) defines CUE_U32 and CUE_S32 as long types.
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #ifndef __QMTECH_CUE_H
 #define __QMTECH_CUE_H
+
+#ifndef CUE_U32
+#define CUE_U32 unsigned int
+#define CUE_S32 int
+#endif
 
 #define CUE_MAX_FILES 99
 #define CUE_MAX_TRACKS 99
@@ -26,10 +33,10 @@ enum { CUE_INDEX_NONE, CUE_INDEX_ZERO, CUE_INDEX_NORMAL };
 struct cue_index {
     int type;
     int file;                   // the file it reads from
-    unsigned int file_start;    // sectors into the file
-    unsigned int file_length;
-    unsigned int start;         // absolute frame
-    unsigned int length;
+    CUE_U32 file_start;         // sectors into the file
+    CUE_U32 file_length;
+    CUE_U32 start;              // absolute frame
+    CUE_U32 length;
 };
 
 struct cue_track {
@@ -40,21 +47,21 @@ struct cue_track {
     struct cue_index idx[2];
     // From cue_layout: disc LBAs of index 0 and 1, the LBA where the
     // track's data in its file begins and that sector's byte offset there.
-    int index0, index1, data_lba;
-    unsigned int offset;
+    CUE_S32 index0, index1, data_lba;
+    CUE_U32 offset;
 };
 
 struct cue_file {
     char name[CUE_NAME_LEN];
-    unsigned int bytes;         // set by the caller before cue_layout
-    unsigned int sector;        // the card sector it starts at, for the caller
+    CUE_U32 bytes;              // set by the caller before cue_layout
+    CUE_U32 sector;             // the card sector it starts at, for the caller
 };
 
 struct cue_sheet {
     int files, tracks;
     struct cue_file file[CUE_MAX_FILES];
     struct cue_track track[CUE_MAX_TRACKS];
-    int leadout;                // disc LBA
+    CUE_S32 leadout;            // disc LBA
 };
 
 static int
@@ -101,9 +108,9 @@ cue_equal(const char *a, const char *b)
 }
 
 static int
-cue_number(const char *s, unsigned int *value)
+cue_number(const char *s, CUE_U32 *value)
 {
-    unsigned int v = 0;
+    CUE_U32 v = 0;
     if (!*s)
         return 0;
     for (; *s; s++) {
@@ -116,9 +123,9 @@ cue_number(const char *s, unsigned int *value)
 }
 
 static int
-cue_frames(const char *s, unsigned int *frames)
+cue_frames(const char *s, CUE_U32 *frames)
 {
-    unsigned int part[3] = { 0, 0, 0 };
+    CUE_U32 part[3] = { 0, 0, 0 };
     int p = 0, digits = 0;
     for (; *s; s++) {
         if (*s == ':') {
@@ -177,7 +184,7 @@ cue_parse(struct cue_sheet *cs, const char *text, unsigned int len)
             f->bytes = f->sector = 0;
             file = cs->files++;
         } else if (cue_equal(word, "TRACK")) {
-            unsigned int number;
+            CUE_U32 number;
             if (file < 0)
                 return "TRACK before FILE";
             if (cs->tracks == CUE_MAX_TRACKS)
@@ -186,7 +193,7 @@ cue_parse(struct cue_sheet *cs, const char *text, unsigned int len)
                 || number < 1 || number > 99)
                 return "bad track number";
             ct = &cs->track[cs->tracks++];
-            ct->number = number;
+            ct->number = (int)number;
             for (int i = 0; i < 2; i++) {
                 ct->idx[i].type = CUE_INDEX_NONE;
                 ct->idx[i].file = file;
@@ -206,7 +213,7 @@ cue_parse(struct cue_sheet *cs, const char *text, unsigned int len)
             } else
                 return "unsupported track mode";
         } else if (cue_equal(word, "INDEX")) {
-            unsigned int n, frames;
+            CUE_U32 n, frames;
             if (!ct)
                 return "INDEX before TRACK";
             if (!cue_token(&line, eol, word, sizeof(word), 0) || !cue_number(word, &n))
@@ -219,7 +226,7 @@ cue_parse(struct cue_sheet *cs, const char *text, unsigned int len)
             ct->idx[n].file = file;
             ct->idx[n].file_start = frames;
         } else if (cue_equal(word, "PREGAP")) {
-            unsigned int frames;
+            CUE_U32 frames;
             if (!ct)
                 return "PREGAP before TRACK";
             if (!cue_token(&line, eol, word, sizeof(word), 0) || !cue_frames(word, &frames))
@@ -256,7 +263,7 @@ cue_parse(struct cue_sheet *cs, const char *text, unsigned int len)
 static const char *
 cue_layout(struct cue_sheet *cs)
 {
-    unsigned int tf_len = 0, pos = 0;
+    CUE_U32 tf_len = 0, pos = 0;
     int tf = -1;
 
     // The first track's pre-gap.
@@ -296,12 +303,12 @@ cue_layout(struct cue_sheet *cs)
             }
         }
         const struct cue_index *first = ct->idx[0].type == CUE_INDEX_NORMAL ? &ct->idx[0] : &ct->idx[1];
-        ct->index0 = (int)ct->idx[0].start - 150;
-        ct->index1 = (int)ct->idx[1].start - 150;
-        ct->data_lba = (int)first->start - 150;
+        ct->index0 = (CUE_S32)ct->idx[0].start - 150;
+        ct->index1 = (CUE_S32)ct->idx[1].start - 150;
+        ct->data_lba = (CUE_S32)first->start - 150;
         ct->offset = first->file_start * ct->sector_size;
     }
-    cs->leadout = (int)pos - 150;
+    cs->leadout = (CUE_S32)pos - 150;
     return 0;
 }
 
