@@ -18,7 +18,7 @@ RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.s
 RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
 	board/pico_link_phy.sv board/pico_frame_io.sv board/pico_peripherals.sv \
 	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv bus/dma_line_mux.sv bus/pci_config.sv \
-	cpu/cpu486_wishbone.sv \
+	cpu/cpu486_wishbone.sv cpu/picorv32.v \
 	memory/rom_shadow.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv io/media_keys.sv \
 	io/i8042.sv io/ps2_host.sv io/led_pwm.sv io/uart16550.sv io/uart16550_line.sv \
@@ -26,7 +26,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
 	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv storage/ide_busmaster.sv \
-	debug/ram_counters.sv)
+	storage/cdrom_drive.sv debug/ram_counters.sv)
 SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
 RTL += $(SC55_RTL)
 MT32_RTL := $(addprefix rtl/audio/mt32/,mt32.sv mcs96.sv mcs96_cpu.sv mcs96_io.sv la32_sound.sv la32.sv \
@@ -256,6 +256,125 @@ build/sd-ide-tb/Vsd_ide_tb: $(SD_IDE_TB_RTL) rtl/storage/sim/sd_ide_tb.cpp
 	    $(SD_IDE_TB_RTL) $(abspath rtl/storage/sim/sd_ide_tb.cpp)
 	cp $(@D)/obj/Vsd_ide_tb $@
 
+# The ATAPI CD-ROM reference: 86Box's IDE controller, bus master, CD-ROM
+# drive, image loader and MMC command set (GPL-2.0-or-later) at the same
+# release as the IDE reference, each fetched and checked, compiled as fetched
+# with cd_86box.c, which stands in for the rest of 86Box. All but the ref_cd_
+# symbols are made local so that it links beside ide_86box.o.
+# cd-ref-smoke drives it through an ISO and a BIN/CUE image.
+CD_REF_DIR := build/cd-tb/reference
+CD_REF_FILES := \
+	disk/hdc_ide.c:b97bc422d62b4f83c80a5bbd5357206975a2695359947ad03901f74b323b6480 \
+	disk/hdc_ide_sff8038i.c:00d553089489f1e3b9a8cc3755bba349ca2252b847da6c5aa780576addd20dae \
+	cdrom/cdrom.c:854438c710720eabebe78665151128c7ca7eaf61b3694efff65d966f0f3fb23f \
+	cdrom/cdrom_image.c:276df5fe27f9fde150ebd0d4914e7ddd93e5e26a04b415ad4e5acb3286f66bf5 \
+	scsi/scsi_cdrom.c:c1663877bf68fad1030884a562a7fe018f5ed12249110ae0a4c47459fab81996 \
+	utils/crc32.c:0c6c9103b142890a749c19702b0baa1d5d3417d0d09a62c16fee2f678c013e8e \
+	utils/crc32.h:277cfa205a45d5919e9ec53e40da4c3365046753c53ec4bd71da3bbc51172be9 \
+	utils/defines.h:be11dc69df638c897acbf70a79837793278f5781247c32d2784e652375e05497 \
+	utils/mds.h:9ac8382ed80de98eef01ff194fcf5d5255b9837f93c63efa986597994ed8f79e \
+	include/86box/86box.h:fffcc646df84cf0b7ae948d140a8191d9f3d5f93f7975c2e337c8a82743610a1 \
+	include/86box/cdrom.h:4aa334f5c69ee1895686206f6e20db5ce4ab2d28f0a637b0b866890ccdcd0cc9 \
+	include/86box/cdrom_image.h:93f252d2d769255c252c4d2971b89f7625d8b7022714421425da7c3ffb9cfceb \
+	include/86box/cdrom_image_viso.h:6eb0e0b8a85d10f3aacf3bb9f85ee4a0855487b0ed90bd911d1d5e929dc1b7d9 \
+	include/86box/cdrom_interface.h:af2c5ed0b1a4cbcfbeaafefe86f4a00fe14cc140c611ad90f95b661eab106cd2 \
+	include/86box/cdrom_mke.h:5255c3bfd575aca96c662a05f64468503023050f372990f9017d73291a9ecb49 \
+	include/86box/device.h:52057b63c3939a034ecee512ae8700668a3e69daa3516d066185506bd123a1d0 \
+	include/86box/filters.h:ad8bd3a20618bafbf4978657fa6894f82097aa900e4c59084122d47bc3b06f92 \
+	include/86box/hdc.h:a952431755534e309fc7e35206bcf9d22fcaaafae67f3d89b5e08a60f330319a \
+	include/86box/hdc_ide.h:99fe02932376a6c162b0f8b1aa16094b123927d3a936250b18e1087e3e915fd0 \
+	include/86box/hdc_ide_sff8038i.h:64a512dc138f1b85b46c2d9f68d06ac3cd09be846d490abff9f6611b7abf14ff \
+	include/86box/hdd.h:3828225f3645468d6f048e5a0179299656173e1675b6c402f51b1c29ce2cdcb9 \
+	include/86box/log.h:bfe9c0c51bfa9994e7271e2e0489657ff59dd8414c7b5855588a76907a9f8a06 \
+	include/86box/path.h:399c113e813dd7c6631aa741ecfa5ac8c45395913383f82625228d2f9c2fce9d \
+	include/86box/plat.h:1e8943f2eccc91cb832d145de6fad10fd5d1a2d64edf1145d26155694a5195b3 \
+	include/86box/plat_cdrom_ioctl.h:07ef887eedc09681c04390475f7a740e91948a7ce0606bb79312eb94e716176d \
+	include/86box/scsi.h:44be655fdcb8cce5c49f71acce511bba627dc5ce7c2332b52249f790f8d1b5ff \
+	include/86box/scsi_cdrom.h:42d23bd9189b776abab0885994730fc60189d62775990376d1d99df3ba1455b5 \
+	include/86box/scsi_device.h:8a896b9f0b2936211fe011a4f8463891acf4cad7321d77e09cb790628e0cf323 \
+	include/86box/timer.h:68cb966361fd1ff49b9251fd335b1bcc0cf394bddc0564978a61374420b9a224
+CD_REF_STUBS := cpu.h zlib.h sndfile.h $(addprefix 86box/,machine.h io.h mca.h mem.h pic.h rom.h pci.h isapnp.h \
+	ui.h version.h config.h sound.h nvr.h plat_unused.h dma.h keyboard.h scsi_disk.h rdisk.h mo.h)
+
+.PHONY: cd-ref-smoke
+cd-ref-smoke: build/cd-tb/cd_ref_smoke
+	$<
+
+$(CD_REF_DIR)/fetched:
+	mkdir -p $(addprefix $(@D)/src/,disk cdrom scsi utils include/86box) \
+	    $(addprefix $(@D)/stub/,$(sort $(dir $(CD_REF_STUBS))))
+	touch $(addprefix $(@D)/stub/,$(CD_REF_STUBS))
+	set -e; for entry in $(CD_REF_FILES); do \
+	    file=$${entry%%:*}; \
+	    curl -sSfL -o $(@D)/src/$$file.tmp https://raw.githubusercontent.com/86Box/86Box/$(IDE_REF_TAG)/src/$$file; \
+	    echo "$${entry##*:}  $(@D)/src/$$file.tmp" | sha256sum -c --quiet; \
+	    mv $(@D)/src/$$file.tmp $(@D)/src/$$file; \
+	done
+	touch $@
+
+$(CD_REF_DIR)/cd_86box.o: rtl/storage/sim/cd_86box.c rtl/storage/sim/cd_ref.h $(CD_REF_DIR)/fetched
+	$(CC) -std=gnu11 -D_GNU_SOURCE -O2 -w -c -o $@ -I$(CD_REF_DIR)/src/disk -I$(CD_REF_DIR)/src/cdrom \
+	    -I$(CD_REF_DIR)/src/scsi -I$(CD_REF_DIR)/src/utils -I$(CD_REF_DIR)/src/include -I$(CD_REF_DIR)/stub \
+	    -Irtl/storage/sim $<
+	objcopy -w --keep-global-symbol='ref_cd_*' $@
+
+build/cd-tb/cd_ref_smoke: rtl/storage/sim/cd_ref_smoke.c rtl/storage/sim/cd_ref.h $(CD_REF_DIR)/cd_86box.o
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -o $@ -Irtl/storage/sim $< $(CD_REF_DIR)/cd_86box.o
+
+# The CD-ROM drive's firmware (picorv32 in rtl/storage/cdrom_drive.sv), a C
+# port of 86Box's IDE/ATAPI CD-ROM code. cd-fw-native-test builds the same
+# sources natively behind a model of the drive's hardware and compares them
+# with the 86Box reference.
+CD_FW_SRC := $(addprefix firmware/cdrom/,main.c ide.c sff.c scsi_cdrom.c cdrom.c image.c lib.c)
+CD_FW_HDR := $(addprefix firmware/cdrom/,fw.h hal.h)
+CD_FW_CFLAGS := --target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32 -Os -ffreestanding -nostdlib -fno-builtin \
+	-ffunction-sections -fdata-sections -Wall -Wno-unused-function
+.PHONY: cdrom-firmware cd-fw-native-test
+cdrom-firmware: build/cdrom/cdrom_firmware.mem
+
+build/cdrom/cdrom_firmware.elf: firmware/cdrom/start.S firmware/cdrom/link.ld $(CD_FW_SRC) $(CD_FW_HDR)
+	mkdir -p $(@D)/obj
+	set -e; for f in firmware/cdrom/start.S $(CD_FW_SRC); do \
+	    clang $(CD_FW_CFLAGS) -c -o $(@D)/obj/$$(basename $$f).o $$f; done
+	ld.lld -T firmware/cdrom/link.ld --gc-sections -o $@ $(@D)/obj/start.S.o $(addprefix $(@D)/obj/,$(addsuffix .o,$(notdir $(CD_FW_SRC))))
+	llvm-size $@
+
+build/cdrom/cdrom_firmware.mem: build/cdrom/cdrom_firmware.elf firmware/cdrom/mkmem.py
+	llvm-objcopy -O binary $< build/cdrom/cdrom_firmware.bin
+	python3 firmware/cdrom/mkmem.py build/cdrom/cdrom_firmware.bin $@ 64
+
+# The differential test's random part: CD_SEED, and CD_STEPS actions after
+# the fixed smoke test (0 for the smoke test only).
+CD_SEED ?= 1
+CD_STEPS ?= 1000
+cd-fw-native-test: build/cd-tb/cd_fw_native
+	build/cd-tb/cd_fw_native -s $(CD_SEED) -n $(CD_STEPS)
+
+build/cd-tb/cd_fw_native: rtl/storage/sim/cd_gen.c rtl/storage/sim/cd_native.c rtl/storage/sim/cd_dut.h rtl/storage/sim/cd_ref.h \
+	    firmware/seabios/src/hw/qmtech_cue.h \
+	    $(CD_FW_SRC) $(CD_FW_HDR) $(CD_REF_DIR)/cd_86box.o
+	$(CC) -std=gnu11 -O2 -g -Wall -Wno-unused-function -DCD_NATIVE -o $@ -Irtl/storage/sim -Ifirmware/cdrom \
+	    rtl/storage/sim/cd_gen.c rtl/storage/sim/cd_native.c $(CD_FW_SRC) $(CD_REF_DIR)/cd_86box.o
+
+# The same generator against the RTL: cdrom_drive running the firmware, with
+# card and memory models (cd_rtl.cpp). cd_gen.c's DUT is swapped at compile time.
+.PHONY: cd-test
+cd-test: build/cd-tb/Vcdrom_drive
+	build/cd-tb/Vcdrom_drive -s $(CD_SEED) -n $(CD_STEPS)
+
+build/cd-tb/cd_gen_rtl.o: rtl/storage/sim/cd_gen.c rtl/storage/sim/cd_dut.h rtl/storage/sim/cd_ref.h \
+	    firmware/seabios/src/hw/qmtech_cue.h
+	mkdir -p $(@D)
+	$(CC) -std=gnu11 -O2 -g -Wall -Wno-unused-function -Dcd_native_dut=cd_rtl_dut -c -o $@ -Irtl/storage/sim $<
+
+build/cd-tb/Vcdrom_drive: rtl/storage/cdrom_drive.sv rtl/cpu/picorv32.v rtl/storage/sim/cd_rtl.cpp rtl/storage/sim/cd_rtl.h \
+	    rtl/storage/sim/cd_dut.h build/cd-tb/cd_gen_rtl.o $(CD_REF_DIR)/cd_86box.o build/cdrom/cdrom_firmware.mem
+	+verilator --cc --exe --build -j 8 --top-module cdrom_drive --Mdir $(@D)/obj -Wno-fatal -Wno-lint -Wno-style \
+	    -GFIRMWARE='"$(abspath build/cdrom/cdrom_firmware.mem)"' -CFLAGS "-O2 -I$(abspath rtl/storage/sim)" \
+	    rtl/storage/cdrom_drive.sv rtl/cpu/picorv32.v $(abspath rtl/storage/sim/cd_rtl.cpp) \
+	    $(abspath build/cd-tb/cd_gen_rtl.o $(CD_REF_DIR)/cd_86box.o)
+	cp $(@D)/obj/Vcdrom_drive $@
+
 # sd_host and sd_link against a model of the card on the CMD and DAT0 lines.
 SD_HOST_TB_RTL := rtl/storage/sd_link.sv rtl/storage/sd_host.sv rtl/storage/sim/sd_host_tb.sv
 SD_HOST_SEEDS ?= 1 2 3 4
@@ -467,7 +586,7 @@ ROUTED := $(dir $(BITSTREAM))routed.dcp
 $(BITSTREAM): $(ROUTED) tools/bitstream.tcl
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/bitstream.tcl
 
-$(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl
+$(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
 	mkdir -p "$(@D)"
-	cp $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem "$(@D)/"
+	cp $(BOOT_MEM) build/led_gamma.mem rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem "$(@D)/"
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

@@ -1,6 +1,7 @@
 // Shares wb_ram_arbiter's DMA line port between two masters that each hold
 // their request until its acknowledge and drop it the clock after: the ISA
-// DMA controllers (a) and the IDE bus master (b). A master owns the port
+// DMA controllers (a) and the IDE bus masters (b), and in turn the primary
+// channel's bus master (a) and the CD-ROM drive (b). A master owns the port
 // from its request to the acknowledge; with both waiting, the one that did
 // not have the last line goes first.
 module dma_line_mux (

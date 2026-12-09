@@ -1,5 +1,6 @@
 // sd_disk, ide_disk and fdc wired as on the board, with sd_host_model as the
-// card, for sd_ide_tb.cpp. The floppy controller's DMA channel is the bench's.
+// card, for sd_ide_tb.cpp. The floppy controller's DMA channel and the CD-ROM
+// drive's card port are the bench's.
 module sd_ide_tb (
     input  wire         clk, reset,
     input  wire         sd_cyc, ide_cyc, ide_ctrl_cyc, fdc_cyc, stb, we,
@@ -12,7 +13,14 @@ module sd_ide_tb (
     output wire         fdc_dreq,
     input  wire         fdc_dack, fdc_terminal,
     input  wire [7:0]   fdc_dma_rdata,
-    output wire [7:0]   fdc_dma_wdata
+    output wire [7:0]   fdc_dma_wdata,
+    input  wire         cd_req,
+    input  wire [31:0]  cd_lba,
+    input  wire [5:0]   cd_count,
+    output wire         cd_accept, cd_done, cd_buf_we, cd_mount,
+    output wire [7:0]   cd_error,
+    output wire [11:0]  cd_buf_addr,
+    output wire [31:0]  cd_buf_wdata, cd_sectors
 );
     wire sd_ack, ide_ack, sd_clk, sd_cmd, sd_dat0;
     wire [31:0] sd_rdata, ide_rdata;
@@ -35,7 +43,9 @@ module sd_ide_tb (
         .ide_buf_addr, .ide_buf_we, .ide_buf_wdata, .ide_buf_rdata,
         .ide_mount, .ide_invalidate, .ide_sectors,
         .fdc_req, .fdc_write, .fdc_lba, .fdc_accept, .fdc_done, .fdc_error,
-        .fdc_buf_addr, .fdc_buf_we, .fdc_buf_wdata, .fdc_buf_rdata, .fdc_mount, .fdc_sectors
+        .fdc_buf_addr, .fdc_buf_we, .fdc_buf_wdata, .fdc_buf_rdata, .fdc_mount, .fdc_sectors,
+        .cd_req, .cd_lba, .cd_count, .cd_accept, .cd_done, .cd_error,
+        .cd_buf_addr, .cd_buf_we, .cd_buf_wdata, .cd_mount, .cd_sectors
     );
     fdc floppy (
         .clk, .reset, .cyc(fdc_cyc), .stb, .we, .addr(addr[2]), .sel, .wdata, .ack(fdc_ack), .rdata(fdc_rdata),

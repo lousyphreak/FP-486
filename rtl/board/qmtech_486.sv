@@ -303,6 +303,16 @@ module qmtech_486 #(
     wire [31:0] ide_dma_wdata;
     wire pci_cyc, pci_ack, bm_cyc, bm_ack, bm_io_enable, bm_master_enable;
     wire [31:0] pci_rdata, bm_rdata;
+    wire cd_cyc, cd_ack, cd_irq, cd_req, cd_accept, cd_done, cd_buf_we, cd_mount;
+    wire [1:0] cd_region;
+    wire [31:0] cd_rdata, cd_lba, cd_buf_wdata, cd_sectors;
+    wire [5:0] cd_count;
+    wire [7:0] cd_error;
+    wire [11:0] cd_buf_addr;
+    wire cd_mem_req, cd_mem_we, cd_mem_ack, ide_mem_req, ide_mem_we, ide_mem_ack;
+    wire [31:4] cd_mem_addr, ide_mem_addr;
+    wire [127:0] cd_mem_wdata, ide_mem_wdata;
+    wire [15:0] cd_mem_sel, ide_mem_sel;
     wire [15:4] bmiba;
     wire isa_mem_req, isa_mem_we, isa_mem_ack, bm_mem_req, bm_mem_we, bm_mem_ack;
     wire [23:4] isa_mem_addr;
@@ -337,6 +347,7 @@ module qmtech_486 #(
         .pico_cyc, .pico_ack, .pico_rdata,
         .ide_cyc, .ide_ctrl_cyc, .ide_ack, .ide_rdata, .fdc_cyc, .fdc_ack, .fdc_rdata,
         .pci_cyc, .pci_ack, .pci_rdata, .bm_cyc, .bm_ack, .bm_rdata,
+        .cd_cyc, .cd_region, .cd_ack, .cd_rdata,
         .ack(io_ack), .stall(io_stall), .rdata(io_rdata)
     );
 
@@ -494,7 +505,9 @@ module qmtech_486 #(
         .ide_buf_addr, .ide_buf_we, .ide_buf_wdata, .ide_buf_rdata,
         .ide_mount, .ide_invalidate, .ide_sectors,
         .fdc_req, .fdc_write, .fdc_lba, .fdc_accept, .fdc_done, .fdc_error,
-        .fdc_buf_addr, .fdc_buf_we, .fdc_buf_wdata, .fdc_buf_rdata, .fdc_mount, .fdc_sectors
+        .fdc_buf_addr, .fdc_buf_we, .fdc_buf_wdata, .fdc_buf_rdata, .fdc_mount, .fdc_sectors,
+        .cd_req, .cd_lba, .cd_count, .cd_accept, .cd_done, .cd_error,
+        .cd_buf_addr, .cd_buf_we, .cd_buf_wdata, .cd_mount, .cd_sectors
     );
     // The primary IDE hard disk, backed by HDD.IMG in the SD engine's slot 0.
     ide_disk #(.CLOCK_HZ(WB_HZ)) hard_disk (
@@ -524,8 +537,30 @@ module qmtech_486 #(
         .dma_last_word(ide_dma_last_word), .dma_pending(ide_dma_pending), .dma_ack(ide_dma_ack),
         .dma_rdata(ide_rdata), .dma_stb(ide_dma_stb), .dma_wide(ide_dma_wide), .dma_abort(ide_dma_abort),
         .dma_flushed(ide_dma_flushed), .dma_wdata(ide_dma_wdata),
-        .mem_req(bm_mem_req), .mem_we(bm_mem_we), .mem_addr(bm_mem_addr), .mem_wdata(bm_mem_wdata),
-        .mem_sel(bm_mem_sel), .mem_ack(bm_mem_ack), .mem_rdata(dma_mem_rdata), .busy()
+        .mem_req(ide_mem_req), .mem_we(ide_mem_we), .mem_addr(ide_mem_addr), .mem_wdata(ide_mem_wdata),
+        .mem_sel(ide_mem_sel), .mem_ack(ide_mem_ack), .mem_rdata(dma_mem_rdata), .busy()
+    );
+    // The secondary IDE channel's ATAPI CD-ROM drive on IRQ 15, with the bus
+    // master's secondary half, playing the disc the BIOS mounts in slot 2.
+    cdrom_drive #(.CLOCK_HZ(WB_HZ)) cd_drive (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(cd_cyc), .stb(io_stb), .we(io_we), .region(cd_region),
+        .addr(io_addr[2]), .sel(io_sel), .wdata(io_wdata), .ack(cd_ack), .rdata(cd_rdata), .irq(cd_irq),
+        .sd_req(cd_req), .sd_lba(cd_lba), .sd_count(cd_count), .sd_accept(cd_accept),
+        .sd_done(cd_done), .sd_error(cd_error), .sd_buf_addr(cd_buf_addr), .sd_buf_we(cd_buf_we),
+        .sd_buf_wdata(cd_buf_wdata), .mount(cd_mount), .image_sectors(cd_sectors),
+        .master_enable(bm_master_enable),
+        .mem_req(cd_mem_req), .mem_we(cd_mem_we), .mem_addr(cd_mem_addr), .mem_wdata(cd_mem_wdata),
+        .mem_sel(cd_mem_sel), .mem_ack(cd_mem_ack), .mem_rdata(dma_mem_rdata),
+        .freeze_usec(1'b0), .timer_fire(2'b00), .timers_armed(), .firmware_busy(), .trap(), .watchdog()
+    );
+    // The two IDE channels' bus masters share the ISA DMA's line port.
+    dma_line_mux ide_lines (
+        .clk(wb_clk), .reset(cpu_reset),
+        .a_req(ide_mem_req), .a_we(ide_mem_we), .a_addr(ide_mem_addr), .a_wdata(ide_mem_wdata),
+        .a_sel(ide_mem_sel), .a_ack(ide_mem_ack),
+        .b_req(cd_mem_req), .b_we(cd_mem_we), .b_addr(cd_mem_addr), .b_wdata(cd_mem_wdata),
+        .b_sel(cd_mem_sel), .b_ack(cd_mem_ack),
+        .req(bm_mem_req), .we(bm_mem_we), .addr(bm_mem_addr), .wdata(bm_mem_wdata), .sel(bm_mem_sel), .ack(bm_mem_ack)
     );
     dma_line_mux dma_lines (
         .clk(wb_clk), .reset(cpu_reset),
@@ -578,7 +613,7 @@ module qmtech_486 #(
     // that no device's status decode joins the PIC's priority logic.
     logic [15:0] irq_lines = '0;
     always_ff @(posedge wb_clk)
-        irq_lines <= {1'b0, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], fdc_irq,
+        irq_lines <= {cd_irq, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], fdc_irq,
                       sb_irq[5], com_irq, 2'b0, kbd_irq, pit_irq};
     dual_pic interrupt_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),

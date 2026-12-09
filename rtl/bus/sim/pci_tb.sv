@@ -1,5 +1,6 @@
 // pci_config behind wb_io_decode as on the board, for pci_tb.cpp. A stand-in
-// for the bus master's block acknowledges with its port address.
+// for the bus master's block acknowledges with its port address, and one for
+// the CD-ROM drive does the same for the block's secondary half.
 module pci_tb (
     input  wire         clk, reset, load, cyc, stb, we,
     input  wire [15:2]  addr,
@@ -7,7 +8,7 @@ module pci_tb (
     input  wire [31:0]  wdata,
     output wire         ack,
     output wire [31:0]  rdata,
-    output wire         bm_selected, bm_io_enable, bm_master_enable,
+    output wire         bm_selected, cd_selected, bm_io_enable, bm_master_enable,
     output wire [15:4]  bmiba
 );
     wire pci_cyc, pci_ack, bm_cyc;
@@ -16,6 +17,12 @@ module pci_tb (
     always_ff @(posedge clk)
         bm_ack <= bm_cyc && stb && !bm_ack;
     assign bm_selected = bm_cyc;
+    wire cd_cyc;
+    wire [1:0] cd_region;
+    logic cd_ack = 1'b0;
+    always_ff @(posedge clk)
+        cd_ack <= cd_cyc && stb && !cd_ack;
+    assign cd_selected = cd_cyc && cd_region == 2'd2;
     wb_io_decode #(.VGA_ENABLED(1'b0)) io_bus (
         .clk, .reset, .cyc, .stb, .load, .load_addr(addr), .load_sel(sel), .bmiba, .bm_io_enable,
         .com_cyc(), .com_baud_port(), .pic_cyc(), .pit_cyc(), .pit_system_port(), .rtc_cyc(), .kbd_cyc(),
@@ -31,6 +38,8 @@ module pci_tb (
         .ide_cyc(), .ide_ctrl_cyc(), .ide_ack(1'b0), .ide_rdata('1),
         .fdc_cyc(), .fdc_ack(1'b0), .fdc_rdata('1),
         .pci_cyc, .pci_ack, .pci_rdata, .bm_cyc, .bm_ack, .bm_rdata({16'h0b0b, addr[15:4], 2'b00, addr[3:2]}),
+        .cd_cyc, .cd_region, .cd_ack,
+        .cd_rdata(cd_region == 2'd2 ? {16'h0c0c, addr[15:4], 2'b00, addr[3:2]} : '1),
         .vga_underrun(1'b0), .vga_frame_visible(1'b0), .vga_stall(1'b0), .led_brightness('{8'h00, 8'h00}),
         .ack, .stall(), .rdata
     );

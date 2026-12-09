@@ -1,10 +1,12 @@
 // FAT32 discovery and BIOS disk I/O for the QMTECH Wishbone SD controller.
 // HDD.IMG is mounted here and served by the board's IDE drive (see ata.c);
-// FDD.IMG is served by the board's floppy controller (see floppy.c).
+// FDD.IMG is served by the board's floppy controller (see floppy.c); CD.CUE
+// or CD.IMG is the disc in the board's CD-ROM drive.
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "block.h" // DISK_SECTOR_SIZE
 #include "fw/qmtech486.h"
+#include "malloc.h" // malloc_tmp
 #include "output.h"
 #include "std/disk.h"
 #include "string.h"
@@ -15,14 +17,20 @@ enum {
     SD_CONTROL = 0x500, SD_LBA = 0x504, SD_COUNT = 0x508,
     SD_DATA = 0x50c, SD_LAST = 0x510,
     SD_READ_CARD = 1, SD_READ_IMAGE = 2, SD_MOUNT_IMAGE = 3, SD_WRITE_IMAGE = 4,
-    SD_FLOPPY = 8,
+    SD_FLOPPY = 8, SD_CDROM = 16,
     SD_READY = 1, SD_BUSY = 2, SD_READ_DATA = 4, SD_WRITE_DATA = 8,
     SD_MOUNTED = 16, SD_ERROR = 0xff00,
     SD_MAX_READ = 32,
     SD_SECTOR_WORDS = DISK_SECTOR_SIZE / sizeof(u32),
     FAT_ENTRIES_PER_SECTOR = SD_SECTOR_WORDS,
     FAT_MASK = 0x0fffffff, FAT_END = 0x0ffffff8,
+    // The CD-ROM drive's configuration ports (see firmware/cdrom).
+    CD_CONFIG = 0x560, CD_DATA = 0x564, CD_MAGIC = 0x31304443,
+    CD_BEGIN = 1, CD_TRACK = 2, CD_INSERT = 3, CD_SUB = 4,
+    CD_MAX_CUE = 65536,
 };
+
+#include "qmtech_cue.h"
 
 struct qmtech_fat {
     u32 fat_start;
@@ -121,10 +129,44 @@ qmtech_fat_open(struct qmtech_fat *fat, u32 *root)
     return NULL;
 }
 
-static const char *
-qmtech_find_image(struct qmtech_fat *fat, u32 root, const char *name,
-                  u32 *first, u32 *bytes)
+static char
+qmtech_upper(char c)
 {
+    return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
+}
+
+// The 11-byte directory form of an 8.3 name; 0 if the name is not one.
+static int
+qmtech_short_name(const char *name, u8 *out)
+{
+    memset(out, ' ', 11);
+    int n = 0;
+    for (; *name && *name != '.'; name++) {
+        if (n == 8)
+            return 0;
+        out[n++] = qmtech_upper(*name);
+    }
+    if (*name == '.')
+        for (n = 8, name++; *name; name++) {
+            if (n == 11 || *name == '.')
+                return 0;
+            out[n++] = qmtech_upper(*name);
+        }
+    return n != 0;
+}
+
+// Find a file in the root directory by its 8.3 name or its long name
+// (ASCII, either case).
+static const char *
+qmtech_find_file(struct qmtech_fat *fat, u32 root, const char *name,
+                 u32 *first, u32 *bytes)
+{
+    u8 short_name[11];
+    int is_short = qmtech_short_name(name, short_name);
+    int name_len = strlen(name);
+    char lfn[256];
+    int lfn_ok = 0;
+    u8 lfn_sum = 0;
     for (u32 remaining = fat->last_cluster - 1; remaining; remaining--) {
         if (root < 2 || root > fat->last_cluster)
             break;
@@ -136,8 +178,48 @@ qmtech_find_image(struct qmtech_fat *fat, u32 root, const char *name,
                  entry < (const u8 *)(fat->sector + SD_SECTOR_WORDS);
                  entry += 32) {
                 if (!entry[0])
-                    return "image not found";
-                if ((entry[11] & 0x18) || memcmp(entry, name, 11))
+                    return "not found";
+                if (entry[0] == 0xe5) {
+                    lfn_ok = 0;
+                    continue;
+                }
+                if (entry[11] == 0x0f) {
+                    // A long name piece: 13 UCS-2 characters, the last
+                    // piece first.
+                    static const u8 at[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+                    int seq = entry[0] & 0x1f;
+                    if (entry[0] & 0x40) {
+                        memset(lfn, 0, sizeof(lfn));
+                        lfn_ok = seq >= 1 && seq <= 20;
+                        lfn_sum = entry[13];
+                    } else if (entry[13] != lfn_sum)
+                        lfn_ok = 0;
+                    if (!lfn_ok || seq < 1 || seq > 20)
+                        continue;
+                    for (int k = 0; k < 13; k++) {
+                        u16 c = entry[at[k]] | (entry[at[k] + 1] << 8);
+                        int pos = (seq - 1) * 13 + k;
+                        if (c == 0 || c == 0xffff || pos >= 255)
+                            continue;
+                        lfn[pos] = c < 0x80 ? c : 0x7f;
+                    }
+                    continue;
+                }
+                int match = 0;
+                if (!(entry[11] & 0x18)) {
+                    u8 sum = 0;
+                    for (int k = 0; k < 11; k++)
+                        sum = ((sum & 1) << 7) + (sum >> 1) + entry[k];
+                    if (lfn_ok && sum == lfn_sum && (int)strlen(lfn) == name_len) {
+                        match = 1;
+                        for (int k = 0; k < name_len && match; k++)
+                            match = qmtech_upper(lfn[k]) == qmtech_upper(name[k]);
+                    }
+                    if (is_short && !memcmp(entry, short_name, 11))
+                        match = 1;
+                }
+                lfn_ok = 0;
+                if (!match)
                     continue;
                 *first = ((u32)readw(entry + 20) << 16) | readw(entry + 26);
                 *bytes = readl(entry + 28);
@@ -148,9 +230,46 @@ qmtech_find_image(struct qmtech_fat *fat, u32 root, const char *name,
             return "FAT32 directory chain read failed";
         root = fat->sector[root % FAT_ENTRIES_PER_SECTOR] & FAT_MASK;
         if (root >= FAT_END)
-            return "image not found";
+            return "not found";
     }
     return "Invalid FAT32 directory chain";
+}
+
+// Check that a file's clusters are contiguous; *sector is where it starts on
+// the card.
+static const char *
+qmtech_check_file(struct qmtech_fat *fat, u32 first, u32 bytes, u32 *sector)
+{
+    if (!bytes || first < 2 || first > fat->last_cluster)
+        return "empty file or invalid first cluster";
+    u32 clusters = DIV_ROUND_UP(DIV_ROUND_UP(bytes, DISK_SECTOR_SIZE), fat->cluster_sectors);
+    if (clusters > fat->last_cluster - first + 1)
+        return "file extends beyond the FAT32 data area";
+
+    // Check the FAT in batches while leaving address translation to RTL.
+    for (u32 cluster = first; clusters;) {
+        u32 offset = cluster % FAT_ENTRIES_PER_SECTOR;
+        u32 count = DIV_ROUND_UP(offset + clusters, FAT_ENTRIES_PER_SECTOR);
+        count = count > SD_MAX_READ ? SD_MAX_READ : count;
+        u32 lba = fat->fat_start + cluster / FAT_ENTRIES_PER_SECTOR;
+        if (!(qmtech_sd_request(SD_READ_CARD, lba, count) & SD_READ_DATA))
+            return "allocation read failed";
+        for (u32 i = 0; i < offset; i++)
+            inl(SD_DATA);
+        for (u32 i = offset; i < count * FAT_ENTRIES_PER_SECTOR; i++) {
+            u32 next = inl(SD_DATA) & FAT_MASK;
+            cluster++;
+            if (!--clusters) {
+                if (next < FAT_END)
+                    return "invalid chain length";
+                break;
+            }
+            if (next != cluster)
+                return "file is not contiguous";
+        }
+    }
+    *sector = qmtech_cluster_lba(fat, first);
+    return NULL;
 }
 
 int QmtechFloppyType;
@@ -167,47 +286,159 @@ static const char *
 qmtech_mount_image(struct qmtech_fat *fat, u32 root, const char *name,
                    u32 slot, u32 *sectors)
 {
-    u32 first, bytes;
-    const char *error = qmtech_find_image(fat, root, name, &first, &bytes);
+    u32 first, bytes, start;
+    const char *error = qmtech_find_file(fat, root, name, &first, &bytes);
     if (error)
         return error;
-    if (!bytes || bytes % DISK_SECTOR_SIZE || first < 2 || first > fat->last_cluster)
-        return "invalid image size or first cluster";
+    if (bytes % DISK_SECTOR_SIZE)
+        return "image size is not a multiple of 512 bytes";
 
     *sectors = bytes / DISK_SECTOR_SIZE;
     // The controller takes any size, but SeaBIOS needs a 3.5" drive type.
     if (slot == SD_FLOPPY && qmtech_floppy_type(*sectors) < 0)
         return "expected a 720 KB, 1.44 MB or 2.88 MB floppy image";
-    u32 clusters = DIV_ROUND_UP(*sectors, fat->cluster_sectors);
-    if (clusters > fat->last_cluster - first + 1)
-        return "image extends beyond the FAT32 data area";
+    error = qmtech_check_file(fat, first, bytes, &start);
+    if (error)
+        return error;
 
-    // Check the FAT in batches while leaving image address translation to RTL.
-    for (u32 cluster = first; clusters;) {
-        u32 offset = cluster % FAT_ENTRIES_PER_SECTOR;
-        u32 count = DIV_ROUND_UP(offset + clusters, FAT_ENTRIES_PER_SECTOR);
+    u32 status = qmtech_sd_request(SD_MOUNT_IMAGE | slot, start, *sectors);
+    return (status & SD_MOUNTED) ? NULL : "image mount failed";
+}
+
+// Read a contiguous file of up to max bytes into buf.
+static const char *
+qmtech_read_file(struct qmtech_fat *fat, u32 sector, u32 bytes, u8 *buf)
+{
+    for (u32 done = 0; done < bytes;) {
+        u32 count = DIV_ROUND_UP(bytes - done, DISK_SECTOR_SIZE);
         count = count > SD_MAX_READ ? SD_MAX_READ : count;
-        u32 lba = fat->fat_start + cluster / FAT_ENTRIES_PER_SECTOR;
-        if (!(qmtech_sd_request(SD_READ_CARD, lba, count) & SD_READ_DATA))
-            return "image allocation read failed";
-        for (u32 i = 0; i < offset; i++)
-            inl(SD_DATA);
-        for (u32 i = offset; i < count * FAT_ENTRIES_PER_SECTOR; i++) {
-            u32 next = inl(SD_DATA) & FAT_MASK;
-            cluster++;
-            if (!--clusters) {
-                if (next < FAT_END)
-                    return "invalid image chain length";
-                break;
-            }
-            if (next != cluster)
-                return "image is not contiguous";
+        if (!(qmtech_sd_request(SD_READ_CARD, sector, count) & SD_READ_DATA))
+            return "read failed";
+        for (u32 i = 0; i < count * SD_SECTOR_WORDS; i++) {
+            u32 word = inl(SD_DATA);
+            for (int b = 0; b < 4; b++, done++)
+                if (done < bytes)
+                    buf[done] = word >> (8 * b);
+        }
+        sector += count;
+    }
+    return NULL;
+}
+
+static void
+qmtech_cd_word(u32 value)
+{
+    outl(value, CD_DATA);
+}
+
+// Lay out the disc of CD.CUE (or of CD.IMG, an ISO image as a one-track
+// sheet), find its files and give the CD-ROM drive the track list. The drive
+// reads the whole card (slot 2), each file from the card sector it starts at.
+static const char *
+qmtech_cd_load(struct qmtech_fat *fat, u32 root, struct cue_sheet *cs, u32 *sub, const char **disc)
+{
+    u32 first, bytes, sector;
+    const char *error;
+    *sub = 0;
+    if (!qmtech_find_file(fat, root, "CD.CUE", &first, &bytes)) {
+        *disc = "CD.CUE";
+        if (bytes > CD_MAX_CUE)
+            return "cue sheet too large";
+        error = qmtech_check_file(fat, first, bytes, &sector);
+        if (error)
+            return error;
+        u8 *text = malloc_tmp(bytes);
+        if (!text)
+            return "out of memory";
+        error = qmtech_read_file(fat, sector, bytes, text);
+        if (!error)
+            error = cue_parse(cs, (const char *)text, bytes);
+        free(text);
+        if (error)
+            return error;
+    } else if (!qmtech_find_file(fat, root, "CD.IMG", &first, &bytes)) {
+        *disc = "CD.IMG";
+        static const char iso[] = "FILE CD.IMG BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n";
+        error = cue_parse(cs, iso, sizeof(iso) - 1);
+        if (error)
+            return error;
+    } else {
+        *disc = NULL;
+        return NULL;
+    }
+    for (int i = 0; i < cs->files; i++) {
+        struct cue_file *f = &cs->file[i];
+        error = qmtech_find_file(fat, root, f->name, &first, &f->bytes);
+        if (!error)
+            error = qmtech_check_file(fat, first, f->bytes, &f->sector);
+        if (error) {
+            printf("%s: ", f->name);
+            return error;
         }
     }
+    error = cue_layout(cs);
+    if (error)
+        return error;
 
-    u32 status = qmtech_sd_request(SD_MOUNT_IMAGE | slot, qmtech_cluster_lba(fat, first),
-                                   *sectors);
-    return (status & SD_MOUNTED) ? NULL : "image mount failed";
+    // CloneCD's subchannel data next to a single-file image.
+    if (cs->files == 1) {
+        char name[CUE_NAME_LEN];
+        strtcpy(name, cs->file[0].name, sizeof(name));
+        char *dot = NULL;
+        for (char *c = name; *c; c++)
+            if (*c == '.')
+                dot = c;
+        if (dot && dot - name + 5 <= CUE_NAME_LEN) {
+            strtcpy(dot, ".SUB", 5);
+            if (!qmtech_find_file(fat, root, name, &first, &bytes)
+                && !qmtech_check_file(fat, first, bytes, &sector))
+                *sub = sector;
+        }
+    }
+    return NULL;
+}
+
+static void
+qmtech_cd_setup(struct qmtech_fat *fat, u32 root)
+{
+    if (inl(CD_CONFIG) != CD_MAGIC)
+        return;
+    outl(CD_BEGIN, CD_CONFIG);
+    struct cue_sheet *cs = malloc_tmp(sizeof(*cs));
+    if (!cs) {
+        printf("CD-ROM: out of memory\n");
+        return;
+    }
+    u32 sub;
+    const char *disc;
+    const char *error = qmtech_cd_load(fat, root, cs, &sub, &disc);
+    if (error)
+        printf("%s: %s\n", disc, error);
+    else if (!disc)
+        printf("CD-ROM: no CD.CUE or CD.IMG\n");
+    else if (!(qmtech_sd_request(SD_MOUNT_IMAGE | SD_CDROM, 0, inl(SD_LAST) + 1) & SD_MOUNTED))
+        printf("CD-ROM: card mount failed\n");
+    else {
+        for (int t = 0; t < cs->tracks; t++) {
+            const struct cue_track *ct = &cs->track[t];
+            const struct cue_file *f = &cs->file[ct->idx[ct->idx[0].type == CUE_INDEX_NORMAL ? 0 : 1].file];
+            outl(CD_TRACK, CD_CONFIG);
+            qmtech_cd_word(ct->number | (ct->attr << 8) | (ct->mode << 16));
+            qmtech_cd_word(ct->sector_size);
+            qmtech_cd_word(ct->index0);
+            qmtech_cd_word(ct->index1);
+            qmtech_cd_word(ct->data_lba);
+            qmtech_cd_word(f->sector);
+            qmtech_cd_word(ct->offset);
+        }
+        outl(CD_SUB, CD_CONFIG);
+        qmtech_cd_word(sub);
+        outl(CD_INSERT, CD_CONFIG);
+        qmtech_cd_word(cs->leadout);
+        printf("Mounted %s (%d track%s, %d sectors%s) in the CD-ROM drive\n", disc, cs->tracks,
+               cs->tracks == 1 ? "" : "s", cs->leadout, sub ? ", subchannel" : "");
+    }
+    free(cs);
 }
 
 static void
@@ -246,7 +477,8 @@ qmtech_sd_setup(void)
         printf("%s\n", error);
         return;
     }
-    qmtech_register_image(&fat, root, "HDD     IMG", "HDD.IMG", 0);
-    qmtech_register_image(&fat, root, "FDD     IMG", "FDD.IMG", SD_FLOPPY);
+    qmtech_register_image(&fat, root, "HDD.IMG", "HDD.IMG", 0);
+    qmtech_register_image(&fat, root, "FDD.IMG", "FDD.IMG", SD_FLOPPY);
+    qmtech_cd_setup(&fat, root);
 }
 

@@ -4,7 +4,9 @@
 // run interleaved, word by word, and every sector any side reads must match
 // the image as the bench has written it. At the end the card itself must hold
 // exactly what the bench wrote. The floppy moves single sectors of FDD.IMG
-// (slot 1) by DMA, which the bench serves.
+// (slot 1) by DMA, which the bench serves. The bench is also the CD-ROM
+// drive, reading slot 2 (the whole card, as the BIOS mounts it) where neither
+// image lies, up to 32 sectors at a time.
 //
 // Usage: Vsd_ide_tb [SEED] [STEPS]
 #include "Vsd_ide_tb.h"
@@ -103,7 +105,65 @@ struct Dma {
     uint8_t buffer[512];
 } dma;
 
+// ---- The CD-ROM drive's card port -----------------------------------------------
+struct Cd {
+    bool active = false, accepted = false;
+    uint32_t lba = 0, n = 0;
+    uint32_t buffer[32 * 128];
+    bool seen[32 * 128];
+} cd;
+static uint32_t cd_from, cd_to;  // the sectors it may read
+static long n_cd_reads, n_cd_sectors, n_cd_failures, n_cd_mounts;
+
+static void cd_clock() {
+    if (t->cd_mount) n_cd_mounts++;
+    if (!cd.active) return;
+    if (t->cd_accept) {
+        if (cd.accepted) fail("CD-ROM read accepted twice");
+        cd.accepted = true;
+        t->cd_req = 0;
+    }
+    if (t->cd_buf_we) {
+        if (!cd.accepted) fail("CD-ROM buffer write before the accept");
+        unsigned a = t->cd_buf_addr;
+        if (a >= cd.n * 128) fail("CD-ROM buffer write at %u of a %u-sector read", a, cd.n);
+        else {
+            cd.buffer[a] = t->cd_buf_wdata;
+            cd.seen[a] = true;
+        }
+    }
+    if (t->cd_done) {
+        if (!cd.accepted) fail("CD-ROM read done before the accept");
+        if (t->cd_error) {
+            if (n_failures >= n_injected) fail("CD-ROM read failed with %02x, no card error left", t->cd_error);
+            n_failures++;
+            n_cd_failures++;
+        } else
+            for (unsigned w = 0; w < cd.n * 128; w++)
+                if (!cd.seen[w] || cd.buffer[w] != expected_word(cd.lba + w / 128, w % 128)) {
+                    fail("CD-ROM read at %u: sector %u word %u %s %08x, expected %08x", cd.lba, cd.lba + w / 128,
+                         w % 128, cd.seen[w] ? "is" : "missing,", cd.buffer[w], expected_word(cd.lba + w / 128, w % 128));
+                    break;
+                }
+        cd.active = false;
+    }
+}
+
+static void cd_start() {
+    cd.n = chance(30) ? 1 + rnd(5) : 1 + rnd(32);
+    cd.lba = chance(20) ? cd_to - cd.n : cd_from + rnd(cd_to - cd_from - cd.n);
+    std::memset(cd.seen, 0, sizeof cd.seen);
+    cd.active = true;
+    cd.accepted = false;
+    t->cd_req = 1;
+    t->cd_lba = cd.lba;
+    t->cd_count = cd.n;
+    n_cd_reads++;
+    n_cd_sectors += cd.n;
+}
+
 // ---- The bus -------------------------------------------------------------------
+static void cd_clock();
 static void tick() {
     t->fdc_dack = 0;
     t->fdc_terminal = 0;
@@ -119,6 +179,7 @@ static void tick() {
     t->clk = 1;
     t->eval();
     now++;
+    cd_clock();
     t->clk = 0;
     t->eval();
 }
@@ -535,9 +596,15 @@ static void mount(int slot, uint32_t lba, uint32_t n) {
     bus(SD, COUNT, 0xf, true, n);
     bus(SD, CONTROL, 0xf, true, 3 | slot << 3);
     uint32_t c = bios_settle();
+    if (slot == 3) {
+        if (!(c >> 8 & 0xff)) fail("slot 3 mounted: control %08x", c);
+        return;
+    }
     if ((c >> 8 & 0xff) || !(c & 0x10)) fail("mount slot %d: control %08x", slot, c);
-    base[slot] = lba;
-    count[slot] = n;
+    if (slot < 2) {
+        base[slot] = lba;
+        count[slot] = n;
+    }
 }
 
 int main(int argc, char **argv) {
@@ -553,6 +620,12 @@ int main(int argc, char **argv) {
 
     mount(1, 1000 + rnd(1000), 2880);
     mount(0, base[1] + 2880 + rnd(5000), 1008 * (40 + rnd(10)) + rnd(500));
+    mount(3, 0, 100);
+    mount(2, 0, CARD_SECTORS);
+    if (n_cd_mounts != 1 || t->cd_sectors != CARD_SECTORS)
+        fail("slot 2: %ld mount pulses, %u sectors", n_cd_mounts, t->cd_sectors);
+    cd_from = base[0] + count[0];
+    cd_to = cd_from + 20000;
     // The drive reads as absent (7Fh) until it has sized the image.
     for (long n = 0; ide_status() == 0x7f; n++)
         if (n > 100000) {
@@ -578,6 +651,7 @@ int main(int argc, char **argv) {
         if (!bios.active && chance(30)) bios_start();
         if (!ide.active && chance(40)) ide_start();
         if (!fdc.active && chance(30)) fdc_start();
+        if (!cd.active && chance(40)) cd_start();
         if (fdc.active && chance(30)) fdc_step();
         else if (bios.active && (!ide.active || chance(40))) bios_step();
         else if (ide.active) ide_step();
@@ -586,6 +660,13 @@ int main(int argc, char **argv) {
     while (bios.active) bios_step();
     while (ide.active) ide_step();
     while (fdc.active) fdc_step();
+    for (long n = 0; cd.active; n++) {
+        if (n > 2000000) {
+            fail("the CD-ROM read does not end");
+            break;
+        }
+        tick();
+    }
     for (int n = 0; n < 5000; n++) tick();
     for (auto &[sector, data] : expected)
         for (int w = 0; w < 128; w++)
@@ -598,9 +679,11 @@ int main(int argc, char **argv) {
 
     std::printf("%s seed %llu: %ld steps, BIOS %ld reads %ld writes, IDE %ld reads %ld writes, floppy %ld reads %ld "
                 "writes, %ld words, "
+                "CD-ROM %ld reads (%ld sectors, %ld failed), "
                 "%ld directed, %ld card transfers, %ld/%ld card errors seen, %llu clocks, %d errors\n",
                 errors ? "FAILED" : "PASSED", (unsigned long long)seed, steps, n_bios_reads, n_bios_writes,
-                n_ide_reads, n_ide_writes, n_fdc_reads, n_fdc_writes, n_words, n_directed, n_transfers, n_failures, n_injected, (unsigned long long)now,
+                n_ide_reads, n_ide_writes, n_fdc_reads, n_fdc_writes, n_words, n_cd_reads, n_cd_sectors, n_cd_failures,
+                n_directed, n_transfers, n_failures, n_injected, (unsigned long long)now,
                 errors);
     delete t;
     return errors != 0;

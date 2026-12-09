@@ -724,6 +724,29 @@ init_atadrive(struct atadrive_s *dummy, u16 *buffer)
     return adrive;
 }
 
+// Select the drive's fastest Ultra DMA mode, as a PC BIOS does during
+// POST: DOS UltraDMA drivers (UIDE, UDVD2) use the mode they find selected.
+static void
+qmtech_select_udma(struct atadrive_s *adrive, u16 *buffer)
+{
+    if (!CONFIG_QMTECH_486 || !CONFIG_ATA_DMA
+        || !GET_GLOBALFLAT(adrive->chan_gf->iomaster)
+        || !(buffer[53] & 4) || !(buffer[88] & 0x7f))
+        return;
+    int mode = 6;
+    while (!(buffer[88] & (1 << mode)))
+        mode--;
+    struct ata_pio_command cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.feature = 0x03;
+    cmd.sector_count = 0x40 | mode;
+    cmd.device = ATA_CB_DH_LBA;
+    cmd.command = ATA_CMD_SET_FEATURES;
+    int ret = ata_cmd_nondata(adrive, &cmd);
+    dprintf(1, "ata%d-%d: Ultra DMA mode %d %s\n", adrive->chan_gf->ataid
+            , adrive->slave, mode, ret ? "rejected" : "selected");
+}
+
 // Detect if the given drive is an atapi - initialize it if so.
 static struct atadrive_s *
 init_drive_atapi(struct atadrive_s *dummy, u16 *buffer)
@@ -740,6 +763,7 @@ init_drive_atapi(struct atadrive_s *dummy, u16 *buffer)
     adrive->drive.type = DTYPE_ATA_ATAPI;
     adrive->drive.blksize = CDROM_SECTOR_SIZE;
     adrive->drive.sectors = (u64)-1;
+    qmtech_select_udma(adrive, buffer);
     u8 iscd = ((buffer[0] >> 8) & 0x1f) == 0x05;
     char model[MAXMODEL+1];
     char *desc = znprintf(MAXDESCSIZE
@@ -785,24 +809,7 @@ init_drive_ata(struct atadrive_s *dummy, u16 *buffer)
     adrive->drive.pchs.head = buffer[3];
     adrive->drive.pchs.sector = buffer[6];
 
-    if (CONFIG_QMTECH_486 && CONFIG_ATA_DMA
-        && GET_GLOBALFLAT(adrive->chan_gf->iomaster)
-        && (buffer[53] & 4) && (buffer[88] & 0x7f)) {
-        // Select the drive's fastest Ultra DMA mode, as a PC BIOS does
-        // during POST: DOS UltraDMA drivers use the mode they find selected.
-        int mode = 6;
-        while (!(buffer[88] & (1 << mode)))
-            mode--;
-        struct ata_pio_command cmd;
-        memset(&cmd, 0, sizeof(cmd));
-        cmd.feature = 0x03;
-        cmd.sector_count = 0x40 | mode;
-        cmd.device = ATA_CB_DH_LBA;
-        cmd.command = ATA_CMD_SET_FEATURES;
-        int ret = ata_cmd_nondata(adrive, &cmd);
-        dprintf(1, "ata%d-%d: Ultra DMA mode %d %s\n", adrive->chan_gf->ataid
-                , adrive->slave, mode, ret ? "rejected" : "selected");
-    }
+    qmtech_select_udma(adrive, buffer);
 
     u64 sectors;
     if (buffer[83] & (1 << 10)) // word 83 - lba48 support
@@ -1000,9 +1007,6 @@ init_pciata(struct pci_device *pci, u8 prog_if)
         irq = IRQ_ATA1;
     }
     init_controller(pci, 0, irq, port1, port2, master);
-    if (CONFIG_QMTECH_486)
-        // The board's PIIX3 has no secondary channel behind it.
-        return;
 
     if (prog_if & 4) {
         port1 = pci_enable_iobar(pci, PCI_BASE_ADDRESS_2);

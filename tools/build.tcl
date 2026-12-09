@@ -5,7 +5,11 @@ lassign [dict get {none {0 1 0} line {2 1 0} wt {1024 1 0} combine {1024 1 1} as
 lappend clock_generics RAM_CACHE_LINES=$cache_lines RAM_CACHE_WAYS=$cache_ways RAM_COMBINE_WRITES=$combine_writes
 
 foreach file $rtl {
-    read_verilog -sv $file
+    if {[file extension $file] eq ".v"} {
+        read_verilog $file
+    } else {
+        read_verilog -sv $file
+    }
 }
 foreach file {ddr3_top.v ddr3_controller.v ddr3_phy.v} {
     read_verilog [file join $uberddr3_dir rtl $file]

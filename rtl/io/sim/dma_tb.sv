@@ -48,7 +48,7 @@ module dma_tb (
     wb_io_decode #(.VGA_ENABLED(1'b0)) io_bus (
         .clk, .reset, .cyc(io_cyc), .stb(io_stb), .load(!io_cyc), .load_addr(io_addr), .load_sel(io_sel),
         .bmiba(12'h000), .bm_io_enable(1'b0), .pci_cyc(), .pci_ack(1'b0), .pci_rdata('1), .bm_cyc(), .bm_ack(1'b0),
-        .bm_rdata('1),
+        .bm_rdata('1), .cd_cyc(), .cd_region(), .cd_ack(1'b0), .cd_rdata('1),
         .com_cyc(), .com_baud_port(), .pic_cyc(), .pit_cyc(), .pit_system_port(), .rtc_cyc(), .kbd_cyc(),
         .fast_a20_port(), .sd_cyc(), .perf_cyc(), .vga_cyc(), .dma_cyc, .dma_page_port(), .mixer_cyc(),
         .opl_cyc(), .dsp_cyc(), .vga_timing_port(), .vesa_port(), .mpu_cyc(), .sc55_cyc(), .sbcfg_cyc(), .led_cyc(),

@@ -91,7 +91,7 @@ static void config_write(unsigned sel, uint32_t value) {
 // What a dword access at port with these lanes returns, applying its write.
 static uint32_t model_access(uint16_t port, unsigned sel, bool we, uint32_t value) {
     if ((ide_command & 1) && bar && (port & 0xfff0) == bar)
-        return 0x0b0b0000 | (port >> 4) << 4 | (port >> 2 & 3);
+        return (port & 8 ? 0x0c0c0000 : 0x0b0b0000) | (port >> 4) << 4 | (port >> 2 & 3);
     if (port == 0xcf8 && sel == 0xf) {
         uint32_t got = (enable ? 0x80000000u : 0) | caddr;
         if (we) enable = value >> 31, caddr = value & 0x00fffffc;
@@ -115,11 +115,12 @@ static void tick() {
 
 static long n_access, n_bm, n_config;
 static void access(uint16_t port, unsigned sel, bool we, uint32_t value) {
+    bool in_block = (ide_command & 1) && bar && (port & 0xfff0) == bar;
     uint32_t want = model_access(port, sel, we, value);
-    bool to_bm = (want >> 16) == 0x0b0b && (ide_command & 1) && bar && (port & 0xfff0) == bar;
+    bool to_bm = in_block && !(port & 8), to_cd = in_block && (port & 8);
     n_access++;
-    n_bm += to_bm;
-    n_config += !to_bm && (port == 0xcfc || (port == 0xcf8 && sel == 0xf));
+    n_bm += in_block;
+    n_config += !in_block && (port == 0xcfc || (port == 0xcf8 && sel == 0xf));
     t.addr = port >> 2;
     t.sel = sel;
     t.we = we;
@@ -129,10 +130,11 @@ static void access(uint16_t port, unsigned sel, bool we, uint32_t value) {
     t.load = 0;
     t.cyc = 1;
     t.stb = 1;
-    bool seen_bm = false;
+    bool seen_bm = false, seen_cd = false;
     for (int n = 0;; n++) {
         t.eval();
         seen_bm |= t.bm_selected;
+        seen_cd |= t.cd_selected;
         if (t.ack) break;
         tick();
         t.stb = 0;
@@ -147,6 +149,7 @@ static void access(uint16_t port, unsigned sel, bool we, uint32_t value) {
     t.stb = 0;
     t.eval();
     CHECK(seen_bm == to_bm, "port %04x sel %x: bus master %s", port, sel, to_bm ? "not selected" : "selected");
+    CHECK(seen_cd == to_cd, "port %04x sel %x: CD-ROM bus master %s", port, sel, to_cd ? "not selected" : "selected");
     if (!we) {
         uint32_t mask = 0;
         for (int lane = 0; lane < 4; lane++)
