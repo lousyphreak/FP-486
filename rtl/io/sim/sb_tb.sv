@@ -21,7 +21,8 @@ module sb_tb #(parameter int CLOCK_HZ = 100_000_000) (
     output wire [7:0]  midi_data,
     output wire [3:0]  card_type, irq_select,
     output wire [2:0]  dma8_channel, dma16_channel,
-    output wire [4:0]  master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, output_switches,
+    output wire [4:0]  master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r,
+                       output_switches,
     output wire [1:0]  output_gain_l, output_gain_r,
     output wire [3:0]  treble_l, treble_r, bass_l, bass_r,
     output wire        pcm_stereo, pcm_filter,
@@ -48,7 +49,7 @@ module sb_tb #(parameter int CLOCK_HZ = 100_000_000) (
         .ack(mixer_ack), .config_ack, .rdata(mixer_rdata), .config_rdata,
         .irq8_pending, .irq16_pending, .mpu_irq, .volume_up, .volume_down,
         .card_type, .irq_select, .dma8_channel, .dma16_channel,
-        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r,
+        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .cd_l, .cd_r,
         .output_switches, .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r,
         .pcm_stereo, .pcm_filter
     );

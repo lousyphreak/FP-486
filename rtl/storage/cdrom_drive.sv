@@ -26,6 +26,8 @@
 //              (PIO position mod 64 KiB)
 //   2000_0000  sector cache, 32 KiB: card reads land here
 //   3000_0000  registers (see the register map below)
+//   3000_0080  the audio output's registers (cd_audio), passed on through
+//              the audio_* ports
 module cdrom_drive #(
     parameter int CLOCK_HZ = 100_000_000,
     parameter int FIRMWARE_KIB = 64,
@@ -69,6 +71,12 @@ module cdrom_drive #(
     input  wire [1:0]   timer_fire,
     output logic [1:0]  timers_armed,
     output logic        firmware_busy,
+    // The audio output's registers (cd_audio): writes, and the read data
+    // for the register index on audio_raddr (looked up a clock early).
+    output wire         audio_we,
+    output wire [2:0]   audio_waddr, audio_raddr,
+    output wire [31:0]  audio_wdata,
+    input  wire [31:0]  audio_rdata,
     output wire         trap,
     output logic        watchdog            // pulses when the hardware answered
                                             // for the firmware
@@ -189,6 +197,10 @@ module cdrom_drive #(
     // ---- Registers written by the firmware ----------------------------
     wire reg_write = cpu_valid && cpu_region == 4'h3 && cpu_wstrb != 0;
     wire [7:0] reg_offset = {cpu_addr[7:2], 2'b00};
+    assign audio_we = reg_write && cpu_addr[7];
+    assign audio_waddr = cpu_addr[4:2];
+    assign audio_wdata = cpu_wdata;
+    assign audio_raddr = cpu_la_addr[4:2];
     logic [6:0] usec_div;
     logic [31:0] usec;
     logic mount_seen;
@@ -304,7 +316,7 @@ module cdrom_drive #(
             8'h54: reg_q <= dma_line[63:32];
             8'h58: reg_q <= dma_line[95:64];
             8'h5c: reg_q <= dma_line[127:96];
-            default: reg_q <= 32'h0;
+            default: reg_q <= cpu_la_addr[7] ? audio_rdata : 32'h0;
         endcase
 
     // ---- Card reads into the sector cache ---------------------------

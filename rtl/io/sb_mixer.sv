@@ -14,11 +14,13 @@
 //
 // A write to register 00h, and a CPU reset, set every register to the
 // CT1745's own default (Creative's Sound Blaster Series Hardware Programming
-// Guide, chapter 4): master, voice and FM volume 24 (-14 dB), CD, line, mic
-// and PC speaker volume 0, output
-// switches 1Fh, input switches 15h and 0Bh, gains and AGC 0, treble and bass
-// 8 (flat), 0Ch and 0Eh 0. Line volume therefore starts at 0, which mutes the
-// Roland synth until a program raises it.
+// Guide, chapter 4): master, voice and FM volume 24 (-14 dB), mic and PC
+// speaker volume 0, output switches 1Fh, input switches 15h and 0Bh, gains
+// and AGC 0, treble and bass 8 (flat), 0Ch and 0Eh 0. Line and CD volume
+// deliberately depart from Creative's 0: they start at 24 like master, voice
+// and FM, so that the board plays the Roland synth (line) and the CD-ROM
+// drive's audio (CD) without a mixer program, also after a driver resets the
+// mixer at its start.
 //
 // volume_up and volume_down (the keyboard's volume keys, media_keys.sv) step
 // both master volumes (30h/31h, and so 02h and 22h) by one 2 dB step, each
@@ -60,7 +62,7 @@ module sb_mixer (
     output logic [2:0] dma8_channel,
     output wire  [2:0] dma16_channel,
     // CT1745 values, unscaled.
-    output logic [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r,
+    output logic [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r,
     output wire  [4:0] output_switches,
     output wire  [1:0] output_gain_l, output_gain_r,
     output wire  [3:0] treble_l, treble_r, bass_l, bass_r,
@@ -76,7 +78,7 @@ module sb_mixer (
     };
 
     logic [7:0] index;
-    logic [4:0] cd_l, cd_r, mic;
+    logic [4:0] mic;
     logic [7:0] input_control;
     logic filter_off;
     logic [7:0] ext [13];
@@ -233,8 +235,8 @@ module sb_mixer (
 
         if (reset || reset_mixer) begin
             {master_l, master_r, voice_l, voice_r, fm_l, fm_r} <= {6{RESET_VOLUME}};
-            {cd_l, cd_r} <= '0;
-            {line_l, line_r, mic} <= '0;
+            {cd_l, cd_r, line_l, line_r} <= {4{RESET_VOLUME}};
+            mic <= '0;
             input_control <= '0;
             pcm_stereo <= 1'b0;
             filter_off <= 1'b0;

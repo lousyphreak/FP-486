@@ -1,10 +1,11 @@
 // Mixes one 48 kHz HDMI sample per channel ([0] left, [1] right) at each
 // tick with the CT1745 mixer's controls, as Creative's Sound Blaster Series
 // Hardware Programming Guide describes them:
-// - 5-bit master, voice, FM and line volumes: 0 to 31 is -62 dB to 0 dB in
-//   2 dB steps.
+// - 5-bit master, voice, FM, line and CD volumes: 0 to 31 is -62 dB to 0 dB
+//   in 2 dB steps.
 // - Output switches 3Ch bit 4 (line left) and bit 3 (line right) connect the
-//   line input to the output mixer.
+//   line input to the output mixer, bit 2 (CD left) and bit 1 (CD right)
+//   the CD input.
 // - 2-bit output gain: x1, x2, x4 or x8.
 // - 4-bit treble and bass: 0 to 7 is -14 dB to 0 dB and 8 to 15 is 0 dB to
 //   +14 dB, in 2 dB steps.
@@ -19,7 +20,7 @@
 // The CT1745 has no master mute, so the guest neither sees nor resets it.
 //
 // The PC speaker enters at a fixed level. FM has 12 dB of input gain over
-// voice and line, as before. pcm_filter applies the SB Pro's one-pole 3.2 kHz
+// voice, line and CD, as before. pcm_filter applies the SB Pro's one-pole 3.2 kHz
 // output filter to voice. Sums keep 18 dB of headroom with 4 fractional bits
 // until the output saturates to 16 bits.
 module audio_mixer (
@@ -28,9 +29,11 @@ module audio_mixer (
     input  wire signed [15:0] fm [1:0],
     input  wire signed [15:0] voice [1:0],
     input  wire signed [15:0] line [1:0],
+    input  wire signed [15:0] cd [1:0],
     input  wire [4:0]  master_volume [1:0], voice_volume [1:0], fm_volume [1:0], line_volume [1:0],
+    input  wire [4:0]  cd_volume [1:0],
     input  wire        board_mute,
-    input  wire [1:0]  line_switch,
+    input  wire [1:0]  line_switch, cd_switch,
     input  wire [1:0]  output_gain [1:0],
     input  wire [3:0]  treble [1:0], bass [1:0],
     input  wire        pcm_filter,
@@ -91,20 +94,20 @@ module audio_mixer (
         stage <= reset ? '0 : {stage[10:0], tick};
 
     for (genvar ch = 0; ch < 2; ch++) begin : channel
-        logic [4:0] master_level, voice_level, fm_level, line_level;
+        logic [4:0] master_level, voice_level, fm_level, line_level, cd_level;
         logic board_off;
         logic [1:0] gain_shift;
         logic [3:0] treble_level, bass_level;
-        logic line_on, filter_on;
-        logic signed [15:0] speaker_s, fm_s, voice_s, line_s;
+        logic line_on, cd_on, filter_on;
+        logic signed [15:0] speaker_s, fm_s, voice_s, line_s, cd_s;
         // The SB Pro filter, as a one-pole lowpass with six fractional bits.
         logic signed [21:0] filtered_voice_q6;
         wire signed [22:0] filter_error = 23'($signed({voice[ch], 6'b0})) - 23'(filtered_voice_q6);
         wire signed [26:0] filter_delta = 27'sd11 * filter_error;
         wire signed [15:0] voice_in = filter_on ? 16'(filtered_voice_q6 >>> 6) : voice_s;
-        logic signed [32:0] fm_product, voice_product, line_product;
+        logic signed [32:0] fm_product, voice_product, line_product, cd_product;
         logic signed [15:0] speaker_d;
-        logic signed [22:0] mixed;
+        logic signed [23:0] mixed;
         logic signed [39:0] master_product;
         logic signed [23:0] direct, direct_d, previous, bass_out, bass_d, bass_d2, bass_previous;
         logic signed [41:0] bass_lowpass, treble_lowpass;
@@ -137,6 +140,8 @@ module audio_mixer (
                     fm_level <= fm_volume[ch];
                     line_level <= line_volume[ch];
                     line_on <= line_switch[ch];
+                    cd_level <= cd_volume[ch];
+                    cd_on <= cd_switch[ch];
                     filter_on <= pcm_filter;
                     gain_shift <= output_gain[ch];
                     treble_level <= treble[ch];
@@ -144,6 +149,7 @@ module audio_mixer (
                     speaker_s <= speaker;
                     fm_s <= fm[ch];
                     line_s <= line[ch];
+                    cd_s <= cd[ch];
                     voice_s <= voice[ch];
                     // 11/32 gives a one-pole cutoff near 3.2 kHz at 48 kHz.
                     filtered_voice_q6 <= 22'(27'(filtered_voice_q6) + (filter_delta >>> 5));
@@ -153,12 +159,13 @@ module audio_mixer (
                     fm_product <= fm_s * volume(fm_level);
                     voice_product <= voice_in * volume(voice_level);
                     line_product <= line_on ? line_s * volume(line_level) : 33'sd0;
+                    cd_product <= cd_on ? cd_s * volume(cd_level) : 33'sd0;
                     speaker_d <= speaker_s;
                 end
                 // The mix in Q4.
                 if (stage[1])
-                    mixed <= 23'((35'($signed({speaker_d, 15'b0})) + (35'(fm_product) <<< 2) +
-                                  35'(voice_product) + 35'(line_product) + 35'sd1024) >>> 11);
+                    mixed <= 24'((35'($signed({speaker_d, 15'b0})) + (35'(fm_product) <<< 2) +
+                                  35'(voice_product) + 35'(line_product) + 35'(cd_product) + 35'sd1024) >>> 11);
                 if (stage[2])
                     master_product <= board_off ? 40'sd0 : mixed * volume(master_level);
                 if (stage[3]) begin

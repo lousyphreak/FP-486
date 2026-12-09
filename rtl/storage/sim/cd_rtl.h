@@ -25,6 +25,7 @@ void     cd_rtl_settle(void);
 uint64_t cd_rtl_clocks(void);
 long     cd_rtl_watchdogs(void);
 void     cd_rtl_stats(char *out, size_t size);
+int      cd_rtl_audio(int16_t *out, int frames);
 void     cd_rtl_final(void);
 
 #ifdef __cplusplus

@@ -205,6 +205,12 @@ scsi_cdrom_get_volume(int channel)
     return pages_saved[(0x0e << 6) + (channel ? 11 : 9)];
 }
 
+uint32_t
+scsi_cdrom_get_channel(int channel)
+{
+    return pages_saved[(0x0e << 6) + (channel ? 10 : 8)] & 0x0f;
+}
+
 static uint32_t
 scsi_cdrom_mode_sense(uint32_t pos, uint8_t page)
 {

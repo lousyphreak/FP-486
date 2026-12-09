@@ -595,39 +595,242 @@ timer_due(const fw_timer_t *t, uint32_t now)
 }
 
 /* ---- Audio ---------------------------------------------------------------- */
-/* 75 sectors a second while playing: one cdrom_audio_callback of 1176
-   samples (a sector) every 13333 1/3 microseconds. */
+/* The audio output (rtl/storage/cd_audio.sv) plays runs of frames from the
+   card that the firmware queues, as 86Box's cdrom_audio_callback would read
+   them from the play position on: the file's frames of an audio track, or
+   silence where 86Box's callback makes silence (a data track, a pre-gap
+   that is not in the file). The queue ends where the callback would stop:
+   at the end of the play range, or at a sector in no track. A play or a
+   scan starts the queue again from the new position.
 
-static uint32_t audio_last, audio_acc;
+   The output counts the samples it plays (and, past the end of the queue,
+   the silent ones in their place); cdrom_audio_callback follows the count
+   without making samples, so the play position, the sub-channel and the
+   end of play are 86Box's. Where anything else moves 86Box's play position
+   (a play, a scan, a READ TOC's cache_toc that sets it to -150 without
+   stopping), the queue starts again from there, after the samples 86Box
+   still has from the sector it read last. The ATAPI audio control (MODE
+   page 0Eh) goes to the output as 86Box's sound thread applies it.
+   Sub-channel data from a .SUB file does not decide which frames are
+   silent; the TOC does. */
 
+#define A_CTRL   0x80 /* W: [0] play, [1] flush, [25:16] frame phase; R: [1] slot free */
+#define A_EVENTS 0x84 /* R: [0] frame started, [1] slot came free; W: ones clear */
+#define A_COUNT  0x88 /* R: samples played */
+#define A_LBA    0x8c /* W: the next run's card sector */
+#define A_RUN    0x90 /* W: [6:0] dword, [7] silent, [31:8] samples; queues */
+#define A_VOLUME 0x94 /* W: [15:0] left, [31:16] right, Q2.14 */
+#define A_ROUTE  0x98 /* W: [1:0] left, [3:2] right channel select */
+
+#define FRAME_SAMPLES  588
+#define RUN_MAX_FRAMES 28000 /* samples below 2^24 */
+
+/* 86Box's cd_audio_volume_lut (sound.c), in Q2.14: (48 + 20 ln(v / 256)) /
+   48, which is negative below 24, and 1 at 255. */
+static const int16_t volume_lut[256] = {
+    0, -21471, -16739, -13971, -12007, -10484, -9239, -8187, -7275, -6471, -5752, -5101,
+    -4507, -3961, -3455, -2984, -2544, -2130, -1739, -1370, -1020, -687, -370, -66,
+    224, 503, 771, 1029, 1277, 1516, 1748, 1972, 2188, 2398, 2602, 2800,
+    2992, 3179, 3362, 3539, 3712, 3880, 4045, 4205, 4362, 4516, 4666, 4813,
+    4956, 5097, 5235, 5370, 5503, 5633, 5760, 5886, 6009, 6129, 6248, 6365,
+    6480, 6592, 6703, 6813, 6920, 7026, 7130, 7233, 7334, 7434, 7532, 7629,
+    7724, 7818, 7911, 8003, 8093, 8183, 8271, 8358, 8444, 8528, 8612, 8695,
+    8777, 8857, 8937, 9016, 9094, 9171, 9248, 9323, 9398, 9471, 9544, 9617,
+    9688, 9759, 9829, 9898, 9967, 10035, 10102, 10169, 10235, 10300, 10365, 10429,
+    10492, 10555, 10618, 10679, 10741, 10801, 10861, 10921, 10980, 11039, 11097, 11154,
+    11212, 11268, 11324, 11380, 11435, 11490, 11545, 11599, 11652, 11705, 11758, 11810,
+    11862, 11914, 11965, 12016, 12066, 12116, 12166, 12215, 12264, 12312, 12361, 12409,
+    12456, 12503, 12550, 12597, 12643, 12689, 12735, 12780, 12825, 12870, 12915, 12959,
+    13003, 13046, 13090, 13133, 13175, 13218, 13260, 13302, 13344, 13386, 13427, 13468,
+    13509, 13549, 13589, 13629, 13669, 13709, 13748, 13787, 13826, 13865, 13903, 13941,
+    13980, 14017, 14055, 14092, 14130, 14167, 14203, 14240, 14276, 14313, 14349, 14384,
+    14420, 14456, 14491, 14526, 14561, 14596, 14630, 14665, 14699, 14733, 14767, 14800,
+    14834, 14867, 14901, 14934, 14967, 14999, 15032, 15064, 15097, 15129, 15161, 15192,
+    15224, 15256, 15287, 15318, 15349, 15380, 15411, 15442, 15472, 15503, 15533, 15563,
+    15593, 15623, 15653, 15682, 15712, 15741, 15771, 15800, 15829, 15858, 15886, 15915,
+    15943, 15972, 16000, 16028, 16056, 16084, 16112, 16140, 16167, 16195, 16222, 16249,
+    16276, 16304, 16330, 16384,
+};
+
+static struct {
+    uint8_t  started; /* the output has a play position */
+    uint8_t  queuing; /* runs are left to queue */
+    uint8_t  play;
+    uint8_t  jump;    /* a play or a scan: start again */
+    uint32_t pos;     /* 86Box's play position as the callback left it */
+    uint32_t next;    /* the next sector to queue */
+    uint32_t end;     /* the end of the play range */
+    uint32_t seen;    /* the count the callback has followed */
+    uint32_t volume, route;
+} aud;
+
+/* A play or a scan: the output starts again at the play position. */
 void
-audio_started(void)
+audio_restart(void)
 {
-    audio_last = RD(R_USEC);
-    audio_acc  = 0;
+    aud.started = 1;
+    aud.jump    = 1;
 }
 
+/* Where sector's frame is on the card, if it plays as samples (an audio
+   track's sector in its file): 1, or 0 for silence. */
+static int
+audio_sector(uint32_t sector, uint64_t *addr)
+{
+    int           t, i;
+    sector_info_t si;
+
+    image_get_track_and_index(sector, &t, &i);
+    return (t >= 0) && image_sector_info(sector, &si) && !(img_tracks[t].attr & 0x04) &&
+           image_sector_file_bytes(sector, &si, addr);
+}
+
+static void
+audio_run(int sound, uint64_t addr, uint32_t samples)
+{
+    if (sound) {
+        WR(A_LBA, (uint32_t) (addr >> 9));
+        WR(A_RUN, ((uint32_t) (addr >> 2) & 127) | (samples << 8));
+    } else
+        WR(A_RUN, 0x80 | (samples << 8));
+}
+
+/* Queues runs while the output has room for one. */
+static int
+audio_queue(void)
+{
+    int did = 0;
+
+    while (aud.queuing && (RD(A_CTRL) & 2)) {
+        int t, i;
+
+        if (aud.next >= aud.end) {
+            aud.queuing = 0;
+            break;
+        }
+        image_get_track_and_index(aud.next, &t, &i);
+        if (t < 0) {
+            aud.queuing = 0;
+            break;
+        }
+
+        uint32_t n = image_region_len(aud.next);
+        if (n > aud.end - aud.next)
+            n = aud.end - aud.next;
+        if (n > RUN_MAX_FRAMES)
+            n = RUN_MAX_FRAMES;
+
+        uint64_t  addr  = 0;
+        const int sound = audio_sector(aud.next, &addr);
+        audio_run(sound, addr, n * FRAME_SAMPLES);
+        aud.next += n;
+        did = 1;
+    }
+    return did;
+}
+
+/* The output starts again at 86Box's play position, after the samples
+   86Box has left from the sector it read last (none after a play or a
+   scan, which empty its buffer). */
+static void
+audio_start(void)
+{
+    const uint32_t left = (uint32_t) cdrom.cd_buflen / 2;
+
+    WR(A_CTRL, 2 | ((left ? FRAME_SAMPLES - left : 0) << 16));
+    aud.play = 0;
+    if (left) {
+        uint64_t  addr  = 0;
+        const int sound = audio_sector(aud.pos - 1, &addr);
+        audio_run(sound, addr + (FRAME_SAMPLES - left) * 4, left);
+    }
+    aud.jump    = 0;
+    aud.queuing = 1;
+    aud.pos     = cdrom.seek_pos;
+    aud.next    = cdrom.seek_pos;
+    aud.end     = cdrom.cd_end;
+    aud.seen    = RD(A_COUNT);
+}
+
+/* The samples played since the last look, followed by 86Box's callback. */
+static int
+audio_follow(void)
+{
+    const uint32_t count = RD(A_COUNT);
+
+    if (count == aud.seen)
+        return 0;
+    uint32_t d = count - aud.seen;
+    aud.seen   = count;
+    while (d && (cdrom.cd_status == CD_STATUS_PLAYING)) {
+        const uint32_t k = (d > 1176) ? 1176 : d;
+        (void) cdrom_audio_callback(NULL, (int) k * 2);
+        d -= k;
+    }
+    aud.pos = cdrom.seek_pos;
+    return 1;
+}
+
+/* The output's play position, play bit and audio control, after anything
+   that may have changed them. */
+static void
+audio_sync(void)
+{
+    if (aud.started && (cdrom.cd_status != CD_STATUS_PLAYING) && (cdrom.cd_status != CD_STATUS_PAUSED)) {
+        WR(A_CTRL, 2);
+        aud.started = 0;
+        aud.queuing = 0;
+        aud.play    = 0;
+        aud.jump    = 0;
+    } else if (aud.started && (aud.jump || (cdrom.seek_pos != aud.pos) || (cdrom.cd_end != aud.end)))
+        audio_start();
+    (void) audio_queue();
+
+    const uint8_t play = aud.started && (cdrom.cd_status == CD_STATUS_PLAYING);
+    if (play != aud.play) {
+        WR(A_CTRL, play);
+        aud.play = play;
+    }
+
+    const uint32_t volume = (uint16_t) volume_lut[scsi_cdrom_get_volume(0) & 0xff] |
+                            ((uint32_t) (uint16_t) volume_lut[scsi_cdrom_get_volume(1) & 0xff] << 16);
+    const uint32_t route  = (scsi_cdrom_get_channel(0) & 3) | ((scsi_cdrom_get_channel(1) & 3) << 2);
+    if (volume != aud.volume) {
+        WR(A_VOLUME, volume);
+        aud.volume = volume;
+    }
+    if (route != aud.route) {
+        WR(A_ROUTE, route);
+        aud.route = route;
+    }
+}
+
+/* In the main loop: follow the samples played, keep the queue full. */
 static int
 audio_step(void)
 {
-    if (cdrom.cd_status != CD_STATUS_PLAYING)
-        return 0;
+    const uint32_t events = RD(A_EVENTS);
+    int            did    = audio_follow();
 
-    const uint32_t now = RD(R_USEC);
-    audio_acc += (now - audio_last) * 3;
-    audio_last = now;
-    if (audio_acc < 40000)
-        return 0;
-    audio_acc -= 40000;
-    if (audio_acc > 400000)
-        audio_acc = 0; /* far behind: do not catch up */
-#if HAL_AUDIO_SAMPLES
-    static int16_t out[1176];
-    (void) cdrom_audio_callback(out, 1176);
-#else
-    (void) cdrom_audio_callback(NULL, 1176);
-#endif
-    return 1;
+    if (events) {
+        WR(A_EVENTS, events);
+        did = 1;
+    }
+    if (audio_queue())
+        did = 1;
+    audio_sync();
+    return did;
+}
+
+static void
+audio_init(void)
+{
+    memset(&aud, 0, sizeof(aud));
+    aud.volume = aud.route = 0xffffffff;
+    WR(A_CTRL, 2);
+    WR(A_EVENTS, 3);
+    aud.seen = RD(A_COUNT);
+    audio_sync();
 }
 
 /* ---- The configuration ports (560h-567h) --------------------------------- */
@@ -869,6 +1072,7 @@ after_event(void)
     }
     pio_sync_out();
     WR(R_IRQ, ide_irq_line());
+    audio_sync();
 }
 
 /* A host access; posted: a write host_wait has already acknowledged, with
@@ -882,6 +1086,7 @@ host_access(uint32_t req, int posted, uint32_t val)
     const unsigned sel    = (req >> 16) & 0xf;
 
     bench(timers_armed(), 1);
+    (void) audio_follow(); /* before the access moves the play position */
     pio_sync_in();
 
     if (we) {
@@ -1030,33 +1235,13 @@ fw_init(void)
     cdrom_init();
     sff_init();
     ide_init();
+    audio_init();
 
     after_event();
     bench(timers_armed(), 0);
 }
 
-#ifdef CD_NATIVE
-/* The test bench pulls CD audio as 86Box's sound thread does (ref_cd_audio
-   in rtl/storage/sim/cd_86box.c). */
-int
-fw_audio_pull(int16_t *out, int frames)
-{
-    int playing = 1;
-
-    while (frames > 0) {
-        const int n = (frames > 1176) ? 1176 : frames;
-
-        if ((cdrom.cd_status != CD_STATUS_PLAYING) || !cdrom_audio_callback(out, n * 2)) {
-            if (cdrom.cd_status != CD_STATUS_PLAYING)
-                memset(out, 0, (size_t) n * 4);
-            playing = 0;
-        }
-        out += n * 2;
-        frames -= n;
-    }
-    return playing;
-}
-#else
+#ifndef CD_NATIVE
 int
 main(void)
 {

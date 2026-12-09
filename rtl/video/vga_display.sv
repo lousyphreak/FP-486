@@ -5,7 +5,7 @@ module vga_display #(
 ) (
     input  wire clk, clock_ready, ref_clk, cpu_reset, speaker,
     // CT1745 mixer controls, passed to hdmi_audio.
-    input  wire [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r,
+    input  wire [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r,
     input  wire [4:0] output_switches,
     input  wire [1:0] output_gain_l, output_gain_r,
     input  wire [3:0] treble_l, treble_r, bass_l, bass_r,
@@ -20,6 +20,9 @@ module vga_display #(
     output wire line_request,
     input  wire line_valid,
     input  wire signed [15:0] line_pcm [1:0],
+    output wire cd_request,
+    input  wire cd_valid,
+    input  wire signed [15:0] cd_pcm [1:0],
     input  wire io_cyc, io_stb, io_we, io_timing_port, io_vesa_port,
     input  wire [5:2] io_addr,
     input  wire [3:0] io_sel,
@@ -168,10 +171,10 @@ module vga_display #(
     wire [15:0] samples [1:0];
     hdmi_audio audio (
         .wb_clk(clk), .speaker, .pixel_clk, .pixel_reset,
-        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .output_switches,
+        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .cd_l, .cd_r, .output_switches,
         .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_filter,
         .board_mute, .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm, .line_request, .line_valid, .line_pcm,
-        .audio_clk, .samples
+        .cd_request, .cd_valid, .cd_pcm, .audio_clk, .samples
     );
 
     wire [2:0] tmds;

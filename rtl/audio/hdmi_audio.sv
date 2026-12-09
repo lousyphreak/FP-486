@@ -1,9 +1,10 @@
 module hdmi_audio (
     input  wire        wb_clk, speaker, pixel_clk, pixel_reset,
     // CT1745 mixer controls on WB, as register values: 5-bit volumes, the
-    // output switches (bits 4 and 3 connect line left and right), output
-    // gain, treble and bass per side, and the SB Pro output filter.
-    input  wire [4:0]  master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r,
+    // output switches (bits 4 and 3 connect line left and right, bits 2 and
+    // 1 CD left and right), output gain, treble and bass per side, and the
+    // SB Pro output filter.
+    input  wire [4:0]  master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r,
     input  wire [4:0]  output_switches,
     input  wire [1:0]  output_gain_l, output_gain_r,
     input  wire [3:0]  treble_l, treble_r, bass_l, bass_r,
@@ -13,14 +14,17 @@ module hdmi_audio (
     // FM is in the pixel clock domain.
     input  wire        fm_valid,
     input  wire signed [15:0] fm_pcm [1:0],
-    // The voice (DSP) and line (synth) inputs each ask their source for one
-    // sample per HDMI tick on WB.
+    // The voice (DSP), line (synth) and CD (the CD-ROM drive) inputs each
+    // ask their source for one sample per HDMI tick on WB.
     output wire        voice_request,
     input  wire        voice_valid,
     input  wire signed [15:0] voice_pcm [1:0],
     output wire        line_request,
     input  wire        line_valid,
     input  wire signed [15:0] line_pcm [1:0],
+    output wire        cd_request,
+    input  wire        cd_valid,
+    input  wire signed [15:0] cd_pcm [1:0],
     output wire        audio_clk,
     output logic [15:0] samples [1:0]
 );
@@ -53,11 +57,12 @@ module hdmi_audio (
         .measure_tick(audio_divider != HALF_PERIOD), .pcm(speaker_pcm)
     );
 
-    wire [63:0] audio_inputs = {board_mute, pcm_filter, output_switches[4:3], output_gain_r, output_gain_l,
+    wire [75:0] audio_inputs = {output_switches[2:1], cd_r, cd_l,
+                                board_mute, pcm_filter, output_switches[4:3], output_gain_r, output_gain_l,
                                 bass_r, bass_l, treble_r, treble_l, line_r, line_l, fm_r, fm_l,
                                 voice_r, voice_l, master_r, master_l};
-    logic [63:0] sending = '0;
-    wire [63:0] received;
+    logic [75:0] sending = '0;
+    wire [75:0] received;
     logic send = 1'b0;
     wire received_ack;
     always_ff @(posedge wb_clk) begin
@@ -68,13 +73,13 @@ module hdmi_audio (
             send <= 1'b1;
         end
     end
-    xpm_cdc_handshake #(.WIDTH(64), .DEST_EXT_HSK(0)) audio_crossing (
+    xpm_cdc_handshake #(.WIDTH(76), .DEST_EXT_HSK(0)) audio_crossing (
         .src_clk(wb_clk), .src_in(sending), .src_send(send), .src_rcv(received_ack),
         .dest_clk(pixel_clk), .dest_out(received), .dest_req(), .dest_ack(1'b0)
     );
 
-    // Each HDMI tick requests the next voice and line samples, which arrive
-    // well before the following tick and are mixed then.
+    // Each HDMI tick requests the next voice, line and CD samples, which
+    // arrive well before the following tick and are mixed then.
     logic request_toggle = 1'b0;
     always_ff @(posedge pixel_clk)
         if (sample_tick) request_toggle <= !request_toggle;
@@ -87,11 +92,12 @@ module hdmi_audio (
         request_toggle_seen <= request_toggle_wb;
     assign voice_request = request_toggle_wb != request_toggle_seen;
     assign line_request = voice_request;
+    assign cd_request = voice_request;
 
-    wire [1:0] stream_valid = {line_valid, voice_valid};
-    wire [31:0] stream_pcm [1:0] = '{{line_pcm[1], line_pcm[0]}, {voice_pcm[1], voice_pcm[0]}};
-    logic signed [15:0] stream_samples [1:0][1:0];
-    for (genvar i = 0; i < 2; i++) begin : stream
+    wire [2:0] stream_valid = {cd_valid, line_valid, voice_valid};
+    wire [31:0] stream_pcm [2:0] = '{{cd_pcm[1], cd_pcm[0]}, {line_pcm[1], line_pcm[0]}, {voice_pcm[1], voice_pcm[0]}};
+    logic signed [15:0] stream_samples [2:0][1:0];
+    for (genvar i = 0; i < 3; i++) begin : stream
         logic [31:0] sending_pcm = '0;
         logic send_pcm = 1'b0;
         wire received_pcm_ack, arrived;
@@ -158,11 +164,12 @@ module hdmi_audio (
 
     audio_mixer mixer (
         .clk(pixel_clk), .reset(pixel_reset), .tick(mix_tick), .speaker(speaker_pcm),
-        .fm(resampled_fm), .voice(stream_samples[0]), .line(stream_samples[1]),
+        .fm(resampled_fm), .voice(stream_samples[0]), .line(stream_samples[1]), .cd(stream_samples[2]),
         .master_volume('{received[9:5], received[4:0]}), .voice_volume('{received[19:15], received[14:10]}),
         .fm_volume('{received[29:25], received[24:20]}), .line_volume('{received[39:35], received[34:30]}),
         .treble('{received[47:44], received[43:40]}), .bass('{received[55:52], received[51:48]}),
         .output_gain('{received[59:58], received[57:56]}), .line_switch({received[60], received[61]}),
-        .pcm_filter(received[62]), .board_mute(received[63]), .samples
+        .pcm_filter(received[62]), .board_mute(received[63]), .cd_volume('{received[73:69], received[68:64]}),
+        .cd_switch({received[74], received[75]}), .samples
     );
 endmodule

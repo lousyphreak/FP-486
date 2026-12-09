@@ -15,9 +15,9 @@
  * takes them (see the read stream in main.c). raw_buffer[] is modelled as
  * which sector each of the two buffers holds.
  *
- * Audio: cdrom_audio_callback is 86Box's, pulled 588 frames (one sector) at
- * a time, 75 times a second. Its sample FIFO is kept only when the build
- * outputs samples (HAL_AUDIO_SAMPLES); otherwise only its length is.
+ * Audio: the hardware plays the samples (main.c and rtl/storage/
+ * cd_audio.sv); cdrom_audio_callback is 86Box's, following the samples
+ * played without making them: only the length of its sample FIFO is kept.
  * De-emphasis of pre-emphasized tracks is not done.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -33,10 +33,6 @@ int     img_has_audio;
 /* raw_buffer[2]: the sector each holds (-1: zeros), and cur_buf. */
 static int32_t rb_lba[2] = { -1, -1 };
 static int     cur_buf;
-
-#if HAL_AUDIO_SAMPLES
-static int16_t cd_buffer[4096]; /* pulls are at most 2352 samples */
-#endif
 
 static const uint8_t status_codes[32] = { 0x13, 0x15, 0x15, 0x15, 0x12, 0x11, 0x13, 0x13,
                                           0x12, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x15,
@@ -792,8 +788,8 @@ cdrom_raw_byte3(uint8_t *b)
 
 /* ---- Audio --------------------------------------------------------------- */
 
-/* cdrom_audio_callback for len samples (len / 2 frames); output may be
-   NULL when no samples are wanted. */
+/* cdrom_audio_callback for len samples (len / 2 frames), without the
+   samples. */
 int
 cdrom_audio_callback(int16_t *output, int len)
 {
@@ -809,44 +805,22 @@ cdrom_audio_callback(int16_t *output, int len)
             cur_buf ^= 1;
             if (ret) {
                 cdrom.cached_sector = cdrom.seek_pos;
-#if HAL_AUDIO_SAMPLES
-                (void) raw_buffer_get(0);
-                /* Q subchannel data in bit 6: 4-5-6-7-0-1-2-3. */
-                if ((rawbuf[2353] >> 6) & 0x01)
-                    /* Data sector, copy silence into buffer. */
-                    memset(&cd_buffer[cdrom.cd_buflen], 0x00, RAW_SECTOR_SIZE);
-                else
-                    /* (Pre-emphasized audio is not de-emphasized.) */
-                    memcpy(&cd_buffer[cdrom.cd_buflen], rawbuf, RAW_SECTOR_SIZE);
-#endif
                 cdrom.seek_pos++;
                 cdrom.cd_buflen += (RAW_SECTOR_SIZE / 2);
                 ret = 1;
             } else {
-#if HAL_AUDIO_SAMPLES
-                memset(&cd_buffer[cdrom.cd_buflen], 0x00, (len - cdrom.cd_buflen) * 2);
-#endif
                 cdrom.cd_status = CD_STATUS_STOPPED;
                 cdrom.cd_buflen = len;
                 ret             = 0;
             }
         } else {
-#if HAL_AUDIO_SAMPLES
-            memset(&cd_buffer[cdrom.cd_buflen], 0x00, (len - cdrom.cd_buflen) * 2);
-#endif
             cdrom.cd_status = CD_STATUS_PLAYING_COMPLETED;
             cdrom.cd_buflen = len;
             ret             = 0;
         }
     }
 
-#if HAL_AUDIO_SAMPLES
-    if (output)
-        memcpy(output, cd_buffer, len * 2);
-    memmove(cd_buffer, &cd_buffer[len], (cdrom.cd_buflen - len) * 2);
-#else
     (void) output;
-#endif
     cdrom.cd_buflen -= len;
 
     return ret;
@@ -923,7 +897,7 @@ cdrom_audio_play(uint32_t pos, uint32_t len, int ismsf)
             if (cdrom.cached_sector != (int32_t) cdrom.seek_pos)
                 cdrom.cached_sector = -1;
 
-            audio_started();
+            audio_restart();
         } else
             cdrom_stop();
     }
@@ -946,6 +920,7 @@ cdrom_audio_scan(uint32_t pos)
         if (image_get_track_type(pos) & CD_TRACK_AUDIO) {
             cdrom.cd_buflen = 0;
             ret             = 1;
+            audio_restart();
         } else
             cdrom_stop();
     }
@@ -958,8 +933,6 @@ cdrom_audio_pause_resume(uint8_t resume)
 {
     if ((cdrom.cd_status == CD_STATUS_PLAYING) || (cdrom.cd_status == CD_STATUS_PAUSED))
         cdrom.cd_status = (cdrom.cd_status & 0xfe) | (resume & 0x01);
-    if (cdrom.cd_status == CD_STATUS_PLAYING)
-        audio_started();
 }
 
 uint8_t

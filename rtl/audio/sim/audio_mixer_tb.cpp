@@ -1,9 +1,9 @@
 // Checks the HDMI audio mix arithmetic. Random sources and CT1745 controls,
 // including overdriven ones, must match a bit-exact C++ model computed from
 // the documented curves. Then the curves themselves: every volume level
-// against -62 dB to 0 dB in 2 dB steps with FM 12 dB above voice and line,
-// the output gain, bass and treble against the response of the designed
-// shelves, the SB Pro filter, the line switches and saturation.
+// against -62 dB to 0 dB in 2 dB steps with FM 12 dB above voice, line and
+// CD, the output gain, bass and treble against the response of the designed
+// shelves, the SB Pro filter, the line and CD switches and saturation.
 #include "Vaudio_mixer.h"
 #include <algorithm>
 #include <cinttypes>
@@ -23,13 +23,13 @@ static std::mt19937_64 rng(7);
 static constexpr double RATE = 48000;
 
 struct Controls {
-    int master[2] = {31, 31}, voice[2] = {31, 31}, fm[2] = {31, 31}, line[2] = {31, 31};
-    bool line_switch[2] = {true, true};
+    int master[2] = {31, 31}, voice[2] = {31, 31}, fm[2] = {31, 31}, line[2] = {31, 31}, cd[2] = {31, 31};
+    bool line_switch[2] = {true, true}, cd_switch[2] = {true, true};
     int gain[2] = {0, 0}, treble[2] = {8, 8}, bass[2] = {8, 8};
     bool filter = false;
     bool mute = false;
 };
-struct Sources { int16_t speaker = 0, fm[2] = {}, voice[2] = {}, line[2] = {}; };
+struct Sources { int16_t speaker = 0, fm[2] = {}, voice[2] = {}, line[2] = {}, cd[2] = {}; };
 
 // Curves from the documented steps.
 static int64_t volume(int level) { return std::lround(32768 * std::pow(10.0, -(31 - level) / 10.0)); }
@@ -56,8 +56,9 @@ struct Channel {
         filtered_q6 = wrap(filtered_q6 + ((11 * error) >> 5), 22);
         const int64_t voice = c.filter ? int16_t(filtered_q6 >> 6) : s.voice[ch];
         const int64_t sum = (int64_t(s.speaker) << 15) + 4 * s.fm[ch] * volume(c.fm[ch]) + voice * volume(c.voice[ch]) +
-                            (c.line_switch[ch] ? s.line[ch] * volume(c.line[ch]) : 0);
-        const int64_t mixed = wrap((sum + 1024) >> 11, 23);
+                            (c.line_switch[ch] ? s.line[ch] * volume(c.line[ch]) : 0) +
+                            (c.cd_switch[ch] ? s.cd[ch] * volume(c.cd[ch]) : 0);
+        const int64_t mixed = wrap((sum + 1024) >> 11, 24);
         const int64_t direct = c.mute ? 0 : wrap((mixed * volume(c.master[ch]) + 16384) >> 15, 24);
         bass_lowpass += (((direct + previous) >> 1) - (bass_lowpass >> 17)) * pole_q17(false, c.bass[ch]);
         previous = direct;
@@ -94,10 +95,13 @@ static std::pair<int16_t, int16_t> sample(const Controls &c, const Sources &s)
     t.pcm_filter = c.filter;
     t.board_mute = c.mute;
     t.line_switch = (c.line_switch[0] ? 1 : 0) | (c.line_switch[1] ? 2 : 0);
+    t.cd_switch = (c.cd_switch[0] ? 1 : 0) | (c.cd_switch[1] ? 2 : 0);
     for (int ch = 0; ch < 2; ++ch) {
         t.fm[ch] = uint16_t(s.fm[ch]);
         t.voice[ch] = uint16_t(s.voice[ch]);
         t.line[ch] = uint16_t(s.line[ch]);
+        t.cd[ch] = uint16_t(s.cd[ch]);
+        t.cd_volume[ch] = c.cd[ch];
         t.master_volume[ch] = c.master[ch];
         t.voice_volume[ch] = c.voice[ch];
         t.fm_volume[ch] = c.fm[ch];
@@ -166,6 +170,8 @@ int main()
                     c.fm[ch] = level(rng);
                     c.line[ch] = level(rng);
                     c.line_switch[ch] = rng() % 4 != 0;
+                    c.cd[ch] = level(rng);
+                    c.cd_switch[ch] = rng() % 4 != 0;
                     c.gain[ch] = int(rng() % 4);
                     c.treble[ch] = int(rng() % 16);
                     c.bass[ch] = int(rng() % 16);
@@ -179,14 +185,16 @@ int main()
                     s.fm[ch] = int16_t(any16(rng));
                     s.voice[ch] = int16_t(any16(rng));
                     s.line[ch] = int16_t(any16(rng));
+                    s.cd[ch] = int16_t(any16(rng));
                 } else if (mode == 1) {
                     s.fm[ch] = int16_t(small(rng));
                     s.voice[ch] = int16_t(small(rng));
                     s.line[ch] = int16_t(small(rng));
+                    s.cd[ch] = int16_t(small(rng));
                 } else {
                     // Full-scale square waves: worst cases for the headroom.
                     const bool high = (n / (mode == 2 ? 40 : 3)) % 2;
-                    s.fm[ch] = s.voice[ch] = s.line[ch] = high ? 32767 : -32768;
+                    s.fm[ch] = s.voice[ch] = s.line[ch] = s.cd[ch] = high ? 32767 : -32768;
                 }
             }
             s.speaker = int16_t(mode == 0 ? small(rng) * 3 : 0);
@@ -200,7 +208,7 @@ int main()
     // Each volume level of each source, with a steady input.
     {
         double worst = 0;
-        for (int source = 0; source < 4; ++source) {
+        for (int source = 0; source < 5; ++source) {
             for (int level = 0; level < 32; ++level) {
                 reset();
                 Controls c;
@@ -210,6 +218,7 @@ int main()
                 if (source == 1) { c.fm[0] = c.fm[1] = level; s.fm[0] = s.fm[1] = in; }
                 if (source == 2) { c.line[0] = c.line[1] = level; s.line[0] = s.line[1] = in; }
                 if (source == 3) { c.master[0] = c.master[1] = level; s.voice[0] = s.voice[1] = in; }
+                if (source == 4) { c.cd[0] = c.cd[1] = level; s.cd[0] = s.cd[1] = in; }
                 std::pair<int16_t, int16_t> out;
                 for (int n = 0; n < 50; ++n) out = sample(c, s);
                 const double expected = in * (source == 1 ? 4 : 1) * std::pow(10.0, -2.0 * (31 - level) / 20);
@@ -229,7 +238,8 @@ int main()
             for (int n = 0; n < 50; ++n) out = sample(c, s);
             CHECK(out.first == 0 && out.second == 0, "muted: %d/%d", out.first, out.second);
         }
-        std::printf("voice, FM (+12 dB), line and master levels 0-31 within %.2f LSB of -62 dB to 0 dB in 2 dB steps\n",
+        std::printf("voice, FM (+12 dB), line, CD and master levels 0-31 within %.2f LSB of -62 dB to 0 dB in 2 dB "
+                    "steps\n",
                     worst);
     }
 
@@ -254,7 +264,14 @@ int main()
         std::pair<int16_t, int16_t> out;
         for (int n = 0; n < 20; ++n) out = sample(c, s);
         CHECK(out.first == 12345 && out.second == 0, "line switches: %d/%d", out.first, out.second);
-        std::printf("output gain x1/x2/x4/x8 exact; line switches gate each side\n");
+        reset();
+        c = Controls();
+        c.cd_switch[0] = false;
+        s = Sources();
+        s.cd[0] = s.cd[1] = -23456;
+        for (int n = 0; n < 20; ++n) out = sample(c, s);
+        CHECK(out.first == 0 && out.second == -23456, "CD switches: %d/%d", out.first, out.second);
+        std::printf("output gain x1/x2/x4/x8 exact; line and CD switches gate each side\n");
     }
 
     // Bass and treble against the designed shelves.
@@ -317,7 +334,7 @@ int main()
             Sources s;
             const int16_t v = (n / 24) % 2 ? 32767 : -32768;
             s.speaker = v;
-            for (int ch = 0; ch < 2; ++ch) s.fm[ch] = s.voice[ch] = s.line[ch] = v;
+            for (int ch = 0; ch < 2; ++ch) s.fm[ch] = s.voice[ch] = s.line[ch] = s.cd[ch] = v;
             const auto [l, r] = sample(c, s);
             if (n % 24 == 23) wrong += (v > 0) != (l > 0) || (v > 0) != (r > 0);
         }

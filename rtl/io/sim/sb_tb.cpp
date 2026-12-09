@@ -318,12 +318,10 @@ static const uint8_t EXT_DEFAULTS[13] = {0x00, 0x1f, 0x15, 0x0b, 0x00, 0x00, 0x0
 static void ref_mixer_write(uint8_t v);
 static void ref_mixer_hardware_defaults() {
     for (int i = 0; i < 13; ++i) sb.mixer.unhandled[0x3b + i] = EXT_DEFAULTS[i];
-    sb.mixer.lin[0] = sb.mixer.lin[1] = 0;
-    // Creative's reset levels; DOSBox resets these four to 31.
-    for (int side = 0; side < 2; ++side) {
-        sb.mixer.master[side] = sb.mixer.dac[side] = sb.mixer.fm[side] = 24;
-        sb.mixer.cda[side] = 0;
-    }
+    // Creative's reset levels, DOSBox resets these four to 31; line and CD
+    // start at 24 as well (Creative: 0), so that they play out of the box.
+    for (int side = 0; side < 2; ++side)
+        sb.mixer.master[side] = sb.mixer.dac[side] = sb.mixer.fm[side] = sb.mixer.cda[side] = sb.mixer.lin[side] = 24;
     sb.mixer.mic = 0;
     sb.mixer.unhandled[0x0c] = 0;
     const uint8_t index = sb.mixer.index;
@@ -391,6 +389,7 @@ static void check_mixer_outputs() {
         {"voice_l", t->voice_l, sb.mixer.dac[0]},      {"voice_r", t->voice_r, sb.mixer.dac[1]},
         {"fm_l", t->fm_l, sb.mixer.fm[0]},             {"fm_r", t->fm_r, sb.mixer.fm[1]},
         {"line_l", t->line_l, sb.mixer.lin[0]},        {"line_r", t->line_r, sb.mixer.lin[1]},
+        {"cd_l", t->cd_l, sb.mixer.cda[0]},            {"cd_r", t->cd_r, sb.mixer.cda[1]},
         {"output_switches", t->output_switches, unsigned(sb.mixer.unhandled[0x3c] & 0x1f)},
         {"output_gain_l", t->output_gain_l, unsigned(sb.mixer.unhandled[0x41] >> 6)},
         {"output_gain_r", t->output_gain_r, unsigned(sb.mixer.unhandled[0x42] >> 6)},
@@ -1579,7 +1578,19 @@ static void scenario_config() {
     t->reset = 0;
     idle(3);
     if (config_read() != before) FAIL("CPU reset changed 52Ch");
-    if (t->line_l || t->line_r) FAIL("line volume after reset");
+    if (t->line_l != 24 || t->line_r != 24) FAIL("line volume after reset");
+    if (t->cd_l != 24 || t->cd_r != 24) FAIL("CD volume after reset");
+    if ((t->output_switches & 0x1e) != 0x1e) FAIL("line and CD switches after reset");
+    // So does a guest mixer reset, as drivers do at their start.
+    for (int r : {0x36, 0x37, 0x38, 0x39, 0x3c}) {
+        outb(0x224, uint8_t(r));
+        outb(0x225, 0x00);
+    }
+    if (t->line_l || t->cd_r || t->output_switches) FAIL("mixer writes before the mixer reset");
+    outb(0x224, 0x00);
+    outb(0x225, 0x00);
+    if (t->line_l != 24 || t->line_r != 24 || t->cd_l != 24 || t->cd_r != 24) FAIL("line or CD after 00h");
+    if (t->output_switches != 0x1f) FAIL("output switches %02x after 00h", t->output_switches);
     t->config_reset = 1;
     idle(3);
     t->config_reset = 0;

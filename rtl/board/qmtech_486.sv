@@ -272,7 +272,7 @@ module qmtech_486 #(
     wire [31:0] dsp_rdata;
     wire [3:0] sb_card_type, sb_irq_select;
     wire [2:0] sb_dma8, sb_dma16;
-    wire [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, output_switches;
+    wire [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r, output_switches;
     // The keyboard's volume keys (media_keys).
     wire volume_up, volume_down, board_mute;
     wire [1:0] output_gain_l, output_gain_r;
@@ -309,6 +309,17 @@ module qmtech_486 #(
     wire [5:0] cd_count;
     wire [7:0] cd_error;
     wire [11:0] cd_buf_addr;
+    // The CD-ROM drive's audio output: its registers, its card port and its
+    // 44.1 kHz samples.
+    wire cd_audio_we, audio_req, audio_accept, audio_done, audio_buf_we;
+    wire [2:0] cd_audio_waddr, cd_audio_raddr;
+    wire [31:0] cd_audio_wdata, cd_audio_rdata, audio_lba, audio_buf_wdata;
+    wire [5:0] audio_count;
+    wire [7:0] audio_error;
+    wire [11:0] audio_buf_addr;
+    wire cd_sample_valid;
+    wire signed [15:0] cd_sample_left, cd_sample_right;
+    wire [15:0] cd_sample_phase;
     wire cd_mem_req, cd_mem_we, cd_mem_ack, ide_mem_req, ide_mem_we, ide_mem_ack;
     wire [31:4] cd_mem_addr, ide_mem_addr;
     wire [127:0] cd_mem_wdata, ide_mem_wdata;
@@ -360,7 +371,7 @@ module qmtech_486 #(
         .ack(mixer_ack), .config_ack(sbcfg_ack), .rdata(mixer_rdata), .config_rdata(sbcfg_rdata),
         .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16), .mpu_irq, .volume_up, .volume_down,
         .card_type(sb_card_type), .irq_select(sb_irq_select), .dma8_channel(sb_dma8), .dma16_channel(sb_dma16),
-        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .output_switches,
+        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .cd_l, .cd_r, .output_switches,
         .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_stereo, .pcm_filter
     );
     // The DSP's 8-bit and 16-bit requests go to the configured channels.
@@ -457,13 +468,23 @@ module qmtech_486 #(
             .ack(opl_ack), .rdata(opl_rdata), .sample_valid(fm_valid), .sample_pcm(fm_pcm)
         );
 
+        // The CD-ROM drive's audio reaches the mixer's CD input through a
+        // resampler of its own.
+        wire cd_request, cd_valid;
+        wire signed [15:0] cd_pcm [1:0];
+        sb_resampler cd_resampler (
+            .clk(wb_clk), .reset(cpu_reset), .dac_valid(cd_sample_valid), .dac_left(cd_sample_left),
+            .dac_right(cd_sample_right), .dac_phase(cd_sample_phase), .dac_streaming(1'b1), .dac_muted(1'b0),
+            .request(cd_request), .out_valid(cd_valid), .out_left(cd_pcm[0]), .out_right(cd_pcm[1])
+        );
+
         vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(RAM_COMBINE_WRITES),
                       .HDMI_INVERT(HDMI_INVERT)) device (
             .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .speaker,
-            .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .output_switches,
-            .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_filter,
+            .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .cd_l, .cd_r,
+            .output_switches, .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_filter,
             .board_mute, .pixel_clk, .opl_clk, .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm,
-            .line_request, .line_valid, .line_pcm,
+            .line_request, .line_valid, .line_pcm, .cd_request, .cd_valid, .cd_pcm,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
             .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
@@ -507,7 +528,9 @@ module qmtech_486 #(
         .fdc_req, .fdc_write, .fdc_lba, .fdc_accept, .fdc_done, .fdc_error,
         .fdc_buf_addr, .fdc_buf_we, .fdc_buf_wdata, .fdc_buf_rdata, .fdc_mount, .fdc_sectors,
         .cd_req, .cd_lba, .cd_count, .cd_accept, .cd_done, .cd_error,
-        .cd_buf_addr, .cd_buf_we, .cd_buf_wdata, .cd_mount, .cd_sectors
+        .cd_buf_addr, .cd_buf_we, .cd_buf_wdata, .cd_mount, .cd_sectors,
+        .audio_req, .audio_lba, .audio_count, .audio_accept, .audio_done, .audio_error,
+        .audio_buf_addr, .audio_buf_we, .audio_buf_wdata
     );
     // The primary IDE hard disk, backed by HDD.IMG in the SD engine's slot 0.
     ide_disk #(.CLOCK_HZ(WB_HZ)) hard_disk (
@@ -551,7 +574,20 @@ module qmtech_486 #(
         .master_enable(bm_master_enable),
         .mem_req(cd_mem_req), .mem_we(cd_mem_we), .mem_addr(cd_mem_addr), .mem_wdata(cd_mem_wdata),
         .mem_sel(cd_mem_sel), .mem_ack(cd_mem_ack), .mem_rdata(dma_mem_rdata),
-        .freeze_usec(1'b0), .timer_fire(2'b00), .timers_armed(), .firmware_busy(), .trap(), .watchdog()
+        .freeze_usec(1'b0), .timer_fire(2'b00), .timers_armed(), .firmware_busy(),
+        .audio_we(cd_audio_we), .audio_waddr(cd_audio_waddr), .audio_raddr(cd_audio_raddr),
+        .audio_wdata(cd_audio_wdata), .audio_rdata(cd_audio_rdata), .trap(), .watchdog()
+    );
+    // The drive's audio output, which its firmware programs, streaming from
+    // slot 2 through the card's audio port.
+    cd_audio #(.CLOCK_HZ(WB_HZ)) cd_player (
+        .clk(wb_clk), .reset(cpu_reset), .reg_we(cd_audio_we), .reg_waddr(cd_audio_waddr),
+        .reg_raddr(cd_audio_raddr), .reg_wdata(cd_audio_wdata), .reg_rdata(cd_audio_rdata),
+        .sd_req(audio_req), .sd_lba(audio_lba), .sd_count(audio_count), .sd_accept(audio_accept),
+        .sd_done(audio_done), .sd_error(audio_error), .sd_buf_addr(audio_buf_addr), .sd_buf_we(audio_buf_we),
+        .sd_buf_wdata(audio_buf_wdata), .sample_valid(cd_sample_valid), .sample_left(cd_sample_left),
+        .sample_right(cd_sample_right), .sample_phase(cd_sample_phase), .sim_tick_en(1'b0), .sim_tick(1'b0),
+        .raw_left(), .raw_right(), .ready(), .events(), .playing(), .dry()
     );
     // The two IDE channels' bus masters share the ISA DMA's line port.
     dma_line_mux ide_lines (

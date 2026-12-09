@@ -15,8 +15,10 @@
 // software resets, register pokes, the slave, media changes by the BIOS and
 // CD audio pulls.
 //
-// Accepted difference: READ CAPACITY's last block is the lead-out - 1 (86Box
-// says lead-out + 149). Not tried, as 86Box is wrong there in ways the drive
+// Accepted differences: READ CAPACITY's last block is the lead-out - 1 (86Box
+// says lead-out + 149), and when CD audio play ends the drive plays the
+// samples before the end that 86Box's sound thread drops with the rest of
+// its last 1176-frame piece. Not tried, as 86Box is wrong there in ways the drive
 // does not copy (each marked where the generator avoids it): reads of LBA -1
 // (00:01:74, also reached by READ CD MSF, whose frame number 86Box reads as
 // packed M:S:F), DMA of more than the reply of MECHANISM STATUS, GET EVENT
@@ -310,8 +312,22 @@ static void compare_audio(int frames)
     const int rp = ref_cd_audio(r, frames), dp = dut->audio(d, frames);
     if (rp != dp)
         fail("audio: reference playing %d, drive %d", rp, dp);
+    // ref_cd_audio pulls 1176 frames at a time and, as 86Box's sound thread,
+    // drops the whole piece in which play ends; the drive plays its frames
+    // up to the end. That piece is the first of the silent ones at the end.
+    int skip_from = frames * 2, skip_to = frames * 2;
+    if (!rp) {
+        int last = -1;
+        for (int i = 0; i < frames * 2; i++)
+            if (r[i])
+                last = i;
+        skip_from = (last / 2 / 1176 + 1) * 1176 * 2;
+        if (last < 0)
+            skip_from = 0;
+        skip_to = skip_from + 1176 * 2;
+    }
     for (int i = 0; i < frames * 2; i++)
-        if (r[i] != d[i])
+        if (r[i] != d[i] && (i < skip_from || i >= skip_to))
             fail("audio sample %d: reference %d, drive %d", i, r[i], d[i]);
     check_state();
 }

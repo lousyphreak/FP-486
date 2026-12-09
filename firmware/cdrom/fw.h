@@ -324,6 +324,7 @@ void     scsi_cdrom_identify(void);
 int      scsi_cdrom_get_max(int type);
 int      scsi_cdrom_get_timings(int type);
 uint32_t scsi_cdrom_get_volume(int channel);
+uint32_t scsi_cdrom_get_channel(int channel);
 
 /* ---- The data buffer (main.c) --------------------------------------------- */
 /* scsi_cdrom_t's buffer: 86Box allocates it per command and it can be
@@ -365,9 +366,7 @@ int card_ready(uint64_t addr, uint32_t len);
 int card_copy_to_ring(uint64_t addr, uint32_t vpos, uint32_t len);
 int fw_poll(void);
 void fw_init(void);
-int fw_audio_pull(int16_t *out, int frames);
-
-/* The audio play position advances by time (main.c). */
-void audio_started(void);
+/* The audio output starts again at the play position (main.c). */
+void audio_restart(void);
 
 #endif

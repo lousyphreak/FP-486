@@ -2,8 +2,9 @@
 // The CD-ROM drive's firmware (firmware/cdrom, built with CD_NATIVE) on the
 // host, against a C model of its hardware in rtl/storage/cdrom_drive.sv: the
 // host access mailbox, the hardware's PIO data reads, the timers' test bench
-// bits, the card reads into the sector cache and the DMA engine. A drive
-// under test for cd_gen.c, beside the RTL (cd_rtl.cpp).
+// bits, the card reads into the sector cache and the DMA engine; and of its
+// audio output, rtl/storage/cd_audio.sv. A drive under test for cd_gen.c,
+// beside the RTL (cd_rtl.cpp).
 //
 // The firmware runs only when the model calls fw_poll: while a host access
 // waits for its reply, and in settle and fire. Card reads and DMA transfers
@@ -89,9 +90,104 @@ static void dma_run(int op)
     }
 }
 
-// Something that takes time: the DMA engine moves on.
+// ---- The audio output (cd_audio.sv) ----
+// The run queue, the ring of samples and the count, as cd_audio has them.
+// The ring fills a read (up to 32 sectors) at a time, after a random number
+// of register reads.
+#define AUD_RING 16384u
+static struct {
+    int      play, events, cur_valid, cur_silent, next_valid, next_silent, wait;
+    uint64_t cur_dword, next_dword;
+    uint32_t cur_left, next_left, lba, count, frame_sample, wp, rp;
+    uint32_t ring[AUD_RING];
+} aud;
+
+static void aud_reset(void)
+{
+    memset(&aud, 0, sizeof(aud));
+}
+
+static int aud_idle(void) { return !aud.cur_valid && !aud.next_valid; }
+static int aud_ready(void) { return !aud.play || aud.wp != aud.rp || aud_idle(); }
+
+static void aud_step(void)
+{
+    if (aud.cur_valid && !aud.cur_left)
+        aud.cur_valid = 0;
+    if (!aud.cur_valid && aud.next_valid) {
+        aud.cur_valid  = 1;
+        aud.cur_silent = aud.next_silent;
+        aud.cur_dword  = aud.next_dword;
+        aud.cur_left   = aud.next_left;
+        aud.next_valid = 0;
+        aud.events |= 2;
+    }
+    if (!aud.cur_valid || aud.wait-- > 0)
+        return;
+    const uint32_t room = AUD_RING - (aud.wp - aud.rp);
+    const uint32_t skip = (uint32_t) (aud.cur_dword & 127);
+    uint32_t       n    = 4096 - skip;
+    if (aud.cur_silent)
+        n = aud.cur_left;
+    else if (room < 4096)
+        return;
+    if (n > aud.cur_left)
+        n = aud.cur_left;
+    if (n > room)
+        n = room;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t a = (aud.cur_dword + i) * 4;
+        uint32_t       v = 0;
+        if (!aud.cur_silent && a + 4 <= (uint64_t) card_sectors * 512)
+            memcpy(&v, card + a, 4);
+        aud.ring[aud.wp++ % AUD_RING] = v;
+    }
+    aud.cur_dword += n;
+    aud.cur_left -= n;
+    aud.wait = aud.cur_silent ? 0 : rnd(4) ? (int) rnd(8) : 20 + (int) rnd(400);
+}
+
+static uint32_t aud_read(uint32_t off)
+{
+    switch (off) {
+        case 0x80: return (aud.wp == aud.rp) << 3 | aud_idle() << 2 | !aud.next_valid << 1 | aud.play;
+        case 0x84: return aud.events;
+        case 0x88: return aud.count;
+        default: return 0;
+    }
+}
+
+static void aud_write(uint32_t off, uint32_t val)
+{
+    switch (off) {
+        case 0x80:
+            aud.play = val & 1;
+            if (val & 2) {
+                aud.cur_valid = aud.next_valid = 0;
+                aud.rp           = aud.wp;
+                aud.frame_sample = val >> 16 & 0x3ff;
+            }
+            break;
+        case 0x84: aud.events &= ~val; break;
+        case 0x8c: aud.lba = val; break;
+        case 0x90:
+            if (!aud.next_valid) {
+                aud.next_valid  = 1;
+                aud.next_silent = (val >> 7) & 1;
+                aud.next_dword  = (uint64_t) aud.lba * 128 + (val & 127);
+                aud.next_left   = val >> 8;
+                if (!aud.cur_valid)
+                    aud_step();
+            }
+            break;
+        default: break;
+    }
+}
+
+// Something that takes time: the DMA engine and the audio output move on.
 static void tick(void)
 {
+    aud_step();
     if (hw.dma_busy && --hw.dma_wait <= 0)
         hw.dma_busy = 0;
 }
@@ -100,6 +196,8 @@ uint32_t hal_reg_read(uint32_t off)
 {
     polls++;
     tick();
+    if (off >= 0x80)
+        return aud_read(off);
     switch (off) {
         case R_HOST_REQ:
             return hw.req_pending ? (0x80000000u | (uint32_t) hw.req_we << 30 | (uint32_t) hw.req_region << 28 |
@@ -138,6 +236,10 @@ uint32_t hal_reg_read(uint32_t off)
 
 void hal_reg_write(uint32_t off, uint32_t val)
 {
+    if (off >= 0x80) {
+        aud_write(off, val);
+        return;
+    }
     switch (off) {
         case R_HOST_REPLY:
             if (hw.req_pending) {
@@ -195,6 +297,7 @@ static void native_init(uint64_t seed, uint8_t *memory, uint32_t memory_kib)
     mem       = memory;
     mem_bytes = memory_kib * 1024;
     memset(&hw, 0, sizeof(hw));
+    aud_reset();
     memset(hal_buf, 0x5a, sizeof(hal_buf)); // what was there before: not zero
     memset(hal_cache, 0xa5, sizeof(hal_cache));
     fw_init();
@@ -217,6 +320,7 @@ static void native_reset(void)
 {
     const uint32_t image = hw.image_sectors;
     memset(&hw, 0, sizeof(hw));
+    aud_reset();
     hw.image_sectors = image;
     fw_init();
     native_settle();
@@ -282,7 +386,7 @@ static void native_settle(void)
     for (int quiet = 0; quiet < 4;) {
         const int busy = fw_poll();
         tick();
-        quiet = (busy || hw.busy || hw.dma_busy) ? 0 : quiet + 1;
+        quiet = (busy || hw.busy || hw.dma_busy || aud.events) ? 0 : quiet + 1;
         if (polls > (1L << 40))
             fail_hang("never idle");
     }
@@ -300,7 +404,41 @@ static uint64_t native_delay(int timer)
     return t->armed ? t->period : 0;
 }
 
-static int native_audio(int16_t *out, int frames) { return fw_audio_pull(out, frames); }
+// CD audio as ref_cd_audio pulls it, as cd_rtl.cpp takes it from the RTL:
+// each sample once the firmware has followed the ones before and the ring
+// has it; playing unless the output was stopped or ran past the end.
+static int native_audio(int16_t *out, int frames)
+{
+    int playing = aud.play;
+
+    for (int i = 0; i < frames; i++) {
+        for (long n = 0; aud.events || !aud_ready(); n++) {
+            if (n > 100000000)
+                fail_hang("no audio sample");
+            if (aud.events)
+                native_settle();
+            else
+                tick();
+        }
+        uint32_t v = 0;
+        if (aud.play) {
+            if (aud.wp != aud.rp)
+                v = aud.ring[aud.rp++ % AUD_RING];
+            else
+                playing = 0; // past the end
+            aud.count++;
+            if (aud.frame_sample++ == 0)
+                aud.events |= 1;
+            if (aud.frame_sample == 588)
+                aud.frame_sample = 0;
+        } else
+            playing = 0;
+        out[2 * i]     = (int16_t) (v & 0xffff);
+        out[2 * i + 1] = (int16_t) (v >> 16);
+    }
+    native_settle();
+    return playing;
+}
 
 const cd_dut_t cd_native_dut = {
     .name   = "native",

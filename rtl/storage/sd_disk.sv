@@ -50,7 +50,18 @@ module sd_disk #(
     output wire         cd_buf_we,
     output wire [31:0]  cd_buf_wdata,
     output logic        cd_mount,
-    output wire [31:0]  cd_sectors
+    output wire [31:0]  cd_sectors,
+    // The CD-ROM drive's audio output (cd_audio) reads slot 2 the same way,
+    // up to 32 sectors at a time. It takes every other turn at most: after
+    // an audio read, the drives that are waiting go first.
+    input  wire         audio_req,
+    input  wire [31:0]  audio_lba,
+    input  wire [5:0]   audio_count,
+    output logic        audio_accept, audio_done,
+    output logic [7:0]  audio_error,
+    output wire [11:0]  audio_buf_addr,
+    output wire         audio_buf_we,
+    output wire [31:0]  audio_buf_wdata
 );
     localparam logic [2:0] CONTROL = 0, LBA = 1, COUNT = 2, DATA = 3, LAST_LBA = 4, CLOCK_HZ = 5;
     localparam logic [2:0] READ_CARD = 1, READ_IMAGE = 2, MOUNT_IMAGE = 3, WRITE_IMAGE = 4;
@@ -70,12 +81,14 @@ module sd_disk #(
     // host_fdc or host_cd when a drive started it. bios_started marks a FETCH
     // or PROGRAM that has its transfer under way. fdc_turn gives the floppy
     // the next turn when it and the IDE drive both ask; cd_turn gives the
-    // CD-ROM drive the next turn after either of them.
-    logic host_busy, host_ide, host_fdc, host_cd, bios_started, ide_reject, fdc_reject, cd_reject;
-    logic ide_write_r, fdc_write_r, fdc_turn, cd_turn;
+    // CD-ROM drive the next turn after either of them; audio_turn gives the
+    // audio output the next turn after any drive.
+    logic host_busy, host_ide, host_fdc, host_cd, host_audio, bios_started, ide_reject, fdc_reject, cd_reject;
+    logic audio_reject;
+    logic ide_write_r, fdc_write_r, fdc_turn, cd_turn, audio_turn;
     logic [31:0] fdc_physical;
-    logic [31:0] ide_physical, cd_physical;
-    logic [5:0] ide_transfer_count, cd_transfer_count;
+    logic [31:0] ide_physical, cd_physical, audio_physical;
+    logic [5:0] ide_transfer_count, cd_transfer_count, audio_transfer_count;
     wire card_ready, host_done, card_buffer_we;
     wire [31:0] last_lba, sd_clock_hz, card_buffer_wdata;
     wire [7:0] host_error;
@@ -95,8 +108,11 @@ module sd_disk #(
     wire fdc_valid = fdc_lba < image_count[1];
     wire [32:0] cd_end = {1'b0, cd_lba} + 33'(cd_count);
     wire cd_valid = cd_count != 0 && cd_count <= 32 && cd_end <= {1'b0, image_count[2]};
+    wire [32:0] audio_end = {1'b0, audio_lba} + 33'(audio_count);
+    wire audio_valid = audio_count != 0 && audio_count <= 32 && audio_end <= {1'b0, image_count[2]};
     wire bios_want = (state == FETCH || state == PROGRAM) && !bios_started;
-    wire host_drive = host_ide || host_fdc || host_cd;
+    wire host_drive = host_ide || host_fdc || host_cd || host_audio;
+    wire drive_req = ide_req || fdc_req || cd_req;
     assign ide_sectors = image_count[0];
     assign ide_buf_addr = card_ptr;
     assign ide_buf_we = card_buffer_we && host_ide;
@@ -109,6 +125,9 @@ module sd_disk #(
     assign cd_buf_addr = card_ptr;
     assign cd_buf_we = card_buffer_we && host_cd;
     assign cd_buf_wdata = card_buffer_wdata;
+    assign audio_buf_addr = card_ptr;
+    assign audio_buf_we = card_buffer_we && host_audio;
+    assign audio_buf_wdata = card_buffer_wdata;
 
     (* ram_style = "block" *) logic [31:0] buffer [0:4095];
     logic [31:0] cpu_buffer_rdata, card_buffer_rdata;
@@ -130,9 +149,11 @@ module sd_disk #(
         .clk, .reset, .sd_clk, .sd_cmd, .sd_dat0, .ready(card_ready),
         .last_sector(last_lba), .clock_hz(sd_clock_hz),
         .start(host_start),
-        .write(host_ide ? ide_write_r : host_fdc ? fdc_write_r : !host_cd && state == PROGRAM),
-        .sector(host_ide ? ide_physical : host_fdc ? fdc_physical : host_cd ? cd_physical : physical_lba),
-        .count(host_ide ? ide_transfer_count : host_fdc ? 6'd1 : host_cd ? cd_transfer_count : transfer_count),
+        .write(host_ide ? ide_write_r : host_fdc ? fdc_write_r : !host_cd && !host_audio && state == PROGRAM),
+        .sector(host_ide ? ide_physical : host_fdc ? fdc_physical : host_cd ? cd_physical :
+                host_audio ? audio_physical : physical_lba),
+        .count(host_ide ? ide_transfer_count : host_fdc ? 6'd1 : host_cd ? cd_transfer_count :
+               host_audio ? audio_transfer_count : transfer_count),
         .done(host_done), .error(host_error), .buffer_addr(card_ptr), .buffer_we(card_buffer_we),
         .buffer_wdata(card_buffer_wdata),
         .buffer_rdata(host_ide ? ide_buf_rdata : host_fdc ? fdc_buf_rdata : card_buffer_rdata)
@@ -164,6 +185,8 @@ module sd_disk #(
         cd_accept <= 0;
         cd_done <= 0;
         cd_mount <= 0;
+        audio_accept <= 0;
+        audio_done <= 0;
         if (reset) begin
             host_busy <= 0;
             host_ide <= 0;
@@ -175,6 +198,9 @@ module sd_disk #(
             host_cd <= 0;
             cd_reject <= 0;
             cd_turn <= 0;
+            host_audio <= 0;
+            audio_reject <= 0;
+            audio_turn <= 0;
             state <= IDLE;
             lba <= 0;
             count <= 0;
@@ -217,18 +243,38 @@ module sd_disk #(
                 host_cd <= 0;
                 cd_done <= 1;
                 cd_error <= 8;
+            end else if (audio_reject) begin
+                audio_reject <= 0;
+                host_busy <= 0;
+                host_audio <= 0;
+                audio_done <= 1;
+                audio_error <= 8;
             end else if (!host_busy && card_ready && bios_want) begin
                 host_busy <= 1;
                 host_ide <= 0;
                 host_fdc <= 0;
                 host_cd <= 0;
+                host_audio <= 0;
                 bios_started <= 1;
                 host_start <= 1;
+            end else if (!host_busy && audio_req && (audio_turn || !drive_req)) begin
+                host_busy <= 1;
+                host_audio <= 1;
+                audio_accept <= 1;
+                audio_turn <= 0;
+                if (!card_ready || !audio_valid)
+                    audio_reject <= 1;
+                else begin
+                    audio_physical <= image_base[2] + audio_lba;
+                    audio_transfer_count <= audio_count;
+                    host_start <= 1;
+                end
             end else if (!host_busy && cd_req && (cd_turn || (!fdc_req && !ide_req))) begin
                 host_busy <= 1;
                 host_cd <= 1;
                 cd_accept <= 1;
                 cd_turn <= 0;
+                audio_turn <= 1;
                 if (!card_ready || !cd_valid)
                     cd_reject <= 1;
                 else begin
@@ -242,6 +288,7 @@ module sd_disk #(
                 fdc_accept <= 1;
                 fdc_turn <= 0;
                 cd_turn <= 1;
+                audio_turn <= 1;
                 if (!card_ready || !fdc_valid)
                     fdc_reject <= 1;
                 else begin
@@ -257,6 +304,7 @@ module sd_disk #(
                 ide_accept <= 1;
                 fdc_turn <= 1;
                 cd_turn <= 1;
+                audio_turn <= 1;
                 if (!card_ready || !ide_valid)
                     ide_reject <= 1;
                 else begin
@@ -285,6 +333,12 @@ module sd_disk #(
                 host_cd <= 0;
                 cd_done <= 1;
                 cd_error <= host_error;
+            end
+            if (host_done && host_audio) begin
+                host_busy <= 0;
+                host_audio <= 0;
+                audio_done <= 1;
+                audio_error <= host_error;
             end
             if (host_done && !host_drive) begin
                 host_busy <= 0;

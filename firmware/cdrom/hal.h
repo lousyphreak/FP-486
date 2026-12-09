@@ -1,6 +1,7 @@
 /* The CD-ROM drive's hardware as the firmware sees it (rtl/storage/
  * cdrom_drive.sv): registers, the 64 KiB data buffer the host reads and the
- * 32 KiB sector cache card reads land in.
+ * 32 KiB sector cache card reads land in. The audio output's registers
+ * (rtl/storage/cd_audio.sv) are at 80h-98h, see main.c.
  *
  * Built with CD_NATIVE, the same firmware runs on a host against a C model
  * of this hardware (rtl/storage/sim/cd_native.c), which supplies these.
@@ -44,8 +45,6 @@ extern uint8_t hal_cache[32768];
 #define CACHE    hal_cache
 #define BUF32(i) (*(uint32_t *) &hal_buf[(i)])
 #define CACHE32(i) (*(const uint32_t *) &hal_cache[(i)])
-/* Audio samples for the test bench's pull (see fw_audio_pull). */
-#define HAL_AUDIO_SAMPLES 1
 #else
 #define RD(o)    (*(volatile uint32_t *) (0x30000000u + (o)))
 #define WR(o, v) (*(volatile uint32_t *) (0x30000000u + (o)) = (v))
@@ -53,9 +52,6 @@ extern uint8_t hal_cache[32768];
 #define CACHE    ((const volatile uint8_t *) 0x20000000u)
 #define BUF32(i) (*(volatile uint32_t *) (0x10000000u + (i)))
 #define CACHE32(i) (*(const volatile uint32_t *) (0x20000000u + (i)))
-/* No audio output yet: the play position advances, no samples are made.
-   An output would set this and take them in hal_audio_push(). */
-#define HAL_AUDIO_SAMPLES 0
 #endif
 
 #endif

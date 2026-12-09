@@ -26,7 +26,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
 	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv storage/ide_busmaster.sv \
-	storage/cdrom_drive.sv debug/ram_counters.sv)
+	storage/cdrom_drive.sv storage/cd_audio.sv debug/ram_counters.sv)
 SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
 RTL += $(SC55_RTL)
 MT32_RTL := $(addprefix rtl/audio/mt32/,mt32.sv mcs96.sv mcs96_cpu.sv mcs96_io.sv la32_sound.sv la32.sv \
@@ -361,8 +361,9 @@ build/cd-tb/cd_fw_native: rtl/storage/sim/cd_gen.c rtl/storage/sim/cd_native.c r
 	$(CC) -std=gnu11 -O2 -g -Wall -Wno-unused-function -DCD_NATIVE -o $@ -Irtl/storage/sim -Ifirmware/cdrom \
 	    rtl/storage/sim/cd_gen.c rtl/storage/sim/cd_native.c $(CD_FW_SRC) $(CD_REF_DIR)/cd_86box.o
 
-# The same generator against the RTL: cdrom_drive running the firmware, with
-# card and memory models (cd_rtl.cpp). cd_gen.c's DUT is swapped at compile time.
+# The same generator against the RTL: cdrom_drive running the firmware, and its
+# audio output (cd_rtl_top.sv), with card and memory models (cd_rtl.cpp).
+# cd_gen.c's DUT is swapped at compile time.
 .PHONY: cd-test
 cd-test: build/cd-tb/Vcdrom_drive
 	build/cd-tb/Vcdrom_drive -s $(CD_SEED) -n $(CD_STEPS)
@@ -372,13 +373,14 @@ build/cd-tb/cd_gen_rtl.o: rtl/storage/sim/cd_gen.c rtl/storage/sim/cd_dut.h rtl/
 	mkdir -p $(@D)
 	$(CC) -std=gnu11 -O2 -g -Wall -Wno-unused-function -Dcd_native_dut=cd_rtl_dut -c -o $@ -Irtl/storage/sim $<
 
-build/cd-tb/Vcdrom_drive: rtl/storage/cdrom_drive.sv rtl/cpu/picorv32.v rtl/storage/sim/cd_rtl.cpp rtl/storage/sim/cd_rtl.h \
+build/cd-tb/Vcdrom_drive: rtl/storage/cdrom_drive.sv rtl/storage/cd_audio.sv rtl/storage/sim/cd_rtl_top.sv \
+	    rtl/cpu/picorv32.v rtl/storage/sim/cd_rtl.cpp rtl/storage/sim/cd_rtl.h \
 	    rtl/storage/sim/cd_dut.h build/cd-tb/cd_gen_rtl.o $(CD_REF_DIR)/cd_86box.o build/cdrom/cdrom_firmware.mem
-	+verilator --cc --exe --build -j 8 --top-module cdrom_drive --Mdir $(@D)/obj -Wno-fatal -Wno-lint -Wno-style \
+	+verilator --cc --exe --build -j 8 --top-module cd_rtl_top --Mdir $(@D)/obj -Wno-fatal -Wno-lint -Wno-style \
 	    -GFIRMWARE='"$(abspath build/cdrom/cdrom_firmware.mem)"' -CFLAGS "-O2 -I$(abspath rtl/storage/sim)" \
-	    rtl/storage/cdrom_drive.sv rtl/cpu/picorv32.v $(abspath rtl/storage/sim/cd_rtl.cpp) \
-	    $(abspath build/cd-tb/cd_gen_rtl.o $(CD_REF_DIR)/cd_86box.o)
-	cp $(@D)/obj/Vcdrom_drive $@
+	    rtl/storage/sim/cd_rtl_top.sv rtl/storage/cdrom_drive.sv rtl/storage/cd_audio.sv rtl/cpu/picorv32.v \
+	    $(abspath rtl/storage/sim/cd_rtl.cpp) $(abspath build/cd-tb/cd_gen_rtl.o $(CD_REF_DIR)/cd_86box.o)
+	cp $(@D)/obj/Vcd_rtl_top $@
 
 # sd_host and sd_link against a model of the card on the CMD and DAT0 lines.
 SD_HOST_TB_RTL := rtl/storage/sd_link.sv rtl/storage/sd_host.sv rtl/storage/sim/sd_host_tb.sv
