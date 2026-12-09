@@ -162,3 +162,95 @@ entry_timer_hook_extrastack:
         movl PUSHBREGS_size(%eax), %esp
         RESTOREBREGS_DSEAX
         ljmpw *%cs:Timer_Hook_Resume
+
+
+/****************************************************************
+ * VBE 2.0 protected mode interface (function 4F0Ah)
+ ****************************************************************/
+
+// A caller copies this table and runs the routines as 32-bit code from
+// any base, so they only use relative offsets. Only the QMTECH 486 packed
+// framebuffer modes are covered: its window A bank register, the display
+// start in bytes and the standard DAC.
+        DECLFUNC vbe_pm_table
+        .code32
+vbe_pm_table:
+        .word vbe_pm_set_window - vbe_pm_table
+        .word vbe_pm_set_start - vbe_pm_table
+        .word vbe_pm_set_palette - vbe_pm_table
+        .word vbe_pm_ports - vbe_pm_table
+
+        // BL = window (only A), DX = position in 64 KiB granules.
+vbe_pm_set_window:
+        testb %bl, %bl
+        jnz 1f
+        pushl %eax
+        pushl %edx
+        movzwl %dx, %eax
+        movw $0x550, %dx
+        outl %eax, %dx
+        popl %edx
+        popl %eax
+1:      ret
+
+        // BL = 00h or 80h (then wait for the start to take effect),
+        // CX:DX = display start in bytes / 4 (CX low word, DX high word).
+vbe_pm_set_start:
+        pushl %eax
+        pushl %edx
+        movzwl %cx, %eax
+        shll $16, %edx
+        orl %edx, %eax
+        shll $2, %eax
+        movw $0x54c, %dx
+        outl %eax, %dx
+        testb $0x80, %bl
+        jz 3f
+        // The FPGA takes the new start in the next blank.
+        movw $0x3da, %dx
+1:      inb %dx, %al
+        testb $8, %al
+        jnz 1b
+2:      inb %dx, %al
+        testb $8, %al
+        jz 2b
+3:      popl %edx
+        popl %eax
+        ret
+
+        // BL = 00h or 80h, CX = count, DX = first index, ES:EDI = entries
+        // of blue, green, red and a pad byte.
+vbe_pm_set_palette:
+        testb $0x7f, %bl
+        jnz 2f
+        pushl %eax
+        pushl %ecx
+        pushl %edx
+        pushl %edi
+        movzwl %cx, %ecx
+        jecxz 1f
+        movb %dl, %al
+        movw $0x3c8, %dx
+        outb %al, %dx
+        incw %dx
+3:      movb %es:2(%edi), %al
+        outb %al, %dx
+        movb %es:1(%edi), %al
+        outb %al, %dx
+        movb %es:(%edi), %al
+        outb %al, %dx
+        addl $4, %edi
+        loop 3b
+1:      popl %edi
+        popl %edx
+        popl %ecx
+        popl %eax
+2:      ret
+
+        // The I/O ports the routines use, then an empty memory list.
+vbe_pm_ports:
+        .word 0x3c8, 0x3c9, 0x3da, 0x54c, 0x550, 0xffff
+        .word 0xffff
+        .global vbe_pm_end
+vbe_pm_end:
+        .code16

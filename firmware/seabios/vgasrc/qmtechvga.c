@@ -62,12 +62,15 @@ qmtech_vga_find_mode(int mode)
     return stdvga_find_mode(mode);
 }
 
+// Only the VESA and OEM modes: the standard VGA modes stay out of the list,
+// as on other VESA BIOSes. Warcraft II copies the list into a fixed buffer
+// that a long list overruns.
 void
 qmtech_vga_list_modes(u16 seg, u16 *dest, u16 *last)
 {
     for (int i = 0; i < ARRAY_SIZE(modes) && dest < last; i++, dest++)
         SET_FARVAR(seg, *dest, GET_GLOBAL(modes[i].number));
-    stdvga_list_modes(seg, dest, last);
+    SET_FARVAR(seg, *dest, 0xffff);
 }
 
 int

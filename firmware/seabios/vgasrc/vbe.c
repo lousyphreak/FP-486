@@ -472,8 +472,20 @@ fail:
 static void
 vbe_104f0a(struct bregs *regs)
 {
-    debug_stub(regs);
-    regs->ax = 0x0100;
+    // The 32-bit window, display start and palette routines in vgaentry.S,
+    // which serve the QMTECH 486's packed modes. Games that see VBE 2.0
+    // bank switch through them from protected mode; Warcraft II quits
+    // without them.
+    if (!CONFIG_QMTECH_486 || regs->bl != 0x00) {
+        debug_stub(regs);
+        regs->ax = 0x0100;
+        return;
+    }
+    extern u8 vbe_pm_table[], vbe_pm_end[];
+    regs->es = get_global_seg();
+    regs->di = (u32)vbe_pm_table;
+    regs->cx = vbe_pm_end - vbe_pm_table;
+    regs->ax = 0x004f;
 }
 
 static void
