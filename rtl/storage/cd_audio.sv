@@ -154,12 +154,15 @@ module cd_audio #(
                       {1'b0, sd_buf_addr - 12'(skip)} < take;
     wire [RING_BITS-1:0] card_at = RING_BITS'(wp + (RING_BITS+1)'(sd_buf_addr - 12'(skip)));
     wire zero_write = zeros != 0 && room != 0;
+    // One write port, so the ring maps to block RAM: with the two writes
+    // apart, synthesis builds it from LUTs.
+    wire ring_we = card_write || zero_write;
+    wire [RING_BITS-1:0] ring_waddr = card_write ? card_at : wp[RING_BITS-1:0];
+    wire [31:0] ring_wdata = card_write ? sd_buf_wdata : 32'b0;
     logic [31:0] ring_q;
     always_ff @(posedge clk) begin
-        if (card_write)
-            ring[card_at] <= sd_buf_wdata;
-        else if (zero_write)
-            ring[wp[RING_BITS-1:0]] <= '0;
+        if (ring_we)
+            ring[ring_waddr] <= ring_wdata;
         ring_q <= ring[rp[RING_BITS-1:0]];
     end
 
