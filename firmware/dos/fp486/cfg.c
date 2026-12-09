@@ -6,6 +6,7 @@
 
 #include "card.h"
 #include "cfg.h"
+#include "fp486.h"
 
 #define MAX_LINES 128
 #define LINE_LEN 256
@@ -181,7 +182,7 @@ void cfg_print(void)
 {
     int i;
     if (!line_count)
-        printf("%s is empty or missing: the BIOS mounts HDD.IMG, FDD.IMG and CD.CUE or CD.ISO.\n", CFG_NAME);
+        out("%s is empty or missing: the BIOS mounts HDD.IMG, FDD.IMG and CD.CUE or CD.ISO.\n", CFG_NAME);
     for (i = 0; i < line_count; i++)
-        printf("%s\n", lines[i]);
+        out("%s\n", lines[i]);
 }

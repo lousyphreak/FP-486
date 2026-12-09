@@ -14,7 +14,6 @@ enum {
 };
 enum { OP_STATUS = 1, OP_CONNECT = 2, OP_DISCONNECT = 3, OP_SCAN = 4 };
 enum { R_OK = 0, R_UNAVAILABLE = 1, R_BAD = 2, R_FAILED = 3 };
-enum { W_OFF, W_JOINING, W_CONNECTED, W_NO_NETWORK, W_BAD_AUTH, W_FAILED, W_UNAVAILABLE };
 #define SCAN_ENTRY 36
 
 /* A reply: packet header (4 bytes), op, result, body. */
@@ -57,22 +56,29 @@ static u32 get32(const u8 *p)
     return p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
 }
 
-static void print_ssid(const u8 *ssid, unsigned length)
+/* An SSID as text: unprintable bytes as ?. */
+static void copy_ssid(char *out, const u8 *ssid, unsigned length)
 {
     unsigned i;
-    putchar('"');
+    if (length > 32)
+        length = 32;
     for (i = 0; i < length; ++i)
-        putchar(ssid[i] >= 0x20 && ssid[i] < 0x7f ? ssid[i] : '?');
-    putchar('"');
+        out[i] = ssid[i] >= 0x20 && ssid[i] < 0x7f ? (char)ssid[i] : '?';
+    out[length] = 0;
 }
 
-static const char *state_name(unsigned state)
+const char *wlan_state_name(unsigned state)
 {
     static const char *const names[] = {
         "off", "joining", "connected to", "network not found:", "wrong key for", "could not join",
         "no working radio"
     };
     return state < sizeof(names) / sizeof(names[0]) ? names[state] : "unknown state";
+}
+
+int wlan_present(void)
+{
+    return inp(WLAN_CONTROL) != 0xff;
 }
 
 /* The network card in PCI slot 3 (00:03.0), as configuration mechanism 1
@@ -91,73 +97,107 @@ static unsigned nic_base(unsigned *irq)
     return bar & 1 ? bar & 0xffe0 : 0;
 }
 
+int wlan_query(struct wlan_info *w, u32 ticks)
+{
+    static const u8 status[] = { OP_STATUS };
+    const u8 *p = reply + 6;
+    memset(w, 0, sizeof(*w));
+    w->nic_base = nic_base(&w->nic_irq);
+    if (wlan_command(status, sizeof(status), ticks) < 0 || reply_body < 57)
+        return -1;
+    w->state = p[0];
+    w->rssi = (signed char)p[1];
+    memcpy(w->mac, p + 2, 6);
+    if (p[0] != W_OFF && p[0] != W_UNAVAILABLE)
+        copy_ssid(w->ssid, p + 9, p[8]);
+    w->rx = get32(p + 41);
+    w->rx_dropped = get32(p + 45);
+    w->tx = get32(p + 49);
+    w->tx_failed = get32(p + 53);
+    return 0;
+}
+
 /* The status line(s): radio state, then with detail the card and counts. */
 static int show_status(int detail)
 {
-    static const u8 status[] = { OP_STATUS };
-    unsigned irq = 0, base = nic_base(&irq);
-    int result;
-    const u8 *p;
-    printf("WLAN       ");
-    result = wlan_command(status, sizeof(status), detail ? 36 : 9);
-    if (result < 0 || reply_body < 57) {
-        puts(inp(WLAN_CONTROL) & ST_ONLINE ? "no answer from the Pico" : "Pico link down");
+    struct wlan_info w;
+    out("WLAN       ");
+    if (wlan_query(&w, detail ? 36 : 9)) {
+        outs(inp(WLAN_CONTROL) & ST_ONLINE ? "no answer from the Pico" : "Pico link down");
         return 1;
     }
-    p = reply + 6;
-    printf("%s", state_name(p[0]));
-    if (p[8] && p[0] != W_OFF && p[0] != W_UNAVAILABLE) {
-        putchar(' ');
-        print_ssid(p + 9, p[8] > 32 ? 32 : p[8]);
-    }
-    if (p[0] == W_CONNECTED)
-        printf(", %d dBm", (signed char)p[1]);
-    putchar('\n');
+    out("%s", wlan_state_name(w.state));
+    if (w.ssid[0])
+        out(" \"%s\"", w.ssid);
+    if (w.state == W_CONNECTED)
+        out(", %d dBm", w.rssi);
+    outc('\n');
     if (!detail)
         return 0;
-    printf("           station address %02X:%02X:%02X:%02X:%02X:%02X\n", p[2], p[3], p[4], p[5], p[6], p[7]);
-    printf("           received %lu (%lu dropped), sent %lu (%lu failed)\n", (unsigned long)get32(p + 41),
-           (unsigned long)get32(p + 45), (unsigned long)get32(p + 49), (unsigned long)get32(p + 53));
-    if (base)
-        printf("Network    RTL8029 (NE2000) at %Xh, IRQ %u\n"
-               "           packet driver: NE2000 0x60 %u 0x%X\n", base, irq, irq, base);
+    out("           station address %02X:%02X:%02X:%02X:%02X:%02X\n", w.mac[0], w.mac[1], w.mac[2], w.mac[3],
+        w.mac[4], w.mac[5]);
+    out("           received %lu (%lu dropped), sent %lu (%lu failed)\n", (unsigned long)w.rx,
+        (unsigned long)w.rx_dropped, (unsigned long)w.tx, (unsigned long)w.tx_failed);
+    if (w.nic_base)
+        out("Network    RTL8029 (NE2000) at %Xh, IRQ %u\n"
+            "           packet driver: NE2000 0x60 %u 0x%X\n", w.nic_base, w.nic_irq, w.nic_irq, w.nic_base);
     else
-        puts("Network    no RTL8029 in PCI slot 3");
+        outs("Network    no RTL8029 in PCI slot 3");
     return 0;
 }
 
 void show_wlan(void)
 {
-    if (inp(WLAN_CONTROL) != 0xff)
+    if (wlan_present())
         show_status(0);
+}
+
+static int scan_error;
+
+int wlan_scan(struct wlan_network *networks, int max)
+{
+    static const u8 command[] = { OP_SCAN };
+    int i, j, count;
+    scan_error = wlan_command(command, sizeof(command), 182);
+    if (scan_error != R_OK)
+        return -1;
+    count = reply_body ? reply[6] : 0;
+    if ((unsigned)count * SCAN_ENTRY + 1 > reply_body)
+        count = (int)(reply_body - 1) / SCAN_ENTRY;
+    if (count > max)
+        count = max;
+    for (i = 0; i < count; ++i) {
+        const u8 *e = reply + 7 + i * SCAN_ENTRY;
+        struct wlan_network n;
+        n.rssi = (signed char)e[0];
+        n.channel = e[1];
+        n.security = e[2] & 4 ? "WPA2" : e[2] & 2 ? "WPA" : e[2] & 1 ? "WEP" : "open";
+        copy_ssid(n.ssid, e + 4, e[3]);
+        for (j = i; j > 0 && networks[j - 1].rssi < n.rssi; --j)
+            networks[j] = networks[j - 1];
+        networks[j] = n;
+    }
+    return count;
 }
 
 static int scan(void)
 {
-    static const u8 command[] = { OP_SCAN };
-    unsigned i, count;
-    int result;
-    puts("Scanning...");
-    result = wlan_command(command, sizeof(command), 182);
-    if (result != R_OK) {
-        printf("Scan %s.\n", result < 0 ? "got no answer" : results[result]);
+    static struct wlan_network networks[28];
+    int i, count;
+    outs("Scanning...");
+    count = wlan_scan(networks, 28);
+    if (count < 0) {
+        out("Scan %s.\n", scan_error < 0 ? "got no answer" : results[scan_error]);
         return 1;
     }
-    count = reply_body ? reply[6] : 0;
-    if (count * SCAN_ENTRY + 1 > reply_body)
-        count = (reply_body - 1) / SCAN_ENTRY;
     if (!count) {
-        puts("No networks found.");
+        outs("No networks found.");
         return 0;
     }
-    puts(" dBm  ch  security  network");
-    for (i = 0; i < count; ++i) {
-        const u8 *e = reply + 7 + i * SCAN_ENTRY;
-        printf("%4d  %2u  %-8s  ", (signed char)e[0], e[1],
-               e[2] & 4 ? "WPA2" : e[2] & 2 ? "WPA" : e[2] & 1 ? "WEP" : "open");
-        print_ssid(e + 4, e[3] > 32 ? 32 : e[3]);
-        putchar('\n');
-    }
+    outs(" dBm  ch  security  network");
+    for (i = 0; i < count; ++i)
+        out("%4d  %2u  %-8s  \"%s\"\n", networks[i].rssi, networks[i].channel, networks[i].security,
+            networks[i].ssid);
     return 0;
 }
 
@@ -173,7 +213,7 @@ static int save_network(const char *ssid, const char *key)
 {
     const char *error;
     if (!storable(ssid) || !storable(key)) {
-        puts("A name or key with ; or outer spaces cannot go into " CFG_NAME ": not saved.");
+        outs("A name or key with ; or outer spaces cannot go into " CFG_NAME ": not saved.");
         return 0;
     }
     if ((error = fs_open()) == NULL && (error = cfg_load()) == NULL) {
@@ -182,7 +222,7 @@ static int save_network(const char *ssid, const char *key)
         error = cfg_save();
     }
     if (error) {
-        printf("%s: %s\n", CFG_NAME, error);
+        out("%s: %s\n", CFG_NAME, error);
         return 1;
     }
     return 0;
@@ -195,11 +235,11 @@ static int join(const char *ssid, const char *key, int save)
     u32 start;
     int result;
     if (!ssid_length || ssid_length > 32) {
-        puts("The network name is 1 to 32 characters.");
+        outs("The network name is 1 to 32 characters.");
         return 2;
     }
     if (key_length && (key_length < 8 || key_length > 64)) {
-        puts("The key is 8 to 64 characters (none for an open network).");
+        outs("The key is 8 to 64 characters (none for an open network).");
         return 2;
     }
     if (save && save_network(ssid, key))
@@ -214,20 +254,20 @@ static int join(const char *ssid, const char *key, int save)
     result = wlan_command(command, n, 36);
     memset(command, 0, sizeof(command));
     if (result != R_OK) {
-        printf("Joining %s.\n", result < 0 ? "got no answer from the Pico" : results[result]);
+        out("Joining %s.\n", result < 0 ? "got no answer from the Pico" : results[result]);
         return 1;
     }
-    printf("Joining");
+    out("Joining");
     start = BIOS_TICKS;
     while (BIOS_TICKS - start < 364) {
         static const u8 status[] = { OP_STATUS };
         wait_ticks(9);
-        putchar('.');
+        outc('.');
         fflush(stdout);
         if (wlan_command(status, sizeof(status), 36) == R_OK && reply_body >= 57 && reply[6] != W_JOINING)
             break;
     }
-    putchar('\n');
+    outc('\n');
     return show_status(1);
 }
 
@@ -236,8 +276,8 @@ int cmd_wlan(int argc, char **argv)
     static const u8 off[] = { OP_DISCONNECT };
     int i, save = 1, args = 0;
     const char *ssid = NULL, *key = "";
-    if (inp(WLAN_CONTROL) == 0xff) {
-        puts("This board has no WLAN control channel.");
+    if (!wlan_present()) {
+        outs("This board has no WLAN control channel.");
         return 1;
     }
     for (i = 0; i < argc; ++i) {
@@ -246,7 +286,7 @@ int cmd_wlan(int argc, char **argv)
         if (!stricmp(argv[i], "/OFF") && argc == 1) {
             int result = wlan_command(off, sizeof(off), 36);
             if (result != R_OK) {
-                printf("Leaving %s.\n", result < 0 ? "got no answer from the Pico" : results[result]);
+                out("Leaving %s.\n", result < 0 ? "got no answer from the Pico" : results[result]);
                 return 1;
             }
             save_network(NULL, NULL);

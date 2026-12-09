@@ -9,7 +9,7 @@ work=$2
 rm -rf "$work" && mkdir -p "$work"
 work=$(cd "$work" && pwd)
 cc -std=c99 -D_DEFAULT_SOURCE -DFP486_HOST -O1 -g -Wall -Wno-format-truncation -I"$src" -I"$fatfs" \
-    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c \
+    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c "$src"/ui.c "$src"/setup.c "$src"/dosdir.c \
     "$here"/host.c "$fatfs"/ff.c "$fatfs"/ffunicode.c
 
 export FP486_CARD=$work/card.img FP486_STATE=$work/state FP486_CD_LOG=$work/cd.log MTOOLS_SKIP_CHECK=1
@@ -115,6 +115,42 @@ fp WLAN /OFF
 mcopy -o $img ::FP486.CFG "$work/cfg.txt"
 check '! grep -q WLAN "$work/cfg.txt"'
 fails_with WLAN a b c
+# The setup screen, driven by keys (see ui_key in ui.c); each run checks
+# what it changed through the commands' own effects.
+ui() { step "(setup) $1"; FP486_KEYS="$1" "$work/fp486" > "$work/ui.txt" 2>&1 || { echo "FAIL: setup exit"; fails=$((fails + 1)); }; cat "$work/ui.txt"; }
+# Drives: floppy from a subdirectory, by first letters in the picker; kept in FP486.CFG.
+ui "down enter t:G enter t:D enter snap esc"
+mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+expect 'FDD=GAMES.DISK1.IMG' "$work/cfg.txt"
+expect 'Drive A: GAMES.DISK1.IMG' "$work/ui.txt"
+# A fragmented image: the error comes up in a dialog.
+ui "down enter t:. enter t:F enter snap enter esc"
+expect 'not contiguous' "$work/ui.txt"
+# Boot first from the CD-ROM, chosen from a list.
+ui "tab enter down down enter esc"
+mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+expect 'BOOT=CD' "$work/cfg.txt"
+# Sound: the tab clicked with the mouse, the card type from a list.
+ui "c:34,0 snap enter up enter esc"
+expect 'Sound Blaster at 220h' "$work/ui.txt"
+fp SB
+check '[ "$(od -An -tu4 -j 52 -N 4 "$FP486_STATE" | tr -d " ")" = $((0x5176)) ]'
+# Network: scan, the strongest network, its key, joined and saved.
+ui "tab tab tab enter enter t:secret123 enter snap esc"
+expect 'connected to "Home"' "$work/ui.txt"
+mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+expect 'WLAN_SSID=Home' "$work/cfg.txt"
+expect 'WLAN_KEY=secret123' "$work/cfg.txt"
+# SD card: a new directory, selected once made, then deleted with Del and Yes.
+ui "stab f7 t:UITEST enter snap esc"
+check 'mdir $img -b ::UITEST >/dev/null 2>&1 || mdir $img ::/ | grep -q UITEST'
+check 'grep -q "^>|  *UITEST " "$work/ui.txt"'
+ui "stab t:U del t:y esc"
+check '! mdir $img ::/ | grep -q UITEST'
+# A floppy's menu offers drive A only, then the file actions.
+ui "stab t:B enter snap esc esc"
+expect 'Insert in floppy drive A' "$work/ui.txt"
+check '! grep -q "CD-ROM drive\|hard disk (next" "$work/ui.txt"'
 fp
 fp BOOT /R
 fails_with BOGUS

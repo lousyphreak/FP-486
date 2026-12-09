@@ -47,18 +47,18 @@ static int reset_dsp(void)
 static void show_blaster(unsigned config, int with_set)
 {
     unsigned type = config & 0xf, irq = config >> 4 & 0xf, dma = config >> 8 & 0xf, hdma = config >> 12 & 0xf;
-    printf("%s at 220h, IRQ %u, DMA %u", card_name(type), irq, dma);
+    out("%s at 220h, IRQ %u, DMA %u", card_name(type), irq, dma);
     if (type == 6)
-        printf(hdma == dma ? ", 16-bit samples over DMA %u" : ", high DMA %u", hdma);
-    printf("\n%sBLASTER=A220 I%u D%u", with_set ? "SET " : "           ", irq, dma);
+        out(hdma == dma ? ", 16-bit samples over DMA %u" : ", high DMA %u", hdma);
+    out("\n%sBLASTER=A220 I%u D%u", with_set ? "SET " : "           ", irq, dma);
     if (type == 6)
-        printf(" H%u", hdma);
-    printf(" P330 T%u\n", type);
+        out(" H%u", hdma);
+    out(" P330 T%u\n", type);
 }
 
 void show_sound(void)
 {
-    printf("Sound      ");
+    out("Sound      ");
     show_blaster(inpw(SB_CONFIG), 0);
 }
 
@@ -88,7 +88,7 @@ int cmd_sb(int argc, char **argv)
         outpw(SB_CONFIG, config);
         config = inpw(SB_CONFIG);
         if (!reset_dsp())
-            puts("The DSP did not answer its reset.");
+            outs("The DSP did not answer its reset.");
     }
     show_blaster(config, 1);
     return 0;
@@ -116,6 +116,21 @@ static unsigned synth_status(void)
     return in32(SYNTH_CONTROL) & 0x3ff;
 }
 
+int synth_present(void)
+{
+    return in32(SYNTH_ID) == ID_SYNTH;
+}
+
+unsigned synth_state(void)
+{
+    return synth_status();
+}
+
+const char *synth_model(unsigned state)
+{
+    return models[state >> 1 & 7];
+}
+
 static u32 synth_info(unsigned index)
 {
     out32(SYNTH_ADDRESS, INFO + 4 * index);
@@ -128,7 +143,7 @@ static int synth_stop(void)
     out32(SYNTH_CONTROL, synth_status() & 0x0e);
     while (synth_status() & (ST_RUNNING | ST_LOADING))
         if (++spins > 10000000) {
-            puts("The synth did not stop.");
+            outs("The synth did not stop.");
             return 0;
         }
     return 1;
@@ -140,7 +155,7 @@ void show_synth(void)
     if (in32(SYNTH_ID) != ID_SYNTH)
         return;
     s = synth_status();
-    printf("Synth      %s %s%s%s\n", models[s >> 1 & 7],
+    out("Synth      %s %s%s%s\n", models[s >> 1 & 7],
            s & ST_RUNNING ? "running" : s & ST_LOADING ? "starting" : "stopped",
            s & (ST_CPU_FAULT | ST_SUB_FAULT) ? ", fault (FP486 SYNTH /STATUS)" : "",
            s & ST_HEADER ? ", the image does not match the model" : "");
@@ -149,21 +164,21 @@ void show_synth(void)
 static void synth_details(void)
 {
     unsigned s = synth_status(), model = s >> 1 & 7;
-    printf("%s %s%s%s%s%s\n", models[model],
+    out("%s %s%s%s%s%s\n", models[model],
            s & ST_RUNNING ? "running" : s & ST_LOADING ? "starting" : "stopped",
            s & ST_CPU_FAULT ? ", CPU fault" : "", s & ST_SUB_FAULT ? ", sub-CPU fault" : "",
            s & ST_HEADER ? ", the image does not match the model" : "",
            s & ST_REFUSED ? ", a write was refused while running" : "");
     if ((s & ST_CPU_FAULT) && model < 4)
-        printf("H8 fault at %06X\n", synth_info(1));
+        out("H8 fault at %06X\n", synth_info(1));
     if (s & ST_SUB_FAULT)
-        printf("Sub-CPU fault at %04X\n", synth_info(2));
-    printf("ROM window at %08X, interface version %u\n", synth_info(0), synth_info(5));
+        out("Sub-CPU fault at %04X\n", synth_info(2));
+    out("ROM window at %08X, interface version %u\n", synth_info(0), synth_info(5));
     if (model < 4)
-        printf("%u skipped synthesis frames, ", synth_info(3));
+        out("%u skipped synthesis frames, ", synth_info(3));
     else
-        printf("%u partials started late, ", synth_info(6));
-    printf("%u MIDI bytes refused\n", synth_info(4));
+        out("%u partials started late, ", synth_info(6));
+    out("%u MIDI bytes refused\n", synth_info(4));
 }
 
 /* The image, from DOS or (SD:path) from the card. */
@@ -221,15 +236,15 @@ static int synth_upload(struct source *src, u8 *buffer, u8 *check, int verify)
     out32(SYNTH_ADDRESS, 0);
     for (offset = 0; offset < WINDOW; offset += CHUNK) {
         if (!source_read(src, offset, buffer, CHUNK)) {
-            puts("\nRead error.");
+            outs("\nRead error.");
             return 0;
         }
         out_block(SYNTH_DATA, buffer, CHUNK / 4);
-        printf("\rUploading %3u%%", offset * 100 / WINDOW);
+        out("\rUploading %3u%%", offset * 100 / WINDOW);
     }
-    printf("\rUploaded 4 MiB.    \n");
+    out("\rUploaded 4 MiB.    \n");
     if (synth_status() & ST_REFUSED) {
-        puts("The synth refused the upload.");
+        outs("The synth refused the upload.");
         return 0;
     }
     if (!verify)
@@ -237,17 +252,17 @@ static int synth_upload(struct source *src, u8 *buffer, u8 *check, int verify)
     out32(SYNTH_ADDRESS, 0);
     for (offset = 0; offset < WINDOW; offset += CHUNK) {
         if (!source_read(src, offset, buffer, CHUNK)) {
-            puts("\nRead error.");
+            outs("\nRead error.");
             return 0;
         }
         in_block(SYNTH_DATA, check, CHUNK / 4);
         if (memcmp(buffer, check, CHUNK)) {
-            printf("\nVerify failed near offset %06X.\n", offset);
+            out("\nVerify failed near offset %06X.\n", offset);
             return 0;
         }
-        printf("\rVerifying %3u%%", offset * 100 / WINDOW);
+        out("\rVerifying %3u%%", offset * 100 / WINDOW);
     }
-    printf("\rVerified.          \n");
+    out("\rVerified.          \n");
     return 1;
 }
 
@@ -261,7 +276,7 @@ int cmd_synth(int argc, char **argv)
     u8 header[16], *buffer, *check;
 
     if (in32(SYNTH_ID) != ID_SYNTH) {
-        puts("No FP-486 synth host found at 530h.");
+        outs("No FP-486 synth host found at 530h.");
         return 1;
     }
     for (i = 0; i < argc; ++i)
@@ -287,7 +302,7 @@ int cmd_synth(int argc, char **argv)
                    header[8] > 7 || header[8] == 3))
         error = "not an image written by tools/synth_pack.py";
     if (error) {
-        printf("%s: %s\n", name, error);
+        out("%s: %s\n", name, error);
         source_close(&src);
         return 1;
     }
@@ -312,14 +327,14 @@ int cmd_synth(int argc, char **argv)
     out32(SYNTH_CONTROL, ST_RUN | model << 1);
     for (spins = 0; !(synth_status() & ST_RUNNING); ++spins) {
         if (synth_status() & ST_HEADER) {
-            puts("The board refused the image: its header does not match the model.");
+            outs("The board refused the image: its header does not match the model.");
             return 1;
         }
         if (spins > 10000000) {
-            puts("The synth did not start.");
+            outs("The synth did not start.");
             return 1;
         }
     }
-    printf("%s running. MIDI goes to the MPU-401 at 330h or Sound Blaster MIDI.\n", models[model]);
+    out("%s running. MIDI goes to the MPU-401 at 330h or Sound Blaster MIDI.\n", models[model]);
     return 0;
 }

@@ -17,35 +17,6 @@
 
 /* ---- Helpers ------------------------------------------------------------ */
 
-void print_size(unsigned long long bytes)
-{
-    static const char *const units[] = { "KB", "MB", "GB", "TB" };
-    unsigned long long scaled = (bytes + 1023) >> 10;
-    int unit = 0;
-    if (scaled < 1024) {
-        printf("%u KB", (u32)scaled);
-        return;
-    }
-    scaled = bytes >> 10;
-    while (scaled >= 1024 * 1024 && unit < 3) {
-        scaled >>= 10;
-        unit++;
-    }
-    /* scaled is in units[unit]; show one more unit with two decimals. */
-    printf("%u.%02u %s", (u32)(scaled >> 10), (u32)((scaled & 1023) * 100 >> 10), units[unit + 1]);
-}
-
-static const char *extension(const char *path)
-{
-    const char *dot = NULL;
-    for (; *path; path++)
-        if (*path == '.')
-            dot = path;
-        else if (*path == '\\' || *path == '/')
-            dot = NULL;
-    return dot ? dot : "";
-}
-
 /* The floppy sizes the controller knows (rtl/io/fdc.sv), in sectors, and
    whether the BIOS (and so DOS) reads them. */
 static const struct { u32 sectors; int bios; const char *name; } floppies[] = {
@@ -67,9 +38,49 @@ static int floppy_index(u32 bytes)
     return -1;
 }
 
+void format_size(char *text, size_t size, unsigned long long bytes)
+{
+    static const char *const units[] = { "KB", "MB", "GB", "TB" };
+    unsigned long long scaled = (bytes + 1023) >> 10;
+    int unit = 0, f = bytes < 0x100000000ull ? floppy_index((u32)bytes) : -1;
+    /* A floppy the BIOS reads by its format's name: 1.44 MB, not 1.40. */
+    if (f >= 0 && floppies[f].bios) {
+        snprintf(text, size, "%s", floppies[f].name);
+        return;
+    }
+    if (scaled < 1024) {
+        snprintf(text, size, "%u KB", (u32)scaled);
+        return;
+    }
+    scaled = bytes >> 10;
+    while (scaled >= 1024 * 1024 && unit < 3) {
+        scaled >>= 10;
+        unit++;
+    }
+    /* scaled is in units[unit]; show one more unit with two decimals. */
+    snprintf(text, size, "%u.%02u %s", (u32)(scaled >> 10), (u32)((scaled & 1023) * 100 >> 10), units[unit + 1]);
+}
+
+void print_size(unsigned long long bytes)
+{
+    char text[24];
+    format_size(text, sizeof(text), bytes);
+    out("%s", text);
+}
+
+const char *extension(const char *path)
+{
+    const char *dot = NULL;
+    for (; *path; path++)
+        if (*path == '.')
+            dot = path;
+        else if (*path == '\\' || *path == '/')
+            dot = NULL;
+    return dot ? dot : "";
+}
+
 /* The image kind a file looks like. */
-enum { KIND_OTHER, KIND_FLOPPY, KIND_HDD, KIND_CD };
-static int image_kind(const char *name, u32 bytes)
+int image_kind(const char *name, u32 bytes)
 {
     const char *ext = extension(name);
     if (!stricmp(ext, ".CUE") || !stricmp(ext, ".ISO"))
@@ -86,7 +97,7 @@ static const char *need_fs(void)
 {
     const char *error = fs_open();
     if (error)
-        printf("SD card: %s\n", error);
+        out("SD card: %s\n", error);
     return error;
 }
 
@@ -157,15 +168,15 @@ void show_drives(void)
         struct slot s;
         const char *name;
         slot_query(i, &s);
-        printf("%s  ", labels[i]);
+        out("%s  ", labels[i]);
         if (!s.count) {
-            printf(i == SLOT_HDD ? "none\n" : "empty\n");
+            out(i == SLOT_HDD ? "none\n" : "empty\n");
             continue;
         }
         name = slot_name(i, &s);
-        printf("%s (", name ? name : "an image");
+        out("%s (", name ? name : "an image");
         print_size(s.count * 512ull);
-        printf(")%s%s\n", s.read_only ? ", read-only" : "", s.locked ? ", fixed until the next reboot" : "");
+        out(")%s%s\n", s.read_only ? ", read-only" : "", s.locked ? ", fixed until the next reboot" : "");
     }
 }
 
@@ -204,11 +215,11 @@ static const char *fdd_insert(const char *path, int read_only)
     if (!e.contiguous)
         return "the file is not contiguous (copy it to the card again with FP486 PUT)";
     if (!floppies[f].bios)
-        printf("Note: the BIOS reads only 720 KB, 1.44 MB and 2.88 MB disks; programs that drive the\n"
+        out("Note: the BIOS reads only 720 KB, 1.44 MB and 2.88 MB disks; programs that drive the\n"
                "controller themselves read this %s one.\n", floppies[f].name);
     if (slot_mount(SLOT_FDD, e.sector, e.bytes / 512, read_only))
         return "the mount failed";
-    printf("Drive A: %s (%s)%s\n", path, floppies[f].name, read_only ? ", read-only" : "");
+    out("Drive A: %s (%s)%s\n", path, floppies[f].name, read_only ? ", read-only" : "");
     return NULL;
 }
 
@@ -270,20 +281,20 @@ int cmd_fdd(int argc, char **argv)
     if (next) {
         const char *list = cfg_get("FDDLIST");
         if (!list || !list_next(list, SLOT_FDD, item, sizeof(item))) {
-            puts("FP486.CFG has no FDDLIST=a,b,... to step through.");
+            outs("FP486.CFG has no FDDLIST=a,b,... to step through.");
             return 1;
         }
         path = item;
     }
     if (eject) {
         slot_mount(SLOT_FDD, 0, 0, 0);
-        puts("Drive A is empty.");
+        outs("Drive A is empty.");
         if (save)
             cfg_set("FDD", "");
     } else if (path) {
         error = fdd_insert(path, read_only);
         if (error) {
-            printf("%s: %s\n", path, error);
+            out("%s: %s\n", path, error);
             return 1;
         }
         if (save)
@@ -293,13 +304,13 @@ int cmd_fdd(int argc, char **argv)
         const char *name;
         slot_query(SLOT_FDD, &s);
         name = slot_name(SLOT_FDD, &s);
-        printf("Drive A: %s%s\n", s.count ? (name ? name : "an image") : "empty", s.read_only ? ", read-only" : "");
+        out("Drive A: %s%s\n", s.count ? (name ? name : "an image") : "empty", s.read_only ? ", read-only" : "");
         if (cfg_get("FDDLIST"))
-            printf("FDDLIST=%s\n", cfg_get("FDDLIST"));
+            out("FDDLIST=%s\n", cfg_get("FDDLIST"));
         return 0;
     }
     if (save && (error = cfg_save()) != NULL) {
-        printf("%s: %s\n", CFG_NAME, error);
+        out("%s: %s\n", CFG_NAME, error);
         return 1;
     }
     return 0;
@@ -394,9 +405,9 @@ static const char *cd_insert(const char *path)
     cd_word(sub);
     out32(CD_CONFIG, CD_INSERT);
     cd_word((u32)sheet.leadout);
-    printf("CD-ROM: %s (%d track%s, ", path, sheet.tracks, sheet.tracks == 1 ? "" : "s");
+    out("CD-ROM: %s (%d track%s, ", path, sheet.tracks, sheet.tracks == 1 ? "" : "s");
     print_size((u32)sheet.leadout * 2048ull);
-    printf("%s)\n", sub ? ", subchannel" : "");
+    out("%s)\n", sub ? ", subchannel" : "");
     return NULL;
 }
 
@@ -410,8 +421,11 @@ static void cd_settle(void)
 {
     if (cd_no_wait)
         return;
-    puts("Waiting 8 seconds for DOS to notice the change (/NW skips this).");
+    /* The note goes once the wait is over. */
+    out("Waiting 8 seconds for DOS to notice the change (/NW skips this).");
+    fflush(stdout);
     wait_ticks(146);
+    out("\r%66s\r", "");
 }
 
 int cmd_cd(int argc, char **argv)
@@ -420,7 +434,7 @@ int cmd_cd(int argc, char **argv)
     int save = 0, eject = 0, next = 0, i;
     char item[128];
     if (in32(CD_CONFIG) != CD_MAGIC) {
-        puts("No FP-486 CD-ROM drive found.");
+        outs("No FP-486 CD-ROM drive found.");
         return 1;
     }
     for (i = 0; i < argc; i++)
@@ -441,7 +455,7 @@ int cmd_cd(int argc, char **argv)
     if (next) {
         const char *list = cfg_get("CDLIST");
         if (!list || !list_next(list, SLOT_CD, item, sizeof(item))) {
-            puts("FP486.CFG has no CDLIST=a,b,... to step through.");
+            outs("FP486.CFG has no CDLIST=a,b,... to step through.");
             return 1;
         }
         path = item;
@@ -451,13 +465,13 @@ int cmd_cd(int argc, char **argv)
         /* Slot 2 leaves the old disc's files, so they can be written. */
         slot_mount(SLOT_CD, 0, 0, 0);
         cd_settle();
-        puts("The CD-ROM drive is empty.");
+        outs("The CD-ROM drive is empty.");
         if (save)
             cfg_set("CD", "");
     } else if (path) {
         error = cd_insert(path);
         if (error) {
-            printf("%s: %s\n", path, error);
+            out("%s: %s\n", path, error);
             return 1;
         }
         cd_settle();
@@ -468,13 +482,13 @@ int cmd_cd(int argc, char **argv)
         const char *name;
         slot_query(SLOT_CD, &s);
         name = slot_name(SLOT_CD, &s);
-        printf("CD-ROM: %s\n", s.count ? (name ? name : "a disc") : "empty");
+        out("CD-ROM: %s\n", s.count ? (name ? name : "a disc") : "empty");
         if (cfg_get("CDLIST"))
-            printf("CDLIST=%s\n", cfg_get("CDLIST"));
+            out("CDLIST=%s\n", cfg_get("CDLIST"));
         return 0;
     }
     if (save && (error = cfg_save()) != NULL) {
-        printf("%s: %s\n", CFG_NAME, error);
+        out("%s: %s\n", CFG_NAME, error);
         return 1;
     }
     return 0;
@@ -490,7 +504,7 @@ int cmd_hdd(int argc, char **argv)
         return 1;
     if (argc != 1) {
         const char *hdd = cfg_get("HDD");
-        printf("Hard disk at the next boot: %s\n", !hdd ? "HDD.IMG" : *hdd ? hdd : "none");
+        out("Hard disk at the next boot: %s\n", !hdd ? "HDD.IMG" : *hdd ? hdd : "none");
         return argc ? usage_error(argv[1]) : 0;
     }
     if (!stricmp(argv[0], "/NONE"))
@@ -502,16 +516,16 @@ int cmd_hdd(int argc, char **argv)
         if (!error && (e.bytes % 512 || e.bytes < 1008u * 512))
             error = "too small for the IDE drive (at least one cylinder, 516,096 bytes)";
         if (error) {
-            printf("%s: %s\n", argv[0], error);
+            out("%s: %s\n", argv[0], error);
             return 1;
         }
         cfg_set("HDD", argv[0]);
     }
     if ((error = cfg_save()) != NULL) {
-        printf("%s: %s\n", CFG_NAME, error);
+        out("%s: %s\n", CFG_NAME, error);
         return 1;
     }
-    printf("The hard disk changes at the next boot (FP486 BOOT /R restarts now).\n");
+    out("The hard disk changes at the next boot (FP486 BOOT /R restarts now).\n");
     return 0;
 }
 
@@ -528,15 +542,21 @@ static int boot_code(const char *name)
 
 static const char *const boot_names[] = { "the hard disk", "the hard disk", "floppy drive A", "the CD-ROM" };
 
-void show_boot(void)
+int boot_first(void)
 {
     const char *boot = fs_open() || cfg_load() ? NULL : cfg_get("BOOT");
-    int code = boot ? boot_code(boot) : BOOT_DEFAULT;
+    int code = boot ? boot_code(boot) : BOOT_HDD;
+    return code < 0 ? BOOT_HDD : code;
+}
+
+void show_boot(void)
+{
+    int code = boot_first();
     u32 once = in32(SD_BOOT);
-    printf("Boot       %s first", boot_names[code < 0 ? 0 : code]);
+    out("Boot       %s first", boot_names[code]);
     if (once >= BOOT_HDD && once <= BOOT_CD)
-        printf(", next boot only: %s", boot_names[once]);
-    printf("\n");
+        out(", next boot only: %s", boot_names[once]);
+    out("\n");
 }
 
 /* Restart the PC: DOS's buffers and disk caches first. */
@@ -548,7 +568,7 @@ void reboot(void)
     r.h.ah = 0x0d;
     int386(0x21, &r, &r);
 #endif
-    puts("Restarting...");
+    outs("Restarting...");
     wait_ticks(9);
     outp(KBC_COMMAND, 0xfe);
     for (;;)
@@ -575,7 +595,7 @@ int cmd_boot(int argc, char **argv)
             return 1;
         cfg_set("BOOT", code == BOOT_HDD ? NULL : code == BOOT_FDD ? "FDD" : "CD");
         if ((error = cfg_save()) != NULL) {
-            printf("%s: %s\n", CFG_NAME, error);
+            out("%s: %s\n", CFG_NAME, error);
             return 1;
         }
     }
@@ -601,14 +621,14 @@ int cmd_dir(int argc, char **argv)
         return 1;
     r = f_opendir(&d, dir);
     if (r != FR_OK) {
-        printf("%s: %s\n", dir, fs_error(r));
+        out("%s: %s\n", dir, fs_error(r));
         return 1;
     }
     while (f_readdir(&d, &info) == FR_OK && info.fname[0]) {
         if (info.fattrib & (AM_HID | AM_SYS))
             continue;
         if (info.fattrib & AM_DIR) {
-            printf("  %-12s  <DIR>       %.50s\n", info.altname[0] ? info.altname : info.fname,
+            out("  %-12s  <DIR>       %.50s\n", info.altname[0] ? info.altname : info.fname,
                    info.altname[0] && strcmp(info.altname, info.fname) ? info.fname : "");
             dirs++;
         } else {
@@ -617,33 +637,33 @@ int cmd_dir(int argc, char **argv)
             const char *what = kind == KIND_FLOPPY ? "floppy" : kind == KIND_HDD ? "hard disk" :
                                kind == KIND_CD ? (stricmp(extension(info.fname), ".CUE") ? "CD image" : "cue sheet") : "";
             join(path, sizeof(path), dir, info.fname);
-            printf("  %-12s  %10u  %-9s", info.altname[0] ? info.altname : info.fname, (u32)info.fsize, what);
+            out("  %-12s  %10u  %-9s", info.altname[0] ? info.altname : info.fname, (u32)info.fsize, what);
             if (kind != KIND_OTHER && stricmp(extension(info.fname), ".CUE") && !file_extent(path, &e)) {
                 if (!e.contiguous)
-                    printf(" fragmented");
+                    out(" fragmented");
                 else if (extent_mounted(&e, &slot))
-                    printf(" %s", slot == SLOT_HDD ? "[IDE disk]" : slot == SLOT_FDD ? "[drive A]" : "[CD-ROM]");
+                    out(" %s", slot == SLOT_HDD ? "[IDE disk]" : slot == SLOT_FDD ? "[drive A]" : "[CD-ROM]");
             }
             /* The long name, cut to stay on an 80-column line. */
             if (info.altname[0] && strcmp(info.altname, info.fname)) {
                 size_t n = strlen(info.fname);
-                printf(n > 28 ? "  %.25s...\n" : "  %s\n", info.fname);
+                out(n > 28 ? "  %.25s...\n" : "  %s\n", info.fname);
             } else
-                printf("\n");
+                out("\n");
             files++;
         }
     }
     f_closedir(&d);
-    printf("%u file%s, %u director%s. ", files, files == 1 ? "" : "s", dirs, dirs == 1 ? "y" : "ies");
+    out("%u file%s, %u director%s. ", files, files == 1 ? "" : "s", dirs, dirs == 1 ? "y" : "ies");
     {
         DWORD free_clusters;
         FATFS *fs;
         if (f_getfree("", &free_clusters, &fs) == FR_OK) {
             print_size((unsigned long long)free_clusters * fs->csize * 512);
-            printf(" free");
+            out(" free");
         }
     }
-    printf("\n");
+    out("\n");
     return 0;
 }
 
@@ -682,7 +702,7 @@ int cmd_new(int argc, char **argv)
     u32 bytes;
     FRESULT r;
     if (argc != 2 || !parse_size(argv[1], &bytes)) {
-        puts("FP486 NEW path size   size: 360K, 720K, 1.2M, 1.44M, 2.88M, or e.g. 500M, 2G");
+        outs("FP486 NEW path size   size: 360K, 720K, 1.2M, 1.44M, 2.88M, or e.g. 500M, 2G");
         return 1;
     }
     /* Hard disk images in whole 16-head, 63-sector cylinders. */
@@ -704,15 +724,15 @@ int cmd_new(int argc, char **argv)
             r = f_close(&f);
     }
     if (r != FR_OK) {
-        printf("%s: %s\n", argv[0], r == FR_DENIED ? "no contiguous free space of that size" : fs_error(r));
+        out("%s: %s\n", argv[0], r == FR_DENIED ? "no contiguous free space of that size" : fs_error(r));
         return 1;
     }
-    printf("%s: ", argv[0]);
+    out("%s: ", argv[0]);
     print_size(bytes);
     if (floppy_index(bytes) >= 0)
-        printf(" floppy image. Insert it with FP486 FDD %s, then FORMAT A:.\n", argv[0]);
+        out(" floppy image. Insert it with FP486 FDD %s, then FORMAT A:.\n", argv[0]);
     else
-        printf(" hard disk image (%u cylinders). Use it with FP486 HDD %s, then FDISK and FORMAT.\n",
+        out(" hard disk image (%u cylinders). Use it with FP486 HDD %s, then FDISK and FORMAT.\n",
                bytes / (1008 * 512), argv[0]);
     return 0;
 }
@@ -723,7 +743,7 @@ static int not_mounted(const char *path)
     struct extent e;
     int slot;
     if (!file_extent(path, &e) && extent_mounted(&e, &slot)) {
-        printf("%s is in %s; %s first.\n", path,
+        out("%s is in %s; %s first.\n", path,
                slot == SLOT_HDD ? "the hard disk" : slot == SLOT_FDD ? "drive A" : "the CD-ROM drive",
                slot == SLOT_HDD ? "choose another hard disk and reboot" : "eject it");
         return 0;
@@ -740,7 +760,7 @@ int cmd_del(int argc, char **argv)
         return 1;
     r = f_unlink(argv[0]);
     if (r != FR_OK) {
-        printf("%s: %s\n", argv[0], r == FR_DENIED ? "a directory that is not empty, or read-only" : fs_error(r));
+        out("%s: %s\n", argv[0], r == FR_DENIED ? "a directory that is not empty, or read-only" : fs_error(r));
         return 1;
     }
     return 0;
@@ -758,7 +778,7 @@ int cmd_ren(int argc, char **argv)
         return 1;
     r = f_rename(argv[0], argv[1]);
     if (r != FR_OK) {
-        printf("%s: %s\n", argv[0], fs_error(r));
+        out("%s: %s\n", argv[0], fs_error(r));
         return 1;
     }
     for (i = 0; i < 3; i++) {
@@ -769,7 +789,7 @@ int cmd_ren(int argc, char **argv)
         }
     }
     if (updated && (error = cfg_save()) != NULL) {
-        printf("%s: %s\n", CFG_NAME, error);
+        out("%s: %s\n", CFG_NAME, error);
         return 1;
     }
     return 0;
@@ -784,7 +804,7 @@ int cmd_md(int argc, char **argv)
         return 1;
     r = f_mkdir(argv[0]);
     if (r != FR_OK) {
-        printf("%s: %s\n", argv[0], fs_error(r));
+        out("%s: %s\n", argv[0], fs_error(r));
         return 1;
     }
     return 0;
@@ -826,7 +846,7 @@ int cmd_put(int argc, char **argv)
     }
     in = fopen(argv[0], "rb");
     if (!in) {
-        printf("Cannot open %s\n", argv[0]);
+        out("Cannot open %s\n", argv[0]);
         return 1;
     }
     fseek(in, 0, SEEK_END);
@@ -846,7 +866,7 @@ int cmd_put(int argc, char **argv)
         }
         r = f_write(&f, buffer, n, &put);
         done += n;
-        printf("\r%s: %3u%%", target, (u32)((unsigned long long)done * 100 / (u32)size));
+        out("\r%s: %3u%%", target, (u32)((unsigned long long)done * 100 / (u32)size));
     }
     fclose(in);
     free(buffer);
@@ -857,13 +877,13 @@ int cmd_put(int argc, char **argv)
         f_unlink(target);
     }
     if (r != FR_OK) {
-        printf("\r%s: %s\n", target, r == FR_INT_ERR ? "DOS read error" :
+        out("\r%s: %s\n", target, r == FR_INT_ERR ? "DOS read error" :
                r == FR_DENIED ? "no contiguous free space of that size" : fs_error(r));
         return 1;
     }
-    printf("\r%s: ", target);
+    out("\r%s: ", target);
     print_size((u32)size);
-    printf(" copied.\n");
+    out(" copied.\n");
     return 0;
 }
 
@@ -871,7 +891,7 @@ int cmd_put(int argc, char **argv)
 int cmd_get(int argc, char **argv)
 {
     static FIL f;
-    FILE *out;
+    FILE *dst;
     u8 *buffer;
     u32 size, done = 0;
     FRESULT r;
@@ -887,39 +907,39 @@ int cmd_get(int argc, char **argv)
         return 1;
     r = f_open(&f, argv[0], FA_READ);
     if (r != FR_OK) {
-        printf("%s: %s\n", argv[0], fs_error(r));
+        out("%s: %s\n", argv[0], fs_error(r));
         return 1;
     }
     size = (u32)f_size(&f);
-    out = fopen(target, "wb");
+    dst = fopen(target, "wb");
     buffer = malloc(COPY_CHUNK);
-    if (!out || !buffer) {
-        printf("Cannot create %s\n", target);
+    if (!dst || !buffer) {
+        out("Cannot create %s\n", target);
         f_close(&f);
         free(buffer);
-        if (out)
-            fclose(out);
+        if (dst)
+            fclose(dst);
         return 1;
     }
     while (r == FR_OK && done < size) {
         UINT got;
         r = f_read(&f, buffer, COPY_CHUNK, &got);
-        if (r == FR_OK && fwrite(buffer, 1, got, out) != got)
+        if (r == FR_OK && fwrite(buffer, 1, got, dst) != got)
             r = FR_INT_ERR;
         done += got;
         if (!got)
             break;
-        printf("\r%s: %3u%%", target, (u32)((unsigned long long)done * 100 / size));
+        out("\r%s: %3u%%", target, (u32)((unsigned long long)done * 100 / size));
     }
     f_close(&f);
     free(buffer);
-    if (fclose(out) || r != FR_OK) {
-        printf("\r%s: %s\n", target, r == FR_OK || r == FR_INT_ERR ? "DOS write error (disk full?)" : fs_error(r));
+    if (fclose(dst) || r != FR_OK) {
+        out("\r%s: %s\n", target, r == FR_OK || r == FR_INT_ERR ? "DOS write error (disk full?)" : fs_error(r));
         return 1;
     }
-    printf("\r%s: ", target);
+    out("\r%s: ", target);
     print_size(size);
-    printf(" copied.\n");
+    out(" copied.\n");
     return 0;
 }
 
@@ -945,7 +965,7 @@ int cmd_cfg(int argc, char **argv)
         cfg_set(key, eq[1] ? eq + 1 : NULL);
     }
     if ((error = cfg_save()) != NULL) {
-        printf("%s: %s\n", CFG_NAME, error);
+        out("%s: %s\n", CFG_NAME, error);
         return 1;
     }
     cfg_print();

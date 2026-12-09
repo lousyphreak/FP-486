@@ -2,7 +2,8 @@
  * hardware directly, and the SD card's own FAT32 volume through the SD
  * engine as the BIOS does: DOS sees the card only through the drives.
  *
- *   FP486                      the board's state
+ *   FP486                      the setup screen (the state when not on a console)
+ *   FP486 INFO                 the board's state
  *   FP486 DIR [dir]            files on the card, images marked
  *   FP486 FDD [path] [/RO] [/S] | /E | /NEXT    drive A's floppy
  *   FP486 CD [path] [/S] [/NW] | /E | /NEXT     the CD-ROM's disc
@@ -20,16 +21,24 @@
  * Built with Open Watcom as a 32-bit DOS/32A program.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifdef FP486_HOST
+#include <unistd.h>
+#else
+#include <io.h>
+#endif
 
 #include "cfg.h"
 #include "fp486.h"
+#include "ui.h"
 
 static const struct command {
     const char *name;
     int (*run)(int argc, char **argv);
     const char *help;
 } commands[] = {
+    { "INFO", cmd_info, "INFO                       the board's state, as text" },
     { "DIR", cmd_dir, "DIR [dir]                  files on the SD card; images are marked" },
     { "FDD", cmd_fdd, "FDD [path] [/RO] [/S]      insert a floppy into drive A (/S: also at boot)\n"
                       "FDD /E [/S] | FDD /NEXT    eject it, or step through FDDLIST" },
@@ -58,31 +67,31 @@ static const struct command *current;
 static void help(void)
 {
     int i;
-    puts("FP486 [command]: the FP-486 board. Without a command, its state.\n");
+    outs("FP486 [command]: the FP-486 board. Without a command, the setup screen.\n");
     for (i = 0; i < COMMANDS; i++) {
         const char *h = commands[i].help, *nl;
         while ((nl = strchr(h, '\n')) != NULL) {
-            printf("  %.*s\n", (int)(nl - h), h);
+            out("  %.*s\n", (int)(nl - h), h);
             h = nl + 1;
         }
-        printf("  %s\n", h);
+        out("  %s\n", h);
     }
-    puts("\nPaths on the card use \\ or /, 8.3 or long names. Images must be contiguous;\n"
+    outs("\nPaths on the card use \\ or /, 8.3 or long names. Images must be contiguous;\n"
          "PUT and NEW make them so. Settings saved with /S, HDD and BOOT go to FP486.CFG\n"
          "in the card's root, which the BIOS reads at power-on.");
 }
 
 int usage_error(const char *arg)
 {
-    printf("Not understood: %s\n", arg);
+    out("Not understood: %s\n", arg);
     if (current) {
         const char *h = current->help, *nl;
-        printf("Usage:\n");
+        out("Usage:\n");
         while ((nl = strchr(h, '\n')) != NULL) {
-            printf("  FP486 %.*s\n", (int)(nl - h), h);
+            out("  FP486 %.*s\n", (int)(nl - h), h);
             h = nl + 1;
         }
-        printf("  FP486 %s\n", h);
+        out("  FP486 %s\n", h);
     }
     return 2;
 }
@@ -90,18 +99,18 @@ int usage_error(const char *arg)
 static void show_card(void)
 {
     u32 sectors = card_sectors(), hz = card_clock_hz();
-    printf("SD card    ");
+    out("SD card    ");
     if (!card_ready()) {
-        puts("not ready");
+        outs("not ready");
         return;
     }
     print_size(sectors * 512ull);
-    printf(", %u.%u MHz", hz / 1000000, hz / 100000 % 10);
+    out(", %u.%u MHz", hz / 1000000, hz / 100000 % 10);
     if (fs_open())
-        printf(", no FAT32 volume");
+        out(", no FAT32 volume");
     else if (cfg_load())
-        printf(", %s unreadable", CFG_NAME);
-    printf("\n");
+        out(", %s unreadable", CFG_NAME);
+    out("\n");
 }
 
 static void show_pico(void)
@@ -109,17 +118,17 @@ static void show_pico(void)
     u32 s = inp(PICO_STATUS);
     if (s == 0xff)
         return;
-    printf("Pico link  %s, HDMI %s, RTC %s\n", s & 1 ? "up" : "down", s & 2 ? "connected" : "unplugged",
+    out("Pico link  %s, HDMI %s, RTC %s\n", s & 1 ? "up" : "down", s & 2 ? "connected" : "unplugged",
            s & 0x10 ? (s & 0x20 ? "write error" : "set") : "not set");
 }
 
-static void overview(void)
+void overview(void)
 {
     if (in32(SD_CONTROL) == 0xffffffffu && inpw(SB_CONFIG) == 0xffff) {
-        puts("No FP-486 board found.");
+        outs("No FP-486 board found.");
         return;
     }
-    puts("FP-486");
+    outs("FP-486");
     show_card();
     if (card_ready())
         show_drives();
@@ -128,15 +137,41 @@ static void overview(void)
     show_synth();
     show_pico();
     show_wlan();
-    puts("\nFP486 /? lists the commands.");
+    outs("\nFP486 /? lists the commands.");
+}
+
+int cmd_info(int argc, char **argv)
+{
+    if (argc)
+        return usage_error(argv[0]);
+    overview();
+    return 0;
+}
+
+/* The setup screen needs the console: on a redirected output (or, on
+   Linux, without FP486_KEYS) FP486 prints the state instead. */
+static int on_console(void)
+{
+#ifdef FP486_HOST
+    return getenv("FP486_KEYS") != NULL;
+#else
+    return isatty(1) && isatty(0);
+#endif
 }
 
 int main(int argc, char **argv)
 {
     int i;
     if (argc < 2) {
-        overview();
-        return 0;
+        if (in32(SD_CONTROL) == 0xffffffffu && inpw(SB_CONFIG) == 0xffff) {
+            outs("No FP-486 board found.");
+            return 1;
+        }
+        if (!on_console()) {
+            overview();
+            return 0;
+        }
+        return ui_setup();
     }
     if (!strcmp(argv[1], "/?") || !stricmp(argv[1], "HELP") || !stricmp(argv[1], "/H")) {
         help();
@@ -151,7 +186,7 @@ int main(int argc, char **argv)
             }
             return commands[i].run(argc - 2, argv + 2);
         }
-    printf("Unknown command %s.\n", argv[1]);
+    out("Unknown command %s.\n", argv[1]);
     help();
     return 2;
 }
