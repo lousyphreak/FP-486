@@ -13,8 +13,9 @@
 // FLAGS, REM, CATALOG, PERFORMER, TITLE, SONGWRITER, ISRC, CDTEXTFILE.
 // Rejected: other file types and track modes, POSTGAP, PAUSE/ZERO, multiple
 // sessions.
-// Frames, bytes and sectors need 32 bits: a 16-bit includer (the DOS tool
-// firmware/dos/cdswap.c) defines CUE_U32 and CUE_S32 as long types.
+// Frames, bytes and sectors need 32 bits: a 16-bit includer defines
+// CUE_U32 and CUE_S32 as long types. FP486.EXE (firmware/dos/fp486) uses it
+// as a 32-bit program.
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #ifndef __QMTECH_CUE_H
 #define __QMTECH_CUE_H
@@ -310,6 +311,37 @@ cue_layout(struct cue_sheet *cs)
     }
     cs->leadout = (CUE_S32)pos - 150;
     return 0;
+}
+
+// The card sectors the disc's files take: the SD engine's slot 2 covers just
+// these, so that the board's DOS tool can write the rest of the card. Each
+// file's sector (and *sub, a .SUB file's, 0 for none) becomes relative to
+// *base, which the drive reads from. A subchannel sector of 0 would read as
+// none, so a .SUB file never starts at *base.
+static inline void
+cue_extent(struct cue_sheet *cs, CUE_U32 *sub, CUE_U32 sub_bytes, CUE_U32 *base, CUE_U32 *count)
+{
+    CUE_U32 lo = 0xffffffffUL, hi = 0;
+    for (int i = 0; i < cs->files; i++) {
+        CUE_U32 start = cs->file[i].sector, end = start + (cs->file[i].bytes + 511) / 512;
+        if (start < lo)
+            lo = start;
+        if (end > hi)
+            hi = end;
+    }
+    if (*sub) {
+        CUE_U32 end = *sub + (sub_bytes + 511) / 512;
+        if (*sub <= lo)
+            lo = *sub - 1;
+        if (end > hi)
+            hi = end;
+    }
+    for (int i = 0; i < cs->files; i++)
+        cs->file[i].sector -= lo;
+    if (*sub)
+        *sub -= lo;
+    *base = lo;
+    *count = hi - lo;
 }
 
 #endif

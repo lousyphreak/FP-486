@@ -1,7 +1,7 @@
 // FAT32 discovery and BIOS disk I/O for the QMTECH Wishbone SD controller.
 // HDD.IMG is mounted here and served by the board's IDE drive (see ata.c);
 // FDD.IMG is served by the board's floppy controller (see floppy.c); CD.CUE
-// or CD.IMG is the disc in the board's CD-ROM drive.
+// or CD.ISO is the disc in the board's CD-ROM drive.
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "block.h" // DISK_SECTOR_SIZE
@@ -15,8 +15,8 @@
 
 enum {
     SD_CONTROL = 0x500, SD_LBA = 0x504, SD_COUNT = 0x508,
-    SD_DATA = 0x50c, SD_LAST = 0x510,
-    SD_READ_CARD = 1, SD_READ_IMAGE = 2, SD_MOUNT_IMAGE = 3, SD_WRITE_IMAGE = 4,
+    SD_DATA = 0x50c, SD_LAST = 0x510, SD_BOOT = 0x518,
+    SD_READ_CARD = 1, SD_READ_IMAGE = 2, SD_MOUNT_IMAGE = 3, SD_WRITE_IMAGE = 4, SD_LOCK_SLOT = 7,
     SD_FLOPPY = 8, SD_CDROM = 16,
     SD_READY = 1, SD_BUSY = 2, SD_READ_DATA = 4, SD_WRITE_DATA = 8,
     SD_MOUNTED = 16, SD_ERROR = 0xff00,
@@ -135,6 +135,15 @@ qmtech_upper(char c)
     return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
 }
 
+// Whether two names are the same, either case.
+static int
+qmtech_same(const char *a, const char *b)
+{
+    for (; *a && qmtech_upper(*a) == qmtech_upper(*b); a++, b++)
+        ;
+    return qmtech_upper(*a) == qmtech_upper(*b);
+}
+
 // The 11-byte directory form of an 8.3 name; 0 if the name is not one.
 static int
 qmtech_short_name(const char *name, u8 *out)
@@ -155,10 +164,10 @@ qmtech_short_name(const char *name, u8 *out)
     return n != 0;
 }
 
-// Find a file in the root directory by its 8.3 name or its long name
-// (ASCII, either case).
+// Find a file (attr 0) or a directory (attr 0x10) in a directory by its
+// 8.3 name or its long name (ASCII, either case).
 static const char *
-qmtech_find_file(struct qmtech_fat *fat, u32 root, const char *name,
+qmtech_find_file(struct qmtech_fat *fat, u32 root, const char *name, int attr,
                  u32 *first, u32 *bytes)
 {
     u8 short_name[11];
@@ -206,7 +215,7 @@ qmtech_find_file(struct qmtech_fat *fat, u32 root, const char *name,
                     continue;
                 }
                 int match = 0;
-                if (!(entry[11] & 0x18)) {
+                if ((entry[11] & 0x18) == attr) {
                     u8 sum = 0;
                     for (int k = 0; k < 11; k++)
                         sum = ((sum & 1) << 7) + (sum >> 1) + entry[k];
@@ -233,6 +242,28 @@ qmtech_find_file(struct qmtech_fat *fat, u32 root, const char *name,
             return "not found";
     }
     return "Invalid FAT32 directory chain";
+}
+
+// Find a file by its path from the root, \ or / separated; *dir is the
+// directory it is in.
+static const char *
+qmtech_find_path(struct qmtech_fat *fat, u32 root, const char *path,
+                 u32 *first, u32 *bytes, u32 *dir)
+{
+    char part[CUE_NAME_LEN];
+    for (;;) {
+        int n = 0;
+        for (; *path && *path != '\\' && *path != '/'; path++)
+            if (n < sizeof(part) - 1)
+                part[n++] = *path;
+        part[n] = 0;
+        const char *error = qmtech_find_file(fat, root, part, *path ? 0x10 : 0, first, bytes);
+        if (error || !*path++) {
+            *dir = root;
+            return error;
+        }
+        root = *first;
+    }
 }
 
 // Check that a file's clusters are contiguous; *sector is where it starts on
@@ -272,7 +303,7 @@ qmtech_check_file(struct qmtech_fat *fat, u32 first, u32 bytes, u32 *sector)
     return NULL;
 }
 
-int QmtechFloppyType;
+int QmtechFloppyType, QmtechBootFirst;
 
 // The CMOS drive type for a floppy image: 720 KB, 1.44 MB or 2.88 MB 3.5".
 static int
@@ -286,8 +317,8 @@ static const char *
 qmtech_mount_image(struct qmtech_fat *fat, u32 root, const char *name,
                    u32 slot, u32 *sectors)
 {
-    u32 first, bytes, start;
-    const char *error = qmtech_find_file(fat, root, name, &first, &bytes);
+    u32 first, bytes, start, dir;
+    const char *error = qmtech_find_path(fat, root, name, &first, &bytes, &dir);
     if (error)
         return error;
     if (bytes % DISK_SECTOR_SIZE)
@@ -331,17 +362,35 @@ qmtech_cd_word(u32 value)
     outl(value, CD_DATA);
 }
 
-// Lay out the disc of CD.CUE (or of CD.IMG, an ISO image as a one-track
-// sheet), find its files and give the CD-ROM drive the track list. The drive
-// reads the whole card (slot 2), each file from the card sector it starts at.
+// Lay out the disc of CD.CUE (or of CD.ISO, an ISO image as a one-track
+// sheet), find its files and give the CD-ROM drive the track list. Slot 2
+// covers the disc's files (cue_extent), and the drive reads each file from
+// its sector there.
 static const char *
-qmtech_cd_load(struct qmtech_fat *fat, u32 root, struct cue_sheet *cs, u32 *sub, const char **disc)
+qmtech_cd_load(struct qmtech_fat *fat, u32 root, struct cue_sheet *cs, u32 *sub, u32 *sub_bytes,
+               const char **disc)
 {
-    u32 first, bytes, sector;
-    const char *error;
+    u32 first, bytes, sector, dir;
+    const char *error, *path = *disc, *leaf, *dot = NULL;
     *sub = 0;
-    if (!qmtech_find_file(fat, root, "CD.CUE", &first, &bytes)) {
-        *disc = "CD.CUE";
+    *sub_bytes = 0;
+    // The disc FP486.CFG names, else CD.CUE or CD.ISO in the root: a cue
+    // sheet (.CUE) or an ISO image (any other name).
+    if (!path)
+        path = !qmtech_find_file(fat, root, "CD.CUE", 0, &first, &bytes) ? "CD.CUE" : "CD.ISO";
+    error = qmtech_find_path(fat, root, path, &first, &bytes, &dir);
+    if (error) {
+        if (!*disc)
+            return NULL;
+        return error;
+    }
+    *disc = path;
+    for (leaf = path; *path; path++)
+        if (*path == '\\' || *path == '/')
+            leaf = path + 1;
+        else if (*path == '.')
+            dot = path;
+    if (dot > leaf && qmtech_same(dot, ".CUE")) {
         if (bytes > CD_MAX_CUE)
             return "cue sheet too large";
         error = qmtech_check_file(fat, first, bytes, &sector);
@@ -354,21 +403,17 @@ qmtech_cd_load(struct qmtech_fat *fat, u32 root, struct cue_sheet *cs, u32 *sub,
         if (!error)
             error = cue_parse(cs, (const char *)text, bytes);
         free(text);
-        if (error)
-            return error;
-    } else if (!qmtech_find_file(fat, root, "CD.IMG", &first, &bytes)) {
-        *disc = "CD.IMG";
-        static const char iso[] = "FILE CD.IMG BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n";
-        error = cue_parse(cs, iso, sizeof(iso) - 1);
-        if (error)
-            return error;
     } else {
-        *disc = NULL;
-        return NULL;
+        char iso[CUE_NAME_LEN + 64];
+        snprintf(iso, sizeof(iso), "FILE \"%s\" BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n", leaf);
+        error = cue_parse(cs, iso, strlen(iso));
     }
+    if (error)
+        return error;
+    // The disc's files, in the sheet's directory.
     for (int i = 0; i < cs->files; i++) {
         struct cue_file *f = &cs->file[i];
-        error = qmtech_find_file(fat, root, f->name, &first, &f->bytes);
+        error = qmtech_find_file(fat, dir, f->name, 0, &first, &f->bytes);
         if (!error)
             error = qmtech_check_file(fat, first, f->bytes, &f->sector);
         if (error) {
@@ -390,33 +435,39 @@ qmtech_cd_load(struct qmtech_fat *fat, u32 root, struct cue_sheet *cs, u32 *sub,
                 dot = c;
         if (dot && dot - name + 5 <= CUE_NAME_LEN) {
             strtcpy(dot, ".SUB", 5);
-            if (!qmtech_find_file(fat, root, name, &first, &bytes)
-                && !qmtech_check_file(fat, first, bytes, &sector))
+            if (!qmtech_find_file(fat, dir, name, 0, &first, &bytes)
+                && !qmtech_check_file(fat, first, bytes, &sector)) {
                 *sub = sector;
+                *sub_bytes = bytes;
+            }
         }
     }
     return NULL;
 }
 
 static void
-qmtech_cd_setup(struct qmtech_fat *fat, u32 root)
+qmtech_cd_setup(struct qmtech_fat *fat, u32 root, const char *path)
 {
     if (inl(CD_CONFIG) != CD_MAGIC)
         return;
     outl(CD_BEGIN, CD_CONFIG);
+    if (path && !*path)
+        return;
     struct cue_sheet *cs = malloc_tmp(sizeof(*cs));
     if (!cs) {
         printf("CD-ROM: out of memory\n");
         return;
     }
-    u32 sub;
-    const char *disc;
-    const char *error = qmtech_cd_load(fat, root, cs, &sub, &disc);
+    u32 sub, sub_bytes, base, count;
+    const char *disc = path;
+    const char *error = qmtech_cd_load(fat, root, cs, &sub, &sub_bytes, &disc);
+    if (!error && disc)
+        cue_extent(cs, &sub, sub_bytes, &base, &count);
     if (error)
         printf("%s: %s\n", disc, error);
     else if (!disc)
-        printf("CD-ROM: no CD.CUE or CD.IMG\n");
-    else if (!(qmtech_sd_request(SD_MOUNT_IMAGE | SD_CDROM, 0, inl(SD_LAST) + 1) & SD_MOUNTED))
+        printf("CD-ROM: no CD.CUE or CD.ISO\n");
+    else if (!(qmtech_sd_request(SD_MOUNT_IMAGE | SD_CDROM, base, count) & SD_MOUNTED))
         printf("CD-ROM: card mount failed\n");
     else {
         for (int t = 0; t < cs->tracks; t++) {
@@ -442,11 +493,12 @@ qmtech_cd_setup(struct qmtech_fat *fat, u32 root)
 }
 
 static void
-qmtech_register_image(struct qmtech_fat *fat, u32 root, const char *name,
-                      const char *label, u32 slot)
+qmtech_register_image(struct qmtech_fat *fat, u32 root, const char *label, u32 slot)
 {
     u32 sectors;
-    const char *error = qmtech_mount_image(fat, root, name, slot, &sectors);
+    if (!*label)
+        return;
+    const char *error = qmtech_mount_image(fat, root, label, slot, &sectors);
     if (error) {
         printf("%s: %s\n", label, error);
         return;
@@ -460,6 +512,56 @@ qmtech_register_image(struct qmtech_fat *fat, u32 root, const char *name,
     } else {
         printf("Mounted %s (%u sectors) as the IDE primary master\n", label, sectors);
     }
+}
+
+// FP486.CFG in the card's root: lines of KEY=VALUE, ; starts a comment.
+// HDD, FDD and CD name the images by their paths (an empty value: no image)
+// and BOOT (HDD, FDD or CD) the device to boot first. Other keys are the DOS
+// tool's. Each value found replaces cfg[] (HDD, FDD, CD, BOOT) with a pointer
+// into the returned text, which the caller frees.
+static char *
+qmtech_cfg_trim(char *s, char *end)
+{
+    while (s < end && (*s == ' ' || *s == '\t'))
+        s++;
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
+        end--;
+    *end = 0;
+    return s;
+}
+
+static char *
+qmtech_cfg_load(struct qmtech_fat *fat, u32 root, char **cfg)
+{
+    static const char *const keys[] = { "HDD", "FDD", "CD", "BOOT" };
+    u32 first, bytes, sector, dir;
+    if (qmtech_find_path(fat, root, "FP486.CFG", &first, &bytes, &dir))
+        return NULL;
+    char *text = bytes <= 4096 ? malloc_tmp(bytes + 1) : NULL;
+    if (!text || qmtech_check_file(fat, first, bytes, &sector)
+        || qmtech_read_file(fat, sector, bytes, (u8 *)text)) {
+        printf("FP486.CFG: not read\n");
+        free(text);
+        return NULL;
+    }
+    text[bytes] = 0;
+    for (char *line = text; *line;) {
+        char *eol = line, *end = line, *eq = NULL;
+        while (*eol && *eol != '\n')
+            eol++;
+        char *next = *eol ? eol + 1 : eol;
+        for (; end < eol && *end != ';'; end++)
+            if (*end == '=' && !eq)
+                eq = end;
+        if (eq) {
+            char *key = qmtech_cfg_trim(line, eq), *value = qmtech_cfg_trim(eq + 1, end);
+            for (int i = 0; i < 4; i++)
+                if (qmtech_same(key, keys[i]))
+                    cfg[i] = value;
+        }
+        line = next;
+    }
+    return text;
 }
 
 void
@@ -477,8 +579,23 @@ qmtech_sd_setup(void)
         printf("%s\n", error);
         return;
     }
-    qmtech_register_image(&fat, root, "HDD.IMG", "HDD.IMG", 0);
-    qmtech_register_image(&fat, root, "FDD.IMG", "FDD.IMG", SD_FLOPPY);
-    qmtech_cd_setup(&fat, root);
+    char *cfg[4] = { "HDD.IMG", "FDD.IMG", NULL, NULL };
+    char *text = qmtech_cfg_load(&fat, root, cfg);
+    qmtech_register_image(&fat, root, cfg[0], 0);
+    // The hard disk stays until the next reset: programs may change the
+    // floppy and the CD, not the disk the system runs from.
+    qmtech_sd_request(SD_LOCK_SLOT, 0, 0);
+    qmtech_register_image(&fat, root, cfg[1], SD_FLOPPY);
+    qmtech_cd_setup(&fat, root, cfg[2]);
+    // The one-shot boot word wins over BOOT=, once.
+    static const char *const boot[] = { "HDD", "FDD", "CD" };
+    u32 once = inl(SD_BOOT);
+    outl(0, SD_BOOT);
+    for (int i = 0; i < 3 && cfg[3]; i++)
+        if (qmtech_same(cfg[3], boot[i]))
+            QmtechBootFirst = i + 1;
+    if (once >= QMTECH_BOOT_HDD && once <= QMTECH_BOOT_CD)
+        QmtechBootFirst = once;
+    free(text);
 }
 

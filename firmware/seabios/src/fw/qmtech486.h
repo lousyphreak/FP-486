@@ -15,10 +15,14 @@ void qmtech_memory_setup(void);
 void qmtech_uart_setup(void);
 void qmtech_pci_setup(void);
 
-// qmtech_sd_setup mounts HDD.IMG for the IDE drive and FDD.IMG for the
-// floppy controller, and sets QmtechFloppyType to the CMOS type of FDD.IMG
-// (0 when none is mounted) for floppy_setup.
-extern int QmtechFloppyType;
+// qmtech_sd_setup mounts the images FP486.CFG on the SD card names (HDD.IMG,
+// FDD.IMG and CD.CUE or CD.ISO without one) for the IDE drive, the floppy
+// controller and the CD-ROM drive. It sets QmtechFloppyType to the CMOS type
+// of the floppy image (0 when none is mounted) for floppy_setup, and
+// QmtechBootFirst to the device FP486.CFG's BOOT= or the one-shot boot word
+// (SD engine register 518h) puts first: 0 or QMTECH_BOOT_HDD the hard disk.
+enum { QMTECH_BOOT_HDD = 1, QMTECH_BOOT_FDD = 2, QMTECH_BOOT_CD = 3 };
+extern int QmtechFloppyType, QmtechBootFirst;
 void qmtech_sd_setup(void);
 
 #endif

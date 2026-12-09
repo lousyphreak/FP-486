@@ -376,8 +376,8 @@ disk_1315(struct bregs *regs, struct drive_s *drive_fl)
 {
     disk_ret(regs, DISK_RET_SUCCESS);
     if (regs->dl < EXTSTART_HD || regs->dl >= EXTSTART_CD) {
-        // Floppy or cdrom
-        regs->ah = 1;
+        // Floppy or cdrom; the FP-486's floppy drive has a change line.
+        regs->ah = CONFIG_QMTECH_486 && GET_FLATPTR(drive_fl->type) == DTYPE_FLOPPY ? 2 : 1;
         return;
     }
     // Hard drive
@@ -399,6 +399,10 @@ disk_1316(struct bregs *regs, struct drive_s *drive_fl)
     if (regs->dl >= EXTSTART_HD) {
         // Hard drive
         disk_ret(regs, DISK_RET_EPARAM);
+        return;
+    }
+    if (CONFIG_QMTECH_486 && GET_FLATPTR(drive_fl->type) == DTYPE_FLOPPY && !floppy_media_changed()) {
+        disk_ret(regs, DISK_RET_SUCCESS);
         return;
     }
     disk_ret(regs, DISK_RET_ECHANGED);

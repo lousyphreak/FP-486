@@ -141,6 +141,8 @@ addFloppy(int floppyid, int ftype)
     char *desc = znprintf(MAXDESCSIZE, "Floppy [drive %c]", 'A' + floppyid);
     struct pci_device *pci = pci_find_class(PCI_CLASS_BRIDGE_ISA); /* isa-to-pci bridge */
     int prio = bootprio_find_fdc_device(pci, PORT_FD_BASE, floppyid);
+    if (CONFIG_QMTECH_486 && QmtechBootFirst == QMTECH_BOOT_FDD)
+        prio = 99;
     boot_add_floppy(drive, desc, prio);
 }
 
@@ -157,8 +159,9 @@ floppy_setup(void)
     dprintf(3, "init floppy drives\n");
 
     if (CONFIG_QMTECH_486) {
-        if (QmtechFloppyType)
-            addFloppy(0, QmtechFloppyType);
+        // Drive A is there without a disk too (a 1.44 MB drive then), so
+        // that DOS knows it and a disk can be inserted later.
+        addFloppy(0, QmtechFloppyType ? QmtechFloppyType : 4);
     } else if (CONFIG_QEMU) {
         u8 type = rtc_read(CMOS_FLOPPY_DRIVE_TYPE);
         if (type & 0xf0)
@@ -490,12 +493,24 @@ floppy_media_sense(struct drive_s *drive_gf)
     return DISK_RET_SUCCESS;
 }
 
+// FP-486: the disk change line, DIR bit 7. The board's controller sets it
+// whenever the SD engine mounts or ejects drive A's image (FP486 FDD) and a
+// seek to another track clears it once a medium is in, as on a real drive.
+int
+floppy_media_changed(void)
+{
+    return CONFIG_QMTECH_486 && (inb(PORT_FD_DIR) & 0x80);
+}
+
 // Prepare a floppy for a data transfer.
 static int
 floppy_prep(struct drive_s *drive_gf, u8 cylinder)
 {
     u8 floppyid = GET_GLOBALFLAT(drive_gf->cntl_id);
-    if (!(GET_BDA(floppy_recalibration_status) & (1<<floppyid)) ||
+    // A changed medium may differ in size: sense it again.
+    int changed = floppy_media_changed();
+    if (changed ||
+        !(GET_BDA(floppy_recalibration_status) & (1<<floppyid)) ||
         !(GET_BDA(floppy_media_state[floppyid]) & FMS_MEDIA_DRIVE_ESTABLISHED)) {
         // Recalibrate drive.
         int ret = floppy_drive_recal(floppyid);
@@ -512,6 +527,15 @@ floppy_prep(struct drive_s *drive_gf, u8 cylinder)
         ret = floppy_drive_specify();
         if (ret)
             return ret;
+
+        // Step off track 0 to clear the change line.
+        if (changed) {
+            u8 param[2] = { floppyid, 1 };
+            ret = floppy_drive_pio(floppyid, FC_SEEK, param);
+            if (ret)
+                return ret;
+            SET_BDA(floppy_track[floppyid], 1);
+        }
     }
 
     // Seek to cylinder if needed.
