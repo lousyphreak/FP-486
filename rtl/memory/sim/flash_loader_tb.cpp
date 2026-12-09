@@ -1,7 +1,7 @@
-// Checks the reset-time copy of the BIOS and VGA BIOS images into DDR3
-// through the RAM arbiter and cache, against an in-order controller model.
-// Run from a scratch directory: it writes bios.mem and vga.mem there.
-#include "Vrom_shadow_tb.h"
+// Checks the reset-time load of the BIOS, the VGA BIOS and other pieces from
+// the configuration flash into DDR3 through the RAM arbiter and cache,
+// against a SPI flash model and an in-order controller model.
+#include "Vflash_loader_tb.h"
 #include <algorithm>
 #include <cinttypes>
 #include <cstdint>
@@ -18,19 +18,80 @@ static int errors = 0;
 static uint64_t now = 0;
 #define CHECK(c, ...) do { if (!(c)) { if (errors++ < 20) { std::printf("FAIL line %d at %" PRIu64 ": ", __LINE__, now); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
 
-static std::vector<uint32_t> bios(16384), vga(16384);
-static void write_image(const char *name, std::vector<uint32_t> &words)
+static std::vector<uint32_t> bios(16384), vga(16384), extra(3);
+static constexpr uint32_t BASE = 0xc00000, MAGIC = 0x4d525046, EXTRA_AT = 0x200000;
+
+static Vflash_loader_tb *t;
+
+// The flash: 16 MiB, erased, with the pieces from BASE on.
+static std::vector<uint8_t> flash(1u << 24, 0xff);
+static void put32(uint32_t &at, uint32_t value)
 {
-    std::ofstream out(name);
+    for (int b = 0; b < 4; ++b) flash[at++] = uint8_t(value >> (8 * b));
+}
+static void piece(uint32_t &at, uint32_t ram, std::vector<uint32_t> &words)
+{
+    put32(at, MAGIC);
+    put32(at, ram);
+    put32(at, uint32_t(words.size() * 4));
     for (auto &w : words) {
         w = uint32_t(rng());
-        char line[16];
-        std::snprintf(line, sizeof line, "%08x\n", w);
-        out << line;
+        put32(at, w);
     }
 }
 
-static Vrom_shadow_tb *t;
+// A Fast Read (0Bh) flash in SPI mode 0, checking the bus rules it relies on.
+static struct {
+    bool cs_n = true, sck = false, mosi = false, miso = true;
+    int bits = 0;               // bits taken since CS# fell
+    uint32_t command = 0, address = 0;
+    uint8_t out = 0;
+    int out_bits = 0;
+    uint64_t sck_changed = 0;
+    uint64_t reads = 0;
+} spi;
+
+static void flash_edge()
+{
+    const bool cs_n = t->flash_cs_n, sck = t->flash_sck, mosi = t->flash_mosi;
+    if (sck != spi.sck) {
+        CHECK(now - spi.sck_changed >= 2, "SCK half period of %" PRIu64 " clocks", now - spi.sck_changed);
+        spi.sck_changed = now;
+    }
+    if (spi.cs_n && !cs_n) {
+        CHECK(!sck, "CS# fell with SCK high");
+        spi.bits = 0;
+        spi.command = 0;
+        spi.address = 0;
+        spi.out_bits = 0;
+        ++spi.reads;
+    }
+    if (!cs_n && sck && !spi.sck) {
+        CHECK(mosi == spi.mosi, "MOSI changed with the rising edge");
+        if (spi.bits < 40) {
+            if (spi.bits < 8) spi.command = spi.command << 1 | mosi;
+            else if (spi.bits < 32) spi.address = spi.address << 1 | mosi;
+            ++spi.bits;
+            if (spi.bits == 8) CHECK(spi.command == 0x0b, "flash command %02x", spi.command);
+            if (spi.bits == 32) CHECK(spi.address == BASE, "flash read at %06x", spi.address);
+        }
+    }
+    if (!cs_n && !sck && spi.sck && spi.bits == 40) {
+        // Data goes out on the falling edges from the last dummy bit's on.
+        if (spi.out_bits == 0) {
+            spi.out = flash[spi.address++ & 0xffffff];
+            spi.out_bits = 8;
+        }
+        spi.miso = spi.out >> 7 & 1;
+        spi.out <<= 1;
+        --spi.out_bits;
+    }
+    if (cs_n) spi.miso = true;
+    spi.cs_n = cs_n;
+    spi.sck = sck;
+    spi.mosi = mosi;
+    t->flash_miso = spi.miso;
+}
 static std::unordered_map<uint32_t, uint8_t> ddr;
 static uint8_t peek(uint32_t a)
 {
@@ -69,6 +130,7 @@ static Cpu clock_edge()
     t->clk = 1;
     t->eval();
     ++now;
+    flash_edge();
     return cpu;
 }
 
@@ -76,7 +138,7 @@ static uint64_t wait_copy()
 {
     const uint64_t begin = now;
     for (int n = 0; t->busy; ++n) {
-        if (n > 2000000) { CHECK(false, "copy did not finish"); std::exit(1); }
+        if (n > 10000000) { CHECK(false, "load did not finish"); std::exit(1); }
         CHECK(clock_edge().stall, "CPU port open during the copy");
     }
     return now - begin;
@@ -151,19 +213,33 @@ static void check_ddr(const char *when)
             bad += peek(0xf0000 + 4 * i + b) != uint8_t(bios[i] >> (8 * b));
             bad += peek(0xc0000 + 4 * i + b) != uint8_t(vga[i] >> (8 * b));
         }
+    for (uint32_t i = 0; i < extra.size(); ++i)
+        for (int b = 0; b < 4; ++b)
+            bad += peek(EXTRA_AT + 4 * i + b) != uint8_t(extra[i] >> (8 * b));
     CHECK(bad == 0, "%s: %d DDR3 bytes differ from the images", when, bad);
 }
 
 int main()
 {
-    write_image("bios.mem", bios);
-    write_image("vga.mem", vga);
-    t = new Vrom_shadow_tb;
+    // The pieces, an empty one among them; the erased flash ends the list.
+    uint32_t at = BASE;
+    std::vector<uint32_t> none;
+    piece(at, 0xf0000, bios);
+    piece(at, 0x100000, none);
+    piece(at, 0xc0000, vga);
+    piece(at, EXTRA_AT, extra);
+    t = new Vflash_loader_tb;
     t->reset = 1;
     t->start = 0;
+    t->flash_ready = 0;
+    t->flash_miso = 1;
     for (int n = 0; n < 4; ++n) clock_edge();
     t->reset = 0;
-    CHECK(t->busy, "no copy after power-on reset");
+    CHECK(t->busy, "no load after power-on reset");
+    // Nothing moves until configuration has let go of the flash.
+    for (int n = 0; n < 1000; ++n) clock_edge();
+    CHECK(spi.sck_changed == 0 && spi.reads == 0, "flash used before it was ready");
+    t->flash_ready = 1;
     const uint64_t first = wait_copy();
     check_ddr("power-on copy");
     check_images("after power-on copy");
@@ -207,7 +283,18 @@ int main()
     wait_copy();
     check_ddr("restarted copy");
 
-    std::printf("copy took %" PRIu64 " clocks after power-on and %" PRIu64 " after a reset\n", first, second);
+    // Erased flash: the load ends at the first header and leaves RAM alone.
+    std::fill(flash.begin() + BASE, flash.begin() + at, 0xff);
+    t->start = 1;
+    clock_edge();
+    t->start = 0;
+    const uint64_t empty = wait_copy();
+    CHECK(empty < 1000, "an empty flash took %" PRIu64 " clocks", empty);
+    CHECK(t->flash_cs_n, "CS# low after the load");
+    check_images("after an empty load");
+
+    std::printf("load took %" PRIu64 " clocks after power-on, %" PRIu64 " after a reset, %" PRIu64 " when empty\n",
+                first, second, empty);
     t->final();
     delete t;
     std::printf("%s: %d errors\n", errors ? "FAILED" : "PASSED", errors);

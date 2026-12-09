@@ -1,7 +1,9 @@
-// ROM shadow copy through the RAM arbiter and cache, for rom_shadow_tb.cpp.
-module rom_shadow_tb (
+// The flash load through the RAM arbiter and cache, for flash_loader_tb.cpp.
+module flash_loader_tb (
     input  wire         clk, reset, start,
     output wire         busy,
+    input  wire         flash_ready, flash_miso,
+    output wire         flash_cs_n, flash_sck, flash_mosi,
     input  wire         cpu_cyc, cpu_stb, cpu_we,
     input  wire [31:2]  cpu_addr,
     input  wire [3:0]   cpu_sel,
@@ -27,9 +29,9 @@ module rom_shadow_tb (
     wire copy_stb, copy_stall, copy_ack;
     wire [27:2] copy_addr;
     wire [31:0] copy_wdata;
-    rom_shadow #(.BIOS_FILE("bios.mem"), .VGA_FILE("vga.mem")) shadow (
-        .clk, .reset, .start, .busy, .stb(copy_stb), .addr(copy_addr), .wdata(copy_wdata),
-        .stall(copy_stall), .ack(copy_ack)
+    flash_loader loader (
+        .clk, .reset, .start, .flash_ready, .busy, .stb(copy_stb), .addr(copy_addr), .wdata(copy_wdata),
+        .stall(copy_stall), .ack(copy_ack), .flash_cs_n, .flash_sck, .flash_mosi, .flash_miso
     );
     wire ram_cyc, ram_stb, ram_we, ram_lock, ram_addr_stable, ram_stall, ram_ack;
     wire [27:2] ram_addr;

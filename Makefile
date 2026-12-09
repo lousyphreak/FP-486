@@ -19,7 +19,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_
 	board/pico_link_phy.sv board/pico_frame_io.sv board/pico_peripherals.sv \
 	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv bus/dma_line_mux.sv bus/pci_config.sv \
 	cpu/cpu486_wishbone.sv cpu/picorv32.v \
-	memory/rom_shadow.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
+	memory/flash_loader.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv io/media_keys.sv \
 	io/i8042.sv io/ps2_host.sv io/uart16550.sv io/uart16550_line.sv \
 	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv io/fdc.sv io/rtl8029.sv \
@@ -38,14 +38,17 @@ RTL += $(wildcard rtl/video/hdmi/*.sv) rtl/video/vga_types.sv \
 DDR3_RTL := $(addprefix $(UBERDDR3_DIR)/rtl/,ddr3_top.v ddr3_controller.v ddr3_phy.v)
 SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
-BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
+# The firmware area of the configuration flash: the pieces flash_loader.sv
+# loads into RAM at every full reset (tools/flash_image.py).
+FIRMWARE_IMAGE := build/bios/firmware.bin
+FIRMWARE_OFFSET := 0xc00000
 
-.PHONY: all bios bitstream pico dos fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
-.PHONY: pico-link program flash
+.PHONY: all bios bitstream pico dos fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: pico-link program flash flash-firmware
 
 all: bios
 
-bios: $(BOOT_MEM)
+bios: $(FIRMWARE_IMAGE)
 
 bitstream: $(BITSTREAM)
 
@@ -570,17 +573,16 @@ build/synth-host-tb/Vsynth_host_tb: $(SYNTH_HOST_TB_RTL) rtl/audio/sim/synth_hos
 	+verilator --cc --exe --build -j 24 -O3 --top-module synth_host_tb --Mdir $(@D) \
 	    -CFLAGS "-O2 -I$(abspath rtl/audio/sc55/sim)" $(SYNTH_HOST_TB_RTL) $(abspath rtl/audio/sim/synth_host_tb.cpp)
 
-SHADOW_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/ddr_write_buffer.sv rtl/memory/ram_cache.sv \
-	rtl/bus/wb_ram_arbiter.sv rtl/memory/rom_shadow.sv rtl/memory/sim/rom_shadow_tb.sv
+LOADER_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/ddr_write_buffer.sv rtl/memory/ram_cache.sv \
+	rtl/bus/wb_ram_arbiter.sv rtl/memory/flash_loader.sv rtl/memory/sim/flash_loader_tb.sv
 
-# The testbench writes random BIOS and VGA BIOS images into its directory.
-shadow-test: build/shadow-tb/Vrom_shadow_tb
-	cd $(<D) && ./Vrom_shadow_tb
+loader-test: build/loader-tb/Vflash_loader_tb
+	./$<
 
-build/shadow-tb/Vrom_shadow_tb: $(SHADOW_TB_RTL) rtl/memory/sim/rom_shadow_tb.cpp
+build/loader-tb/Vflash_loader_tb: $(LOADER_TB_RTL) rtl/memory/sim/flash_loader_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module rom_shadow_tb --Mdir $(@D) \
-	    $(SHADOW_TB_RTL) $(abspath rtl/memory/sim/rom_shadow_tb.cpp)
+	+verilator --cc --exe --build -j 8 --top-module flash_loader_tb --Mdir $(@D) -CFLAGS -O2 \
+	    $(LOADER_TB_RTL) $(abspath rtl/memory/sim/flash_loader_tb.cpp)
 
 build/cache-tb-%/Vram_cache_tb: $(CACHE_TB_RTL) rtl/memory/sim/ram_cache_tb.cpp
 	mkdir -p $(@D)
@@ -598,23 +600,32 @@ build/bios/boot.bin build/bios/vga.bin &: $(SEABIOS_OUT)/.config $(shell find $(
 	cp $(SEABIOS_OUT)/bios.bin build/bios/boot.bin
 	python3 -c 'from pathlib import Path; Path("build/bios/vga.bin").write_bytes(Path("$(SEABIOS_OUT)/vgabios.bin").read_bytes().ljust(65536, b"\xff"))'
 
-build/%.mem: build/%.bin
-	python3 -c 'from pathlib import Path; from struct import iter_unpack; import sys; Path(sys.argv[2]).write_text("".join(f"{word:08x}\n" for word, in iter_unpack("<I", Path(sys.argv[1]).read_bytes())))' $< $@
+# The VGA BIOS fills C0000-CFFFF, so the option ROM scan finds nothing after it.
+$(FIRMWARE_IMAGE): build/bios/boot.bin build/bios/vga.bin tools/flash_image.py
+	python3 tools/flash_image.py $@ 0xf0000:build/bios/boot.bin 0xc0000:build/bios/vga.bin
 
 OPENFPGALOADER ?= openFPGALoader
 JTAG_CABLE ?= dirtyJtag
 JTAG_FREQ ?= 16000000
 FPGALOADER := $(OPENFPGALOADER) -c $(JTAG_CABLE) --freq $(JTAG_FREQ)
 
-# Loads the bitstream into the FPGA until the next power cycle.
+# Loads the bitstream into the FPGA until the next power cycle. The BIOS
+# still comes from the flash's firmware area.
 program: $(BITSTREAM)
 	$(FPGALOADER) --write-sram $<
 
-# Writes the bitstream to the core board's configuration flash and verifies
-# it. The bitstream reads the flash four bits at a time, which needs the
-# flash's QE bit; QMTECH ships the board with it set.
-flash: $(BITSTREAM)
+# Writes the bitstream and the firmware area to the core board's
+# configuration flash and verifies them. The bitstream reads the flash four
+# bits at a time, which needs the flash's QE bit; QMTECH ships the board with
+# it set. The firmware area lies past the largest bitstream (11.5 MB).
+flash: $(BITSTREAM) $(FIRMWARE_IMAGE)
 	$(FPGALOADER) --fpga-part xc7k325tffg676 --write-flash --verify $<
+	$(FPGALOADER) --fpga-part xc7k325tffg676 --write-flash --verify --file-type bin --offset $(FIRMWARE_OFFSET) $(FIRMWARE_IMAGE)
+
+# Writes only the firmware area: a new BIOS without a new bitstream. The
+# FPGA reloads afterwards, so the board starts over with it.
+flash-firmware: $(FIRMWARE_IMAGE)
+	$(FPGALOADER) --fpga-part xc7k325tffg676 --write-flash --verify --file-type bin --offset $(FIRMWARE_OFFSET) $<
 
 ROUTED := $(dir $(BITSTREAM))routed.dcp
 # tools/build.tcl reuses the previous checkpoints in the build directory for
@@ -623,7 +634,7 @@ ROUTED := $(dir $(BITSTREAM))routed.dcp
 $(BITSTREAM): $(ROUTED) tools/bitstream.tcl
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/bitstream.tcl
 
-$(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile $(BOOT_MEM) rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
+$(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
 	mkdir -p "$(@D)"
-	cp $(BOOT_MEM) rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem "$(@D)/"
+	cp rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem "$(@D)/"
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

@@ -47,6 +47,10 @@ write_checkpoint -force synth.dcp
 reset_param general.maxThreads
 set_false_path -from [get_ports {pico_data[*]}]
 set_false_path -to [get_ports {pico_sck pico_cs_n pico_data[*]}]
+# The flash loader paces the flash in fabric logic: each signal holds for at
+# least a full wb_clk period around the SCK edges it serves.
+set_false_path -from [get_ports flash_miso]
+set_false_path -to [get_ports {flash_cs_n flash_mosi}]
 set cpu_clock_source [get_pins clocks/cpu_clock_out/C]
 create_generated_clock -name cpu_bus -source $cpu_clock_source -edges $cpu_edges [get_ports cpu_clk]
 source [file join $project_dir constraints cpu_timing.tcl]

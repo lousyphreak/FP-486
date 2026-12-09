@@ -9,6 +9,14 @@ set_property PACKAGE_PIN A9 [get_ports {sd_clk}]
 set_property PACKAGE_PIN A8 [get_ports {sd_cmd}]
 set_property PACKAGE_PIN C9 [get_ports {sd_dat0}]
 
+# The core board's configuration flash (S25FL256L) after configuration: FCS_B,
+# D00 (MOSI) and D01 (MISO); its clock goes through STARTUPE2. D02 and D03
+# stay unused: the QE bit that quad configuration needs turns WP# and HOLD#
+# into data lines the flash leaves alone in a single-bit read.
+set_property -dict {PACKAGE_PIN C23 IOSTANDARD LVCMOS33 PULLTYPE PULLUP} [get_ports {flash_cs_n}]
+set_property -dict {PACKAGE_PIN B24 IOSTANDARD LVCMOS33} [get_ports {flash_mosi}]
+set_property -dict {PACKAGE_PIN A25 IOSTANDARD LVCMOS33 PULLTYPE PULLUP} [get_ports {flash_miso}]
+
 set_property PACKAGE_PIN AD26 [get_ports {cpu_clk}]
 set_property PACKAGE_PIN AB24 [get_ports {cpu_ads_n}]
 set_property PACKAGE_PIN AA23 [get_ports {cpu_mem}]

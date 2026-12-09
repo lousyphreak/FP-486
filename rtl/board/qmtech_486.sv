@@ -23,6 +23,8 @@ module qmtech_486 #(
     inout  wire [3:0]  pico_data,
     output wire        sd_clk,
     inout  wire        sd_cmd, sd_dat0,
+    output wire        flash_cs_n, flash_mosi,
+    input  wire        flash_miso,
     output wire [1:0]  led_n,
     output wire        cpu_clk,
     inout  wire [31:2] cpu_addr,
@@ -207,14 +209,27 @@ module qmtech_486 #(
         .ack(mem_ack), .stall(mem_stall), .rdata(mem_rdata)
     );
 
-    // Every full CPU reset copies the BIOS and VGA BIOS into DDR3 and holds
-    // the CPU in reset until the copy completes. SRESET leaves memory alone.
-    wire shadow_stb, shadow_stall, shadow_ack;
+    // Every full CPU reset loads the BIOS, the VGA BIOS and any other piece
+    // from the configuration flash into DDR3 and holds the CPU in reset until
+    // the load completes. SRESET leaves memory alone. The flash's clock pin
+    // belongs to configuration: the fabric reaches it through STARTUPE2 once
+    // configuration has ended (EOS).
+    wire shadow_stb, shadow_stall, shadow_ack, flash_sck, flash_eos;
     wire [27:2] shadow_addr;
     wire [31:0] shadow_wdata;
-    rom_shadow #(.BIOS_FILE("boot.mem"), .VGA_FILE("vga.mem")) firmware (
-        .clk(wb_clk), .reset(!clock_ready), .start(kbd_restart), .busy(shadow_busy),
-        .stb(shadow_stb), .addr(shadow_addr), .wdata(shadow_wdata), .stall(shadow_stall), .ack(shadow_ack)
+    logic [1:0] flash_ready_sync = '0;
+    always_ff @(posedge wb_clk)
+        flash_ready_sync <= {flash_ready_sync[0], flash_eos};
+    STARTUPE2 #(.PROG_USR("FALSE")) startup (
+        .CFGCLK(), .CFGMCLK(), .EOS(flash_eos), .PREQ(),
+        .CLK(1'b0), .GSR(1'b0), .GTS(1'b0), .KEYCLEARB(1'b1), .PACK(1'b0),
+        .USRCCLKO(flash_sck), .USRCCLKTS(1'b0), .USRDONEO(1'b1), .USRDONETS(1'b1)
+    );
+    flash_loader firmware (
+        .clk(wb_clk), .reset(!clock_ready), .start(kbd_restart), .flash_ready(flash_ready_sync[1]),
+        .busy(shadow_busy), .stb(shadow_stb), .addr(shadow_addr), .wdata(shadow_wdata),
+        .stall(shadow_stall), .ack(shadow_ack),
+        .flash_cs_n, .flash_sck, .flash_mosi, .flash_miso
     );
 
     wb_ram_arbiter #(.DDR3_ENABLED(DDR3_ENABLED)) ram_access (
