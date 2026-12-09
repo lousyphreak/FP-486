@@ -39,6 +39,9 @@ int wlan_scan(void *context, int (*result)(void *, const cyw43_ev_scan_result_t 
 bool wlan_scanning(void);
 void wlan_get_status(struct wlan_status *status);
 bool wlan_read(struct wlan_frame *frame);
+// Whether received frames are queued (and counted as dropped when the queue
+// is full). Off, they are discarded and the queue is emptied.
+void wlan_set_receiving(bool receiving);
 int wlan_send(const uint8_t *bytes, size_t length);
 
 #endif

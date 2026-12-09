@@ -3,6 +3,8 @@
 #include <string.h>
 
 #include "pico/error.h"
+#include "pico/time.h"
+#include "pico_link.h"
 #include "pico_mailbox.h"
 #include "wlan.h"
 
@@ -53,6 +55,7 @@ static uint8_t reply_packet[REPLY_BYTES];
 static size_t reply_length;
 static bool info_pending = true;
 static uint8_t last_token;
+static uint64_t grant_us;
 static struct {
     bool pending;
     uint8_t token;
@@ -241,6 +244,17 @@ static void run_command(uint8_t token, const uint8_t *bytes)
 
 void net_poll(void)
 {
+    // Frames go to the queue while the card takes them: the FPGA granted
+    // one lately, so a driver has started it. The console's raw tools keep
+    // the queue until the link first comes up.
+    static bool was_online;
+    bool online = pico_link_online();
+    if (online)
+        wlan_set_receiving(time_us_64() - grant_us < 100000);
+    else if (was_online)
+        wlan_set_receiving(false);
+    was_online = online;
+
     // A reply waits until the link has sent the last one.
     if (reply_length)
         return;
@@ -302,6 +316,8 @@ size_t net_service(const uint8_t *request, size_t request_bytes, uint8_t *reply)
 
     // The next one: the station address first in a session, then a
     // command's reply, then a frame if the FPGA has room for it.
+    if (request[MB_FLAGS] & NET_GRANT)
+        grant_us = time_us_64();
     uint8_t type = 0;
     if (info_pending) {
         struct wlan_status status;

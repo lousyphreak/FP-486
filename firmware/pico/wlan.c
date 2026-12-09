@@ -17,7 +17,7 @@ struct frame_queue {
 static struct {
     struct frame_queue rx, tx;
     int init_result;
-    bool raw;
+    bool raw, receiving;
     unsigned rx_frames, rx_dropped, tx_frames, tx_failed;
 } wlan;
 
@@ -35,7 +35,9 @@ static void queue_pop(struct frame_queue *queue)
 static err_t receive_raw(struct pbuf *packet, struct netif *netif)
 {
     (void)netif;
-    if (wlan.rx.count == FRAME_SLOTS || packet->tot_len > WLAN_FRAME_SIZE) {
+    if (!wlan.receiving) {
+        // Nothing takes frames: not a drop, and not worth keeping.
+    } else if (wlan.rx.count == FRAME_SLOTS || packet->tot_len > WLAN_FRAME_SIZE) {
         wlan.rx_dropped++;
     } else {
         struct wlan_frame *frame = queue_back(&wlan.rx);
@@ -67,9 +69,17 @@ static void start_station(void)
 void wlan_init(void)
 {
     wlan.raw = true;
+    wlan.receiving = true;
     wlan.init_result = cyw43_arch_init();
     if (!wlan.init_result)
         start_station();
+}
+
+void wlan_set_receiving(bool receiving)
+{
+    wlan.receiving = receiving;
+    if (!receiving)
+        wlan.rx.count = 0;
 }
 
 void wlan_disconnect(void)
