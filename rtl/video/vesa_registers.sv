@@ -1,7 +1,7 @@
 module vesa_registers (
     input wire clk, reset, cyc, stb, we,
     input wire [4:2] addr,
-    input wire [31:0] wdata,
+    input wire [25:0] wdata,
     output logic ack,
     output logic [31:0] rdata,
     output vga_types::vesa_config_t config_o,

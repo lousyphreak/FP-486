@@ -40,7 +40,9 @@ module la32 (
     output wire         pcm_valid,
     output wire  [19:0] pcm_address,
     input  wire         pcm_ready,
-    input  wire  [15:0] pcm_data,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire  [15:0] pcm_data,       // bit 15 is not used
+    /* verilator lint_on UNUSEDSIGNAL */
     // Clamped accumulators of the last complete sample: channels 2, 3, 6, 7.
     output logic signed [15:0] dry [4]
 );
@@ -81,27 +83,29 @@ module la32 (
     // Operands of the partial.
     logic [15:0] r0, r1, r2, r3, ctrl;
     logic [25:0] a0, a1, ph_old;
-    logic [15:0] slope_entry, load1, load2, load3;
+    logic [15:0] slope_entry;
+    logic [14:0] load1, load2, load3;
     logic [7:0] w46n;
     logic [25:0] p0, p1;
     logic [26:0] sum0, sum1;
     logic [25:0] tvv0, tvv1, phase;
     logic status0, status1, sign_flip;
     logic [14:0] slope_sum;
-    logic [15:0] slope_t5;
+    logic [14:0] slope_t5;
     wire wave = ctrl[7], mode = ctrl[6], ring = ctrl[5];
 
     // PCM path.
     logic [19:0] wa1, wa2;
     fetch_t fetch;
     logic s1_have, s2_have;
-    logic [15:0] s1, s2;
+    logic [14:0] s1, s2;      // bit 15 of a PCM word is not used
     logic end1, end2;
     logic [13:0] t27, t22;
 
     // Synthesis path, named after the reference.
     logic [14:0] t3, t8, t11;
-    logic [13:0] t5, t9, t12, t30, t32, t34, t50, t52, t53, t56, t46, t48, m1;
+    logic [12:0] t12;         // bit 13 of the reference's value is always set
+    logic [13:0] t5, t9, t30, t32, t34, t50, t52, t53, t56, t46, t48, m1;
     logic [12:0] t31;
     logic t14c, w467;
     logic [15:0] l1;
@@ -109,10 +113,11 @@ module la32 (
     logic [16:0] l3, l4;
     logic [18:0] l3w, l4w;
     logic w403, w408, w404, w409;
-    logic signed [21:0] m2, m3, m4, m5, t42, mo1, mo2, mr5, mr6, ot1;
+    logic signed [21:0] m2, m4, t42, mo1, mo2, mr5, mr6, ot1;
+    logic signed [20:0] m3, m5;
 
     // Output.
-    logic signed [17:0] oo, prev_n, oo_mix;
+    logic signed [17:0] prev_n;
     logic signed [23:0] accb_oo;
 
     // ---------------------------------------------------------------------
@@ -417,7 +422,7 @@ module la32 (
         if (clearing || (cpu_reg && reg_address[8:6] == 3'd4)) rf4[clearing ? clear_index : cpu_index] <= clearing ? 16'd0 : cpu_word;
         if (clearing || (cpu_reg && reg_address[8:6] == 3'd5) || (commit && slope_partial))
             rf5[clearing ? clear_index : commit ? slope_write : cpu_index] <=
-                clearing ? 16'd0 : commit ? {1'b0, slope_t5[14:0]} : cpu_word;
+                clearing ? 16'd0 : commit ? {1'b0, slope_t5} : cpu_word;
         if (clearing || commit) env0[clearing ? clear_index : i] <= clearing ? 26'd0 : tvv0;
         if (clearing || commit) env1[clearing ? clear_index : i] <= clearing ? 26'd0 : tvv1;
         if (clearing || commit) phase_ram[clearing ? clear_index : i] <= clearing ? 26'd0 : phase;
@@ -457,11 +462,11 @@ module la32 (
             end
 
             if (fetch_now == F_W1 && fetch_step) begin
-                s1 <= pcm_valid ? pcm_data : 16'd0;
+                s1 <= pcm_valid ? pcm_data[14:0] : 15'd0;
                 s1_have <= 1'b1;
                 fetch <= F_W2;
             end else if (fetch_now == F_W2 && fetch_step) begin
-                s2 <= pcm_valid ? pcm_data : 16'd0;
+                s2 <= pcm_valid ? pcm_data[14:0] : 15'd0;
                 s2_have <= 1'b1;
                 fetch <= F_DONE;
             end else begin
@@ -483,9 +488,9 @@ module la32 (
                     a1 <= env1[i];
                     ph_old <= phase_ram[i];
                     slope_entry <= rf5[slope_read];
-                    load1 <= rf5[load_base | 5'd1];
-                    load2 <= rf5[load_base | 5'd2];
-                    load3 <= rf5[load_base | 5'd3];
+                    load1 <= rf5[load_base | 5'd1][14:0];
+                    load2 <= rf5[load_base | 5'd2][14:0];
+                    load3 <= rf5[load_base | 5'd3][14:0];
                     s1_have <= 1'b0;
                     s2_have <= 1'b0;
                     fetch <= F_NONE;
@@ -504,7 +509,7 @@ module la32 (
                 S2: begin
                     sum0 <= {1'b0, a0} + {1'b0, p0};
                     sum1 <= {1'b0, a1} + {1'b0, p1};
-                    slope_t5 <= {1'b0, slope_c1} + slope_t4 + 16'(slope_sum[14]);
+                    slope_t5 <= 15'({1'b0, slope_c1} + slope_t4 + 16'(slope_sum[14]));
                     t5 <= {2'b10, t4[13:2]};
                     t9 <= t9_next;
                     state <= S3;
@@ -552,9 +557,9 @@ module la32 (
                 // Synthesized partials.
                 Y5: begin
                     t31 <= (t11[13] || t11[14]) ? 13'h1fff : t11[12:0];
-                    if (!t11[14] && !t11[13]) t12 <= 14'h2000;
-                    else if (t11[14] || t11[13:10] == 4'hf) t12 <= 14'h3bff;
-                    else t12 <= {1'b1, t11[12:0]};
+                    if (!t11[14] && !t11[13]) t12 <= 13'h0000;
+                    else if (t11[14] || t11[13:10] == 4'hf) t12 <= 13'h1bff;
+                    else t12 <= t11[12:0];
                     if (!t11[14] && !t11[13]) t14c <= ({1'b0, t5 ^ 14'h3fff} + 15'h2000 + 15'd1) >> 14 != 0;
                     else if (t11[14] || t11[13:10] == 4'hf) t14c <= ({1'b0, t5 ^ 14'h3fff} + 15'h3bff + 15'd1) >> 14 != 0;
                     else t14c <= ({1'b0, t5 ^ 14'h3fff} + {2'b01, t11[12:0]} + 15'd1) >> 14 != 0;
@@ -571,14 +576,14 @@ module la32 (
                 end
                 Y8: begin
                     m2 <= mul(m1, {1'b0, pw_a[10:4]});
-                    m3 <= mul(m1, {1'b0, pw_a[17:11]});
+                    m3 <= 21'(mul(m1, {1'b0, pw_a[17:11]}));
                     l2 <= {1'b0, l1} + {2'b0, pw_b[18:4]} + 17'h10001;
                     t52 <= add1_carry(t50, t34);
                     state <= Y9;
                 end
                 Y9: begin
                     m4 <= mul(l2[16:3], {1'b0, pw_a[10:4]});
-                    m5 <= mul(l2[16:3], {1'b0, pw_a[17:11]});
+                    m5 <= 21'(mul(l2[16:3], {1'b0, pw_a[17:11]}));
                     l3 <= {1'b0, m2[21], m2[21], m2[21:8]} + {1'b0, m3[16:1]};
                     l3w <= {1'b0, {4{m2[21]}}, m2[21:8]} + {1'b0, m3[18:1]};
                     state <= Y10;
@@ -608,23 +613,19 @@ module la32 (
 
                 // Output: ring modulation and the pan product.
                 MIX: begin
-                    oo_mix <= oo_sum;
                     prev_n <= oo_sum;
                     if (ring) begin
                         mr5 <= mul(prev[13:0], ot8);
                         mr6 <= mul(prev[13:0], {1'b0, oo_sum[6:0]});
                         state <= RING;
                     end else begin
-                        oo <= oo_sum;
                         state <= FINAL;
                     end
                 end
                 RING: begin
-                    oo <= oo_ring;
                     state <= FINAL;
                 end
                 PMODE: begin
-                    oo <= oo_mode;
                     prev_n <= oo_mode;
                     state <= FINAL;
                 end
@@ -641,9 +642,9 @@ module la32 (
                         else if (wave && end2) {int_state, irq_status} <= {1'b1, 3'b001, i + 5'd1};
                     end
                     if (load_partial) begin
-                        w186 <= load1[14:0];
-                        w187 <= load2[14:0];
-                        w188 <= load3[14:0];
+                        w186 <= load1;
+                        w187 <= load2;
+                        w188 <= load3;
                     end
                     if (&i) begin
                         for (int k = 0; k < 4; k++) begin
@@ -675,5 +676,13 @@ module la32 (
     end
 
     assign irq = int_state;
+
+`ifndef SYNTHESIS
+    // The partial's output sample (oo in the reference), only for the replay
+    // test, which compares it with the reference trace.
+    logic signed [17:0] oo;
+    always_ff @(posedge clk)
+        if (!reset && (state == RING || state == PMODE || (state == MIX && !ring))) oo <= oo_now;
+`endif
     /* verilator lint_on UNUSEDSIGNAL */
 endmodule

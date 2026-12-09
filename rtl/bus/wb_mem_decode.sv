@@ -2,7 +2,8 @@ module wb_mem_decode #(
     parameter bit DDR3_ENABLED = 1'b1
 ) (
     input  wire         clk, reset, cyc, stb,
-    input  wire [31:2]  addr,
+    // The memory map decodes in 64 KB blocks.
+    input  wire [31:16] addr,
     output wire         ram_cyc, vga_cyc,
     input  wire         ram_ack, ram_stall, vga_ack, vga_stall,
     input  wire [31:0]  ram_rdata, vga_rdata,
@@ -11,8 +12,9 @@ module wb_mem_decode #(
 );
     import memory_map_pkg::*;
     // The BIOS and VGA BIOS live in DDR3 with the rest of memory.
-    wire ram_selected = memory_address(addr, DDR3_ENABLED);
-    wire vga_selected = DDR3_ENABLED && (vga_address(addr) || vesa_linear_address(addr));
+    wire [31:2] block = {addr, 14'b0};
+    wire ram_selected = memory_address(block, DDR3_ENABLED);
+    wire vga_selected = DDR3_ENABLED && (vga_address(block) || vesa_linear_address(block));
     assign vga_cyc = cyc && vga_selected;
     assign ram_cyc = cyc && ram_selected;
 

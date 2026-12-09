@@ -42,7 +42,11 @@ module sc55_m37409 (
     logic [191:0] access;
     logic [7:0] p0, p0_dir, p1, p1_dir;
     logic [5:0] ram_dir;
-    logic [7:0] uart_control [0:2], uart_mode [0:2], uart_baud [0:2];
+    logic [7:0] uart_control [0:2], uart_baud [0:2];
+    // The UART mode addresses read back the UART status. Of the mode bits,
+    // only bit 7 of the third UART's register has an effect: it drives the
+    // host interrupt.
+    logic uart3_mode7;
     logic [9:0] uart_tx_count [0:2];
     logic [7:0] uart2_byte;
     logic uart2_full;
@@ -59,7 +63,7 @@ module sc55_m37409 (
     wire host_shared = host_addr < 8'hc0;
     wire [7:0] sub_address = addr[7:0];
 
-    assign host_irq = uart_mode[2][7] && !uart_control[2][5];
+    assign host_irq = uart3_mode7 && !uart_control[2][5];
 
     always_comb begin
         pending[0] = irq_request[0] && irq_enable[0] && !uart_control[2][4];
@@ -127,7 +131,6 @@ module sc55_m37409 (
             for (int i = 0; i < 192; ++i) shared[i] <= 0;
             for (int i = 0; i < 3; ++i) begin
                 uart_control[i] <= 0;
-                uart_mode[i] <= 0;
                 uart_baud[i] <= 0;
                 uart_tx_count[i] <= 0;
             end
@@ -135,7 +138,7 @@ module sc55_m37409 (
                 host_mailbox[i] <= 0;
                 sub_mailbox[i] <= 0;
             end
-            {access, p0, p0_dir, p1, p1_dir, ram_dir, uart2_byte, uart2_full} <= '0;
+            {access, p0, p0_dir, p1, p1_dir, ram_dir, uart2_byte, uart2_full, uart3_mode7} <= '0;
             {semaphore, collision, irq_enable, irq_request, timer_control} <= '0;
             {prescale_set, prescale, timer_set, timer} <= {8'hff, 8'hff, 8'h01, 8'h01};
             {timer_phase, stop_entered, oscillator_running, stop_release} <= '0;
@@ -182,7 +185,7 @@ module sc55_m37409 (
                         8'he1: p1_dir <= wdata;
                         8'he2: ram_dir <= wdata[5:0];
                         8'he4, 8'he8, 8'hec: uart_tx_count[int'(sub_address[3:2]) - 1] <= 10'd800;
-                        8'he5, 8'he9, 8'hed: uart_mode[int'(sub_address[3:2]) - 1] <= wdata;
+                        8'hed: uart3_mode7 <= wdata[7];
                         8'he6, 8'hea, 8'hee: uart_control[int'(sub_address[3:2]) - 1] <= wdata;
                         8'he7, 8'heb, 8'hef: uart_baud[int'(sub_address[3:2]) - 1] <= wdata;
                         8'hf0, 8'hf1, 8'hf2, 8'hf3: host_mailbox[sub_address[1:0]] <= wdata;

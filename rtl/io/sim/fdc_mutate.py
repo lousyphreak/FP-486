@@ -58,7 +58,7 @@ MUTATIONS = [
      "if (1'b0)\n                            card(0, chunk_len, S_WRITE_CARD);"),
     ("failed read clears the DMA bytes", "b_we[b] = {clear_word, 2'(b)} >= 9'(keep) && keep < 512;", "b_we[b] = 1'b1;"),
     ("card read overwrites the DMA bytes",
-     "a_we[b] = sd_buf_we && card_reading && {sd_buf_addr[6:0], 2'(b)} >= 9'(keep) && keep < 512;",
+     "a_we[b] = sd_buf_we && card_reading && {sd_buf_addr, 2'(b)} >= 9'(keep) && keep < 512;",
      "a_we[b] = sd_buf_we && card_reading;"),
     ("scan compares the wrong way", "scan_result <= dma_byte < compare_byte ? 2'd1 : 2'd2;",
      "scan_result <= dma_byte < compare_byte ? 2'd2 : 2'd1;"),

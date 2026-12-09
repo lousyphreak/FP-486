@@ -37,8 +37,8 @@ module media_keys (
     // Bytes waiting for the i8042, oldest first.
     logic [7:0] queue [0:2];
     logic [1:0] queued;
-    // Held prefix: 0 none, 1 E0, 2 E0 F0.
-    logic [1:0] held;
+    // Held prefix: E0, and E0 F0 when f0_held is set too.
+    logic e0_held, f0_held;
     logic set2, scan_set_arg, mute_down;
 
     assign in_ready = queued == 0;
@@ -55,7 +55,7 @@ module media_keys (
             mute <= 1'b0;
         if (reset || kbd_reset) begin
             queued <= '0;
-            held <= '0;
+            {e0_held, f0_held} <= '0;
             set2 <= 1'b1;
             scan_set_arg <= 1'b0;
             mute_down <= 1'b0;
@@ -69,18 +69,18 @@ module media_keys (
                 if (!set2) begin
                     queue[0] <= in_data;
                     queued <= 2'd1;
-                end else if (held == 0) begin
+                end else if (!e0_held) begin
                     if (in_data == 8'he0)
-                        held <= 2'd1;
+                        e0_held <= 1'b1;
                     else begin
                         queue[0] <= in_data;
                         queued <= 2'd1;
                     end
-                end else if (held == 1 && in_data == 8'hf0) begin
-                    held <= 2'd2;
+                end else if (!f0_held && in_data == 8'hf0) begin
+                    f0_held <= 1'b1;
                 end else if (media) begin
-                    held <= '0;
-                    if (held == 1) begin
+                    {e0_held, f0_held} <= '0;
+                    if (!f0_held) begin
                         case (in_data)
                             VOLUME_UP: begin
                                 mute <= 1'b0;
@@ -98,9 +98,9 @@ module media_keys (
                     end else if (in_data == MUTE)
                         mute_down <= 1'b0;
                 end else begin
-                    held <= '0;
+                    {e0_held, f0_held} <= '0;
                     queue[0] <= 8'he0;
-                    if (held == 1) begin
+                    if (!f0_held) begin
                         queue[1] <= in_data;
                         queued <= 2'd2;
                     end else begin
@@ -116,7 +116,7 @@ module media_keys (
                 if (!tx_failed) begin
                     if (scan_set_arg && (tx_data == 8'h01 || tx_data == 8'h03)) begin
                         set2 <= 1'b0;
-                        held <= '0;
+                        {e0_held, f0_held} <= '0;
                     end else if (scan_set_arg ? tx_data == 8'h02 : tx_data == 8'hff)
                         set2 <= 1'b1;
                 end

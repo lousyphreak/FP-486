@@ -203,7 +203,7 @@ module qmtech_486 #(
     wire [1:0] ddr_id, ddr_ack_id;
     wire perf_hit, perf_fill, perf_read_drain, perf_write_drain;
     wb_mem_decode #(.DDR3_ENABLED(DDR3_ENABLED)) memory_bus (
-        .clk(wb_clk), .reset(cpu_reset), .cyc(mem_cyc), .stb(mem_stb), .addr(mem_addr),
+        .clk(wb_clk), .reset(cpu_reset), .cyc(mem_cyc), .stb(mem_stb), .addr(mem_addr[31:16]),
         .ram_cyc, .ram_ack, .ram_stall, .ram_rdata,
         .vga_cyc(vga_mem_cyc), .vga_ack(vga_mem_ack), .vga_stall(vga_mem_stall), .vga_rdata(vga_mem_rdata),
         .ack(mem_ack), .stall(mem_stall), .rdata(mem_rdata)
@@ -386,7 +386,8 @@ module qmtech_486 #(
     // configuration survives CPU resets.
     sb_mixer mixer (
         .clk(wb_clk), .reset(cpu_reset), .config_reset(!clock_ready),
-        .cyc(mixer_cyc), .config_cyc(sbcfg_cyc), .stb(io_stb), .we(io_we), .sel(io_sel), .wdata(io_wdata),
+        .cyc(mixer_cyc), .config_cyc(sbcfg_cyc), .stb(io_stb), .we(io_we), .sel(io_sel[1:0]),
+        .wdata(io_wdata[15:0]),
         .ack(mixer_ack), .config_ack(sbcfg_ack), .rdata(mixer_rdata), .config_rdata(sbcfg_rdata),
         .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16), .mpu_irq, .volume_up, .volume_down,
         .card_type(sb_card_type), .irq_select(sb_irq_select), .dma8_channel(sb_dma8), .dma16_channel(sb_dma16),
@@ -465,7 +466,8 @@ module qmtech_486 #(
         wire signed [15:0] voice_pcm [1:0];
         sb_dsp #(.WB_HZ(WB_HZ)) dsp (
             .clk(wb_clk), .reset(cpu_reset), .cyc(dsp_cyc), .stb(io_stb), .we(io_we),
-            .addr(io_addr[3:2]), .sel(io_sel), .wdata(io_wdata), .ack(dsp_ack), .rdata(dsp_rdata),
+            .addr(io_addr[3:2]), .sel0(io_sel[0]), .sel2(io_sel[2]), .sel3(io_sel[3]),
+            .wdata(io_wdata[7:0]), .reset_wdata(io_wdata[16]), .ack(dsp_ack), .rdata(dsp_rdata),
             .card_type(sb_card_type), .sbpro_stereo(pcm_stereo), .dma16_on_dma8(!sb_dma16_separate),
             .irq(dsp_irq), .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16),
             .dreq8(dsp_dreq8), .dack8(dsp_dack8), .dma8_rdata(dma_read_data[7:0]), .dma8_wdata(dsp_dma8_wdata),
@@ -639,7 +641,7 @@ module qmtech_486 #(
         .dreq(fdc_dreq), .dack(fdc_dack), .terminal(dma_terminal[2]), .dma_rdata(dma_read_data[7:0]),
         .dma_wdata(fdc_dma_wdata), .mount(fdc_mount), .read_only(fdc_read_only), .image_sectors(fdc_sectors),
         .sd_req(fdc_req), .sd_write(fdc_write), .sd_lba(fdc_lba), .sd_accept(fdc_accept), .sd_done(fdc_done),
-        .sd_error(fdc_error), .sd_buf_addr(fdc_buf_addr), .sd_buf_we(fdc_buf_we), .sd_buf_wdata(fdc_buf_wdata),
+        .sd_error(fdc_error), .sd_buf_addr(fdc_buf_addr[6:0]), .sd_buf_we(fdc_buf_we), .sd_buf_wdata(fdc_buf_wdata),
         .sd_buf_rdata(fdc_buf_rdata), .busy(), .dbg_msr(), .dbg_dor(fdc_dor), .dbg_phase(), .dbg_dir(), .dbg_pos(),
         .dbg_len(), .dbg_timer(), .dbg_drives()
     );
@@ -652,7 +654,8 @@ module qmtech_486 #(
     wire [1:0] link_rx_valid, link_rx_ready;
     wire [7:0] link_rx_data [0:1];
     wire rtc_seed, rtc_write, rtc_set;
-    wire [63:0] rtc_current, rtc_calendar;
+    wire [63:0] rtc_current;
+    wire [55:0] rtc_calendar;
     // The NIC's frames travel over the Pico link to its WLAN station.
     wire [47:0] wlan_mac, nic_rx_destination;
     wire nic_tx_request, nic_tx_done, nic_tx_carrier, nic_rx_enabled, nic_rx_room, nic_rx_busy, nic_rx_frame;
@@ -681,7 +684,7 @@ module qmtech_486 #(
         .ps2_rx_valid(link_rx_valid), .ps2_rx_ready(link_rx_ready), .ps2_rx_data(link_rx_data),
         .rtc_write, .rtc_set, .rtc_current, .rtc_seed, .rtc_calendar,
         .io_cyc(pico_cyc), .io_stb, .io_we, .io_data_port(io_addr[2]),
-        .io_sel, .io_wdata, .io_ack(pico_ack), .io_rdata(pico_rdata),
+        .io_sel, .io_wdata(io_wdata[23:0]), .io_ack(pico_ack), .io_rdata(pico_rdata),
         .wlan_mac, .nic_tx_request, .nic_tx_page, .nic_tx_length, .nic_tx_done, .nic_tx_carrier,
         .nic_rx_enabled, .nic_rx_room, .nic_rx_busy, .nic_rx_page, .nic_rx_start, .nic_rx_stop,
         .nic_rx_frame, .nic_rx_frame_page, .nic_rx_length, .nic_rx_destination,

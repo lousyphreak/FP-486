@@ -260,7 +260,7 @@ module sc55_melps740 (
     endfunction
 
     always_ff @(posedge clk) begin : core
-        logic [15:0] address;
+        automatic logic [15:0] address;
         if (reset) begin
             state <= VECTOR_LOW;
             instruction <= {INVALID, IMPLIED};

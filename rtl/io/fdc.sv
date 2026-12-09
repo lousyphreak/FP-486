@@ -42,12 +42,13 @@ module fdc #(
     input  wire [31:0]  image_sectors,
     // Card transfers of one sector (see sd_disk): sd_req stays up until
     // sd_accept; then sd_done ends the transfer. lba is relative to the
-    // image. sd_buf_rdata follows sd_buf_addr by one cycle.
+    // image. sd_buf_rdata follows sd_buf_addr, the word in the sector, by one
+    // cycle.
     output logic        sd_req, sd_write,
     output logic [31:0] sd_lba,
     input  wire         sd_accept, sd_done,
     input  wire [7:0]   sd_error,
-    input  wire [11:0]  sd_buf_addr,
+    input  wire [6:0]   sd_buf_addr,
     input  wire         sd_buf_we,
     input  wire [31:0]  sd_buf_wdata,
     output logic [31:0] sd_buf_rdata,
@@ -166,7 +167,9 @@ module fdc #(
     logic [1:0] phase;
     logic [2:0] data_dir, reset_sensei;
     logic [23:0] data_pos, data_len;
-    logic [7:0] cmd [18];              // the command bytes, as written to the FIFO
+    // The command bytes, as written to the FIFO. Only RESTORE is longer, and
+    // its last four bytes go unused.
+    logic [7:0] cmd [14];
     logic timer_pending;
     logic [$clog2(READID_CLOCKS + 1)-1:0] timer_count;
 
@@ -196,12 +199,12 @@ module fdc #(
     logic [3:0] a_we;
     always_comb
         for (int b = 0; b < 4; b++)
-            a_we[b] = sd_buf_we && card_reading && {sd_buf_addr[6:0], 2'(b)} >= 9'(keep) && keep < 512;
+            a_we[b] = sd_buf_we && card_reading && {sd_buf_addr, 2'(b)} >= 9'(keep) && keep < 512;
     always_ff @(posedge clk) begin
         for (int b = 0; b < 4; b++)
             if (a_we[b])
-                fifo[sd_buf_addr[6:0]][8 * b +: 8] <= sd_buf_wdata[8 * b +: 8];
-        sd_buf_rdata <= fifo[sd_buf_addr[6:0]];
+                fifo[sd_buf_addr][8 * b +: 8] <= sd_buf_wdata[8 * b +: 8];
+        sd_buf_rdata <= fifo[sd_buf_addr];
     end
     logic [6:0] b_addr;
     logic [3:0] b_we;
@@ -572,8 +575,8 @@ module fdc #(
                     automatic logic [23:0] pos = data_pos + 1'b1;
                     automatic logic [23:0] len = data_len;
                     automatic logic [7:0] m = msr;
-                    if (data_pos < 18)
-                        cmd[data_pos[4:0]] <= value;
+                    if (data_pos < 14)
+                        cmd[data_pos[3:0]] <= value;
                     if (pos == len)
                         m[7] = 0;
                     if (data_pos == 0) begin

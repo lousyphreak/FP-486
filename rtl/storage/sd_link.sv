@@ -30,8 +30,12 @@ module sd_link #(
     wire tick = div_count == active_half;
     wire falling = tick && sd_clk;
 
-    (* IOB = "TRUE" *) logic cmd_out, cmd_oe, cmd_in;
-    (* IOB = "TRUE" *) logic dat_out, dat_oe, dat_in;
+    // The data flops sit in the I/O tiles. The output enables stay in the
+    // fabric: the tile's tristate flop is an active-high release, and
+    // turning a line around is not timing critical, as the card answers two
+    // clocks later at the earliest.
+    (* IOB = "TRUE" *) logic cmd_out, cmd_in, dat_out, dat_in;
+    logic cmd_oe, dat_oe;
     assign sd_cmd = cmd_oe ? cmd_out : 1'bz;
     assign sd_dat0 = dat_oe ? dat_out : 1'bz;
 

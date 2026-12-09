@@ -65,8 +65,11 @@
 module sb_dsp #(parameter int WB_HZ = 100_000_000) (
     input  wire        clk, reset, cyc, stb, we,
     input  wire [3:2]  addr,
-    input  wire [3:0]  sel,
-    input  wire [31:0] wdata,
+    // Byte lanes 0, 2 and 3 of the access (lane 1 holds no DSP port), the
+    // byte written to 22Ch and bit 0 of the byte written to 226h.
+    input  wire        sel0, sel2, sel3,
+    input  wire [7:0]  wdata,
+    input  wire        reset_wdata,
     output logic       ack,
     output logic [31:0] rdata,
     input  wire [3:0]  card_type,
@@ -111,14 +114,14 @@ module sb_dsp #(parameter int WB_HZ = 100_000_000) (
     wire busy = reset_held || reset_count != 0 || highspeed || identify_pending || string_left != 0 ||
                 !midi_ready || rate_busy;
     wire access = cyc && stb && !reset;
-    wire write_reset = access && we && addr == 2'd1 && sel[2];
-    wire assert_reset = write_reset && wdata[16] && !reset_held;
-    wire release_reset = write_reset && !wdata[16] && reset_held;
-    wire read_data = access && !we && addr == 2'd2 && sel[2];
-    wire ack8 = access && !we && addr == 2'd3 && sel[2];
-    wire ack16 = access && !we && addr == 2'd3 && sel[3];
-    wire write_byte = access && we && addr == 2'd3 && sel[0] && !busy;
-    wire [7:0] byte_in = wdata[7:0];
+    wire write_reset = access && we && addr == 2'd1 && sel2;
+    wire assert_reset = write_reset && reset_wdata && !reset_held;
+    wire release_reset = write_reset && !reset_wdata && reset_held;
+    wire read_data = access && !we && addr == 2'd2 && sel2;
+    wire ack8 = access && !we && addr == 2'd3 && sel2;
+    wire ack16 = access && !we && addr == 2'd3 && sel3;
+    wire write_byte = access && we && addr == 2'd3 && sel0 && !busy;
+    wire [7:0] byte_in = wdata;
 
     // ---- Command parser -----------------------------------------------------
     function automatic logic [1:0] command_length(input logic [7:0] c, input logic is_sb16);
@@ -351,7 +354,8 @@ module sb_dsp #(parameter int WB_HZ = 100_000_000) (
     logic [4:0] divide_step;
     logic [8:0] divisor;
     logic [9:0] remainder;
-    logic [19:0] quotient;
+    // The quotient's first 19 bits; the last comes from remainder_fits.
+    logic [18:0] quotient;
     localparam logic [19:0] DIVIDEND = 20'd1_000_000;
     wire [9:0] remainder_shift = {remainder[8:0], DIVIDEND[divide_step]};
     wire remainder_fits = remainder_shift >= {1'b0, divisor};
@@ -394,7 +398,7 @@ module sb_dsp #(parameter int WB_HZ = 100_000_000) (
                 remainder <= '0;
             end else if (divide_busy) begin
                 remainder <= remainder_fits ? remainder_shift - {1'b0, divisor} : remainder_shift;
-                quotient <= {quotient[18:0], remainder_fits};
+                quotient <= {quotient[17:0], remainder_fits};
                 divide_step <= divide_step - 1'b1;
                 if (divide_step == 0)
                     divide_busy <= 1'b0;
@@ -550,10 +554,10 @@ module sb_dsp #(parameter int WB_HZ = 100_000_000) (
         if (access && !we) begin
             rdata <= '1;
             case (addr)
-                2'd2: if (sel[2]) rdata[23:16] <= fifo_used != 0 ? fifo[fifo_pos] : last_read;
+                2'd2: if (sel2) rdata[23:16] <= fifo_used != 0 ? fifo[fifo_pos] : last_read;
                 2'd3: begin
-                    if (sel[0]) rdata[7:0] <= {busy, 7'h7f};
-                    if (sel[2]) rdata[23:16] <= {fifo_used != 0, 7'h7f};
+                    if (sel0) rdata[7:0] <= {busy, 7'h7f};
+                    if (sel2) rdata[23:16] <= {fifo_used != 0, 7'h7f};
                 end
                 default: ;
             endcase
@@ -590,7 +594,7 @@ module sb_dsp #(parameter int WB_HZ = 100_000_000) (
         if (reset)
             reset_held <= 1'b0;
         else if (write_reset)
-            reset_held <= wdata[16];
+            reset_held <= reset_wdata;
         if (reset || assert_reset)
             reset_count <= '0;
         else if (release_reset)
@@ -826,6 +830,6 @@ module sb_dsp #(parameter int WB_HZ = 100_000_000) (
         end
 
         if (divide_busy && divide_step == 0 && !any_reset)
-            rate <= {quotient[18:0], remainder_fits};
+            rate <= {quotient, remainder_fits};
     end
 endmodule

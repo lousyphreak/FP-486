@@ -57,7 +57,9 @@ module sc55_gp (
     logic signed [17:0] second_left, second_right;
     logic [19:0] accum_left, accum_right, send_reverb, send_chorus;
     logic [19:0] dac_sum_left, dac_sum_right;
-    int effect_left [0:5], effect_right [0:5];
+    // Effect returns for the mix, the products scaled by 1/32. The mix adds
+    // them halved, which reads bits 20:0.
+    logic signed [20:0] effect_left [0:5], effect_right [0:5];
 
     logic [13:0] tap_address_a, tap_address_b;
     logic [15:0] tap_read_a, tap_read_b, tap_a, tap_b;
@@ -69,24 +71,27 @@ module sc55_gp (
     logic [19:0] store_value_a, store_value_b;
     logic [15:0] stored_word_a, stored_word_b;
     // Effect step registers: products, the intermediate node, the chorus
-    // fade envelope and the chorus oscillator advance.
-    int effect_product [0:3];
+    // fade envelope and the chorus oscillator advance. A gp_multiply product
+    // has 26 significant bits.
+    logic signed [25:0] effect_product [0:3];
     logic [19:0] op_value [0:3];
     logic [7:0] op_weight [0:3];
     logic [3:0] op_delayed;
     logic [19:0] effect_node;
     ramp_step_t fade_step;
-    logic [15:0] fade_level;
+    logic [14:0] fade_level;
     logic [20:0] chorus_step;
-    logic [19:0] chorus_sum;
+    logic [16:0] chorus_sum;
 
     // Voice operands, latched from the slot's registers in the first step.
     logic voice_previous_key, voice_next_key;
     logic [15:0] voice_control, voice_phase;
     logic [19:0] voice_start, voice_stop, voice_loop, voice_history;
     logic [31:0] voice_band, voice_low;
-    logic [15:0] voice_pan, voice_sends, voice_filter, voice_response;
-    logic [15:0] voice_adjust [0:2], voice_level [0:2];
+    logic [15:0] voice_pan, voice_sends, voice_filter;
+    logic [14:0] voice_response;
+    logic [15:0] voice_adjust [0:2];
+    logic [14:0] voice_level [0:2];
     logic [13:0] phase_low;
     logic [20:0] walk [0:4];
     logic [2:0] walk_count;
@@ -95,13 +100,17 @@ module sc55_gp (
     // Vivado places three replicated copies in 18 Kib block RAMs.
     (* rom_style = "distributed" *) logic [11:0] coefficient [0:2];
     logic [3:0] tap_shift [0:3];
-    int difference [0:3], scaled [0:2];
+    // The sums add these terms halved, which reads bits 20:0.
+    logic signed [20:0] difference [0:3], scaled [0:2];
     logic [19:0] history_sum, interpolation_sum;
     int filter_product [0:2];
     logic [31:0] filter_lowpass, filter_feedback, filter_highpass;
     ramp_step_t lane_step [0:2];
-    ramp_t lane [0:2];
-    int mix_product [0:3];
+    // Envelope lanes 0 and 1 give the voice gains. Lane 2, the filter
+    // envelope, gives only a level.
+    ramp_t lane [0:1];
+    logic [14:0] filter_level;
+    logic signed [25:0] mix_product [0:3];
     logic [19:0] mix_gain, mix_sample, mix_left, mix_right, mix_wet0, mix_wet1;
 
     logic [2:0] fetch_index;
@@ -315,7 +324,7 @@ module sc55_gp (
                 if (effect_slot == 24) begin
                     chorus_step <= wave_step(voice_a[31][4], voice_a[31][0], voice_a[31][2],
                                              voice_b[31][7][6], voice_b[31][7][7], voice_b[31][8][15]);
-                    chorus_sum <= 20'(voice_b[31][8][13:0]) + 20'(voice_b[voice_b[31][7][4:0]][0]);
+                    chorus_sum <= 17'(voice_b[31][8][13:0]) + 17'(voice_b[voice_b[31][7][4:0]][0]);
                 end
             end
             19, 20: begin
@@ -333,7 +342,7 @@ module sc55_gp (
         int delayed;
         delayed = unpack_delay(tap_a);
         for (int i = 0; i < 4; ++i)
-            effect_product[i] <= gp_multiply(op_delayed[i] ? delayed : int'(op_value[i]), int'(op_weight[i]));
+            effect_product[i] <= 26'(gp_multiply(op_delayed[i] ? delayed : int'(op_value[i]), int'(op_weight[i])));
     endtask
 
     // Effect step 1: the intermediate node of the phase.
@@ -342,14 +351,14 @@ module sc55_gp (
         delayed = unpack_delay(tap_a);
         case (effect_slot)
             0: fade_step <= ramp_level(fade_step);
-            1: effect_node <= allpass_node(effect_product[0] >>> 6, tap_a, |voice_b[30][4][5:4]);
+            1: effect_node <= allpass_node(int'(effect_product[0]) >>> 6, tap_a, |voice_b[30][4][5:4]);
             2: effect_node <= allpass_node(int'(voice_a[29][5]), tap_a, |voice_b[30][4][5:4]);
             3: effect_node <= allpass_node(int'(voice_a[28][0]), tap_a, |voice_b[30][4][5:4]);
             4: effect_node <= allpass_node(int'(voice_a[28][1]), tap_a, |voice_b[30][5][5:4]);
-            8, 9: effect_node <= add_scaled(int'(voice_a[28][effect_slot == 8 ? 3 : 5]), effect_product[0], 6);
-            10, 11: effect_node <= add_scaled(delayed, effect_product[0], 6);
+            8, 9: effect_node <= add_scaled(int'(voice_a[28][effect_slot == 8 ? 3 : 5]), int'(effect_product[0]), 6);
+            10, 11: effect_node <= add_scaled(delayed, int'(effect_product[0]), 6);
             14, 16: effect_node <= add_clip(delayed, int'(voice_a[28][2]));
-            19, 20: effect_node <= add_clip(delayed, ((effect_product[0] >>> 5) >>> 1) ^ 'hfffff, 1'b1);
+            19, 20: effect_node <= add_clip(delayed, ((int'(effect_product[0]) >>> 5) >>> 1) ^ 'hfffff, 1'b1);
             24: effect_node <= running && chorus_sum[16:14] != 0 && voice_b[31][7][5] ?
                                chorus_step[19:0] : voice_a[31][4];
             default: begin end
@@ -359,17 +368,17 @@ module sc55_gp (
     // Effect step 2: products of the node.
     task automatic effect_node_multiply;
         case (effect_slot)
-            0: fade_level <= ramp_finish(fade_step).level;
-            1, 2, 3, 4: effect_product[1] <= gp_multiply(int'(effect_node),
-                                                         int'(voice_b[30][effect_slot == 4 ? 5 : 4][7:0]));
-            8, 9, 10, 11: effect_product[1] <= gp_multiply(int'(effect_node), int'(voice_b[30][6][7:0]));
+            0: fade_level <= ramp_finish(fade_step, 1'b1).level;
+            1, 2, 3, 4: effect_product[1] <= 26'(gp_multiply(int'(effect_node),
+                                                             int'(voice_b[30][effect_slot == 4 ? 5 : 4][7:0])));
+            8, 9, 10, 11: effect_product[1] <= 26'(gp_multiply(int'(effect_node), int'(voice_b[30][6][7:0])));
             default: begin end
         endcase
     endtask
 
     task automatic effect_output(input int index);
-        effect_left[index] <= effect_product[0] >>> 5;
-        effect_right[index] <= effect_product[1] >>> 5;
+        effect_left[index] <= 21'(int'(effect_product[0]) >>> 5);
+        effect_right[index] <= 21'(int'(effect_product[1]) >>> 5);
     endtask
 
     // Effect step 3: register updates of the phase.
@@ -377,7 +386,7 @@ module sc55_gp (
         int delayed, chorus_phase;
         logic [19:0] allpass_out;
         delayed = unpack_delay(tap_a);
-        allpass_out = add_scaled(delayed, effect_product[1], 6);
+        allpass_out = add_scaled(delayed, int'(effect_product[1]), 6);
         case (effect_slot)
             0: begin
                 chorus_phase = int'(voice_b[31][8]);
@@ -386,9 +395,9 @@ module sc55_gp (
                 chorus_phase = 'h4000 - chorus_phase;
                 if (chorus_phase[15]) voice_b[31][10] <= 16'(chorus_phase & 'h7fff);
                 else voice_b[31][9] <= 16'(chorus_phase & 'h7fff);
-                voice_a[29][1] <= blend(effect_product[0], effect_product[1]);
-                voice_b[30][9] <= fade_level;
-                voice_a[29][0] <= blend(effect_product[2], effect_product[3]);
+                voice_a[29][1] <= blend(int'(effect_product[0]), int'(effect_product[1]));
+                voice_b[30][9] <= 16'(fade_level);
+                voice_a[29][0] <= blend(int'(effect_product[2]), int'(effect_product[3]));
             end
             1: begin voice_a[29][4] <= effect_node; voice_a[29][5] <= allpass_out; end
             2: begin voice_a[29][5] <= effect_node; voice_a[28][0] <= allpass_out; end
@@ -402,29 +411,29 @@ module sc55_gp (
                 voice_a[28][3] <= allpass_out;
                 voice_a[28][4] <= 20'(unpack_delay(tap_b));
             end
-            5: voice_a[29][2] <= blend(effect_product[0], effect_product[1]);
-            6: voice_a[29][3] <= blend(effect_product[0], effect_product[1]);
+            5: voice_a[29][2] <= blend(int'(effect_product[0]), int'(effect_product[1]));
+            6: voice_a[29][3] <= blend(int'(effect_product[0]), int'(effect_product[1]));
             7: begin
-                voice_a[28][3] <= add_scaled(int'(voice_a[28][3]), effect_product[0], 6);
-                voice_a[28][5] <= add_scaled(int'(voice_a[28][3]), effect_product[1], 6);
+                voice_a[28][3] <= add_scaled(int'(voice_a[28][3]), int'(effect_product[0]), 6);
+                voice_a[28][5] <= add_scaled(int'(voice_a[28][3]), int'(effect_product[1]), 6);
             end
             8: begin
                 voice_a[28][3] <= effect_node;
-                voice_a[28][2] <= add_scaled(int'(voice_a[28][2]), effect_product[1], 6);
+                voice_a[28][2] <= add_scaled(int'(voice_a[28][2]), int'(effect_product[1]), 6);
                 voice_a[28][1] <= 20'(delayed);
             end
             9: begin
                 voice_a[28][5] <= effect_node;
-                voice_a[28][4] <= add_scaled(int'(voice_a[28][4]), effect_product[1], 6);
+                voice_a[28][4] <= add_scaled(int'(voice_a[28][4]), int'(effect_product[1]), 6);
                 voice_a[29][4] <= 20'(delayed);
             end
             10: begin
                 voice_a[28][1] <= effect_node;
-                voice_a[29][5] <= add_scaled(int'(voice_a[28][1]), effect_product[1], 6);
+                voice_a[29][5] <= add_scaled(int'(voice_a[28][1]), int'(effect_product[1]), 6);
             end
             11: begin
                 voice_a[29][4] <= effect_node;
-                voice_a[28][0] <= add_scaled(int'(voice_a[29][4]), effect_product[1], 6);
+                voice_a[28][0] <= add_scaled(int'(voice_a[29][4]), int'(effect_product[1]), 6);
             end
             12: voice_a[28][5] <= 20'(delayed);
             13: begin
@@ -442,8 +451,8 @@ module sc55_gp (
             16: voice_a[28][2] <= add_clip(int'(effect_node), int'(voice_a[28][3]));
             17: begin effect_output(0); voice_a[29][5] <= 20'(delayed); end
             18: begin effect_output(1); voice_a[28][1] <= 20'(delayed); end
-            19: voice_a[29][5] <= add_scaled(int'(effect_node), effect_product[1] >>> 5, 1);
-            20: voice_a[28][1] <= add_scaled(int'(effect_node), effect_product[1] >>> 5, 1);
+            19: voice_a[29][5] <= add_scaled(int'(effect_node), int'(effect_product[1]) >>> 5, 1);
+            20: voice_a[28][1] <= add_scaled(int'(effect_node), int'(effect_product[1]) >>> 5, 1);
             21: effect_output(2);
             22: effect_output(3);
             23: effect_output(4);
@@ -481,11 +490,11 @@ module sc55_gp (
         voice_low <= {filter_high[slot][1], voice_a[slot][3]};
         voice_pan <= voice_b[slot][1];
         voice_sends <= voice_b[slot][2];
-        voice_response <= voice_b[slot][6];
+        voice_response <= voice_b[slot][6][14:0];
         voice_filter <= voice_b[slot][11];
         for (int i = 0; i < 3; ++i) begin
             voice_adjust[i] <= voice_b[slot][3 + i];
-            voice_level[i] <= voice_b[slot][9 + i];
+            voice_level[i] <= voice_b[slot][9 + i][14:0];
         end
     endtask
 
@@ -533,7 +542,7 @@ module sc55_gp (
         voice_key <= key;
         fetch_index <= 0;
         for (int i = 0; i < 3; ++i)
-            lane_step[i] <= ramp_start(i, voice_adjust[i], voice_level[i], active, running, envelope_count);
+            lane_step[i] <= ramp_start(i, voice_adjust[i], 16'(voice_level[i]), active, running, envelope_count);
     endtask
 
     // During the fetch, one wave step per clock yields the next tap address.
@@ -570,10 +579,10 @@ module sc55_gp (
     task automatic decode_terms;
         int term, coarse, fine, resonance;
         for (int tap = 0; tap < 4; ++tap) begin
-            difference[tap] <= (32'($signed(samples[tap])) <<< 11) >>> tap_shift[tap];
+            difference[tap] <= 21'((32'($signed(samples[tap])) <<< 11) >>> tap_shift[tap]);
             if (tap < 3) begin
                 term = gp_multiply(int'(coefficient[tap]) << 6, 32'($signed(samples[tap]))) >>> 8;
-                scaled[tap] <= (term <<< 1) >>> tap_shift[tap];
+                scaled[tap] <= 21'((term <<< 1) >>> tap_shift[tap]);
             end
         end
         coarse = int'(voice_filter[15:8]);
@@ -596,8 +605,8 @@ module sc55_gp (
         history = first == 0 ? voice_history : history_sum;
         sum = first == 0 ? voice_history : interpolation_sum;
         for (int tap = first; tap < first + 2; ++tap) begin
-            if (int'(whole_steps) > tap) history = add_scaled(int'(history), difference[tap], 1);
-            if (tap < 3) sum = add_scaled(int'(sum), scaled[tap], 1);
+            if (int'(whole_steps) > tap) history = add_scaled(int'(history), int'(difference[tap]), 1);
+            if (tap < 3) sum = add_scaled(int'(sum), int'(scaled[tap]), 1);
         end
         history_sum <= history;
         interpolation_sum <= sum;
@@ -625,22 +634,22 @@ module sc55_gp (
         logic [4:0] next_slot;
         pan = voice_active ? voice_pan : 16'b0;
         sends = voice_active ? voice_sends : 16'b0;
-        mix_product[0] <= gp_multiply(int'(mix_sample), int'(pan[15:8]));
-        mix_product[1] <= gp_multiply(int'(mix_sample), int'(pan[7:0]));
-        mix_product[2] <= gp_multiply(int'(mix_sample), int'(sends[15:8]));
-        mix_product[3] <= gp_multiply(int'(mix_sample), int'(sends[7:0]));
+        mix_product[0] <= 26'(gp_multiply(int'(mix_sample), int'(pan[15:8])));
+        mix_product[1] <= 26'(gp_multiply(int'(mix_sample), int'(pan[7:0])));
+        mix_product[2] <= 26'(gp_multiply(int'(mix_sample), int'(sends[15:8])));
+        mix_product[3] <= 26'(gp_multiply(int'(mix_sample), int'(sends[7:0])));
         left = voice_a[31][1];
         right = voice_a[31][3];
         wet0 = send_reverb;
         wet1 = send_chorus;
         next_slot = last_slot ? 5'd31 : slot + 1'b1;
         case (next_slot)
-            17: begin left = add_scaled(int'(left), effect_left[0], 1); wet1 = add_scaled(int'(wet1), effect_right[0], 1); end
-            18: begin right = add_scaled(int'(right), effect_left[1], 1); wet1 = add_scaled(int'(wet1), effect_right[1], 1); end
-            21: begin left = add_scaled(int'(left), effect_left[2], 1); wet0 = add_scaled(int'(wet0), effect_right[2], 1); end
-            22: begin right = add_scaled(int'(right), effect_left[3], 1); wet1 = add_scaled(int'(wet1), effect_right[3], 1); end
-            23: begin left = add_scaled(int'(left), effect_left[4], 1); wet0 = add_scaled(int'(wet0), effect_right[4], 1); end
-            31: begin right = add_scaled(int'(right), effect_left[5], 1); wet1 = add_scaled(int'(wet1), effect_right[5], 1); end
+            17: begin left = add_scaled(int'(left), int'(effect_left[0]), 1); wet1 = add_scaled(int'(wet1), int'(effect_right[0]), 1); end
+            18: begin right = add_scaled(int'(right), int'(effect_left[1]), 1); wet1 = add_scaled(int'(wet1), int'(effect_right[1]), 1); end
+            21: begin left = add_scaled(int'(left), int'(effect_left[2]), 1); wet0 = add_scaled(int'(wet0), int'(effect_right[2]), 1); end
+            22: begin right = add_scaled(int'(right), int'(effect_left[3]), 1); wet1 = add_scaled(int'(wet1), int'(effect_right[3]), 1); end
+            23: begin left = add_scaled(int'(left), int'(effect_left[4]), 1); wet0 = add_scaled(int'(wet0), int'(effect_right[4]), 1); end
+            31: begin right = add_scaled(int'(right), int'(effect_left[5]), 1); wet1 = add_scaled(int'(wet1), int'(effect_right[5]), 1); end
             default: begin end
         endcase
         mix_left <= left;
@@ -657,13 +666,13 @@ module sc55_gp (
             irq_channel <= slot;
             irq <= 1'b1;
         end
-        voice_b[slot][9] <= voice_active ? lane[0].level : 16'b0;
-        voice_b[slot][10] <= voice_active ? lane[1].level : 16'b0;
-        voice_b[slot][11] <= lane[2].level;
-        left = add_scaled(int'(mix_left), mix_product[0], 6);
-        right = add_scaled(int'(mix_right), mix_product[1], 6);
-        send_reverb <= add_scaled(int'(mix_wet0), mix_product[2], 6);
-        send_chorus <= add_scaled(int'(mix_wet1), mix_product[3], 6);
+        voice_b[slot][9] <= voice_active ? 16'(lane[0].level) : 16'b0;
+        voice_b[slot][10] <= voice_active ? 16'(lane[1].level) : 16'b0;
+        voice_b[slot][11] <= 16'(filter_level);
+        left = add_scaled(int'(mix_left), int'(mix_product[0]), 6);
+        right = add_scaled(int'(mix_right), int'(mix_product[1]), 6);
+        send_reverb <= add_scaled(int'(mix_wet0), int'(mix_product[2]), 6);
+        send_chorus <= add_scaled(int'(mix_wet1), int'(mix_product[3]), 6);
         if (last_slot) begin
             accum_left <= left;
             accum_right <= right;
@@ -742,8 +751,8 @@ module sc55_gp (
     endtask
 
     always_ff @(posedge clk) begin : gp_clock
-        logic [2:0] bank_a_index;
-        logic [3:0] bank_b_index;
+        automatic logic [2:0] bank_a_index;
+        automatic logic [3:0] bank_b_index;
         if (reset) begin
             state <= CLEAR_DELAY;
             step <= 0;
@@ -883,7 +892,8 @@ module sc55_gp (
                     end
                     1: begin
                         decode_terms();
-                        for (int i = 0; i < 3; ++i) lane[i] <= ramp_finish(lane_step[i]);
+                        for (int i = 0; i < 2; ++i) lane[i] <= ramp_finish(lane_step[i], i == 1);
+                        filter_level <= ramp_finish(lane_step[2], 1'b0).level;
                     end
                     2: begin
                         decode_sum(0);
@@ -929,15 +939,15 @@ module sc55_gp (
                 endcase
                 VOICE_MIX: case (step)
                     0: begin
-                        mix_product[0] <= gp_multiply(int'(filtered), int'(lane[0].gain[15:8]));
-                        mix_product[1] <= gp_multiply(int'(filtered), int'(lane[0].gain[7:1]));
+                        mix_product[0] <= 26'(gp_multiply(int'(filtered), int'(lane[0].gain[15:8])));
+                        mix_product[1] <= 26'(gp_multiply(int'(filtered), int'(lane[0].gain[7:1])));
                     end
-                    1: mix_gain <= voice_gain(mix_product[0], mix_product[1]);
+                    1: mix_gain <= voice_gain(int'(mix_product[0]), int'(mix_product[1]));
                     2: begin
-                        mix_product[0] <= gp_multiply(int'(mix_gain), int'(lane[1].gain[15:8]));
-                        mix_product[1] <= gp_multiply(int'(mix_gain), int'(lane[1].gain[7:1]));
+                        mix_product[0] <= 26'(gp_multiply(int'(mix_gain), int'(lane[1].gain[15:8])));
+                        mix_product[1] <= 26'(gp_multiply(int'(mix_gain), int'(lane[1].gain[7:1])));
                     end
-                    3: mix_sample <= voice_gain(mix_product[0], mix_product[1]);
+                    3: mix_sample <= voice_gain(int'(mix_product[0]), int'(mix_product[1]));
                     4: mix_multiply();
                     default: begin
                         mix_commit();

@@ -39,7 +39,7 @@ module pic8259 #(
     wire [7:0] irr = level_trigger ? irq_inputs : edge_pending;
     wire [7:0] requests = irr & ~imr;
     wire [7:0] service = isr & ~(special_mask ? imr : 8'b0);
-    wire [7:0] nestable = special_nested && MASTER && cascade_irq2 ? 8'h04 : 8'h00;
+    wire [7:0] nestable = special_nested && cascade_irq2 ? 8'h04 : 8'h00;
     wire [7:0] blockers = service & ~(nestable & requests);
     wire [3:0] candidate = highest(requests | blockers, lowest_priority);
     assign interrupt_request = init_state == READY && candidate[3] && !blockers[candidate[2:0]];
@@ -104,7 +104,8 @@ module pic8259 #(
                     end
                     ICW4: begin
                         master_role <= wdata[3] ? wdata[2] : MASTER;
-                        special_nested <= wdata[4];
+                        // Special fully nested mode serves the master only.
+                        special_nested <= MASTER && wdata[4];
                         auto_eoi <= wdata[1];
                         init_state <= READY;
                     end

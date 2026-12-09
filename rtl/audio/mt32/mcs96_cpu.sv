@@ -62,7 +62,6 @@ module mt32_mcs96_cpu (
     } alu_t;
 
     typedef struct packed {
-        logic       valid;
         ea_t        ea;
         logic [1:0] operands;   // operand bytes after the effective address part
         class_t     cls;
@@ -77,6 +76,11 @@ module mt32_mcs96_cpu (
         logic       autoinc;    // that form increments an odd pointer
         logic [5:0] cycles, cycles_inc;
     } decode_t;
+    // An opcode that the reference does not execute is not valid.
+    typedef struct packed {
+        logic       valid;
+        decode_t    d;
+    } decoded_t;
 
     // Base state counts for the direct, immediate, indirect, indirect with
     // increment and indexed forms of the 40h-CFh groups.
@@ -104,18 +108,19 @@ module mt32_mcs96_cpu (
         endcase
     endfunction
 
-    function automatic decode_t decode(input logic [8:0] ist);
+    function automatic decoded_t decode(input logic [8:0] ist);
         decode_t d;
+        logic valid;
         timing_t t;
         logic [7:0] op;
         op = ist[7:0];
         d = '0;
-        d.valid = 1'b1;
+        valid = 1'b1;
         d.ea = EA_NONE;
         d.cycles = 6'd4;
         if (op < 8'h20) begin
             case (op[3:0])
-                4'h0: if (op[4]) d.valid = 1'b0; else begin d.cls = C_SKIP; d.ea = EA_BYTES; d.operands = 1; end
+                4'h0: if (op[4]) valid = 1'b0; else begin d.cls = C_SKIP; d.ea = EA_BYTES; d.operands = 1; end
                 4'h1, 4'h2, 4'h3, 4'h5, 4'h6, 4'h7: begin
                     d.cls = C_UNARY;
                     d.ea = EA_BYTES;
@@ -129,19 +134,19 @@ module mt32_mcs96_cpu (
                     d.a_word = !op[4];
                 end
                 4'hc, 4'hd, 4'he: begin
-                    d.valid = !op[4];
+                    valid = !op[4];
                     d.cls = C_SHIFT;
                     d.ea = EA_IMMREG;
                     d.operands = 2;
                     d.a_word = 1'b1;
                 end
                 4'hf: begin
-                    d.valid = !op[4];
+                    valid = !op[4];
                     d.cls = C_NORML;
                     d.ea = EA_BYTES;
                     d.operands = 2;
                 end
-                default: d.valid = 1'b0;  // XCH, XCHB and holes
+                default: valid = 1'b0;  // XCH, XCHB and holes
             endcase
         end else if (op < 8'h30) begin
             d.cls = op[3] ? C_SCALL : C_SJMP;
@@ -181,10 +186,10 @@ module mt32_mcs96_cpu (
                     d.cls = C_ST;
                     d.a_word = !op[2];
                     d.d_word = !op[2];
-                    d.valid = op[1:0] != 2'b01;
+                    valid = op[1:0] != 2'b01;
                 end
                 8'hc8: begin d.cls = C_PUSH; d.a_word = 1'b1; end
-                default: begin d.cls = C_POP; d.a_word = 1'b1; d.valid = op[1:0] != 2'b01; end
+                default: begin d.cls = C_POP; d.a_word = 1'b1; valid = op[1:0] != 2'b01; end
             endcase
             case (op[1:0])
                 2'b00: begin d.ea = EA_BYTES; d.cycles = t.dir; end
@@ -214,10 +219,10 @@ module mt32_mcs96_cpu (
                 8'hf3: begin d.cls = C_POPF; d.cycles = 6'd9; end
                 8'hf7: begin d.cls = C_TRAP; d.cycles = 6'd21; end
                 8'hf8, 8'hf9, 8'hfa, 8'hfb, 8'hfc, 8'hfd, 8'hff: d.cls = C_FLAG;
-                default: d.valid = 1'b0;
+                default: valid = 1'b0;
             endcase
         end
-        return d;
+        return '{valid: valid, d: d};
     endfunction
 
     typedef enum logic [2:0] {A_FETCH, A_RREG, A_WREG, A_RANY, A_WANY} access_t;
@@ -235,8 +240,11 @@ module mt32_mcs96_cpu (
     // Register file 18h-FFh as two byte lanes with asynchronous reads; words
     // 0-11 are unused. A write is requested in one clock and lands at the end
     // of the next, before any read that a later state starts can be used.
-    logic [7:0] rf_lo [0:127];
-    logic [7:0] rf_hi [0:127];
+    // Distributed RAM: a read starts the effective address and access decode
+    // in the same clock, which block RAM's slower output would not leave
+    // time for.
+    (* ram_style = "distributed" *) logic [7:0] rf_lo [0:127];
+    (* ram_style = "distributed" *) logic [7:0] rf_hi [0:127];
     logic [15:0] rf_wdata;
     logic [6:0] rf_waddr, rf_raddr, init_count;
     logic rf_we_lo, rf_we_hi;
@@ -250,9 +258,7 @@ module mt32_mcs96_cpu (
     logic [31:0] tmp;
     logic [7:0] op2, op3, opi;
     logic [3:0] ist;   // low opcode bits that select the operation in a class
-    /* verilator lint_off UNUSEDSIGNAL */
-    decode_t dec;      // its valid bit is only checked at decode
-    /* verilator lint_on UNUSEDSIGNAL */
+    decode_t dec;
     logic next_noirq;
     logic [5:0] states;
 
@@ -285,6 +291,7 @@ module mt32_mcs96_cpu (
     wire state_t post_next = dec.indirect ? X_POST : DONE;
 
     assign trace_psw = psw;
+    assign trace_irq = irq_ack;
     assign exec_states = states;
 
     // Multiplier with registered operands and product.
@@ -332,21 +339,180 @@ module mt32_mcs96_cpu (
         return {p, r};
     endfunction
 
-    always_ff @(posedge clk) begin
-        logic [7:0] b;
-        logic [15:0] v1, r16, p, offset;
-        logic [31:0] lv, lr;
-        logic [5:0] n;
-        logic ovf, taken, word;
-        logic [4:0] cnt;
+    // Two steps of the restoring division: {dividend and quotient, remainder}.
+    function automatic logic [48:0] div_step(input logic [31:0] n, input logic [16:0] r,
+                                             input logic [15:0] d);
+        logic [31:0] lv;
         logic [16:0] rr;
-        logic [31:0] lq;
-        logic [32:0] wide;
-        logic neg_n, neg_d;
-        logic body, alu, stack;
-        logic [15:0] body1, alu_a, alu_b, stack_addr;
-        logic [7:0] body2, body3;
+        lv = n;
+        rr = r;
+        for (int k = 0; k < 2; ++k) begin
+            rr = {rr[15:0], lv[31]};
+            lv = {lv[30:0], 1'b0};
+            if (rr >= {1'b0, d}) begin
+                rr = rr - {1'b0, d};
+                lv[0] = 1'b1;
+            end
+        end
+        return {lv, rr};
+    endfunction
 
+    // NOT, NEG, DEC, INC, EXT and their byte forms: {PSW, result}.
+    function automatic logic [31:0] unary(input logic [2:0] op, input logic word, input logic [15:0] v1,
+                                          input logic [15:0] psw_in);
+        logic [15:0] r16, p;
+        p = psw_in;
+        r16 = v1;
+        case (op)
+            3'h2: begin  // NOT
+                r16 = ~v1;
+                p[F_Z] = word ? r16 == 0 : r16[7:0] == 0;
+                p[F_N] = word ? r16[15] : r16[7];
+                p[F_V] = 1'b0;
+                p[F_C] = 1'b0;
+            end
+            3'h6: begin  // EXT, EXTB
+                p[F_Z] = word ? v1 == 0 : v1[7:0] == 0;
+                p[F_N] = word ? v1[15] : v1[7];
+                p[F_V] = 1'b0;
+                p[F_C] = 1'b0;
+                r16 = word ? {16{v1[15]}} : sext8(v1[7:0]);
+            end
+            default: begin  // NEG, DEC, INC
+                if (op == 3'h3) {p, r16} = arith(word, 1'b1, 1'b0, 16'h0000, v1, psw_in);
+                else {p, r16} = arith(word, op != 3'h7, 1'b0, v1, 16'h0001, psw_in);
+            end
+        endcase
+        return {p, r16};
+    endfunction
+
+    // SHR, SHL, SHRA and their byte and long forms by n.
+    typedef struct packed {
+        logic [15:0] p;     // PSW
+        logic [31:0] lr;    // long result
+        logic [15:0] r16;   // word or byte result
+    } shift_t;
+    function automatic shift_t shift(input logic [2:0] op, input logic word, input logic [5:0] n,
+                                     input logic [15:0] high, low, input logic [15:0] psw_in);
+        logic [15:0] v1, r16, p;
+        logic [31:0] lv, lr;
+        p = psw_in;
+        p[F_Z] = 1'b0;
+        p[F_N] = 1'b0;
+        p[F_C] = 1'b0;
+        p[F_V] = 1'b0;
+        p[F_ST] = 1'b0;
+        r16 = 16'h0000;
+        if (op[2]) begin
+            lv = {high, low};
+            case (op[1:0])
+                2'b00: begin
+                    if (n >= 2 && (lv & (32'hffffffff >> (33 - n))) != 0) p[F_ST] = 1'b1;
+                    if (n >= 1 && lv[n - 1]) p[F_C] = 1'b1;
+                    lr = lv >> n;
+                end
+                2'b01: begin
+                    if (n >= 2 && (lv & (32'hffffffff << (33 - n))) != 0) p[F_ST] = 1'b1;
+                    if (n >= 1 && lv[32 - n]) p[F_C] = 1'b1;
+                    lr = lv << n;
+                end
+                default: begin
+                    if (n >= 2 && (lv & (32'hffffffff >> (33 - n))) != 0) p[F_ST] = 1'b1;
+                    if (n >= 1 && lv[n - 1]) p[F_C] = 1'b1;
+                    lr = 32'($signed(lv) >>> n);
+                end
+            endcase
+            p[F_Z] = lr == 0;
+            p[F_N] = lr[31];
+        end else begin
+            v1 = word ? high : {8'h00, high[7:0]};
+            if (word) begin
+                case (op[1:0])
+                    2'b01: begin
+                        if (n >= 2 && (32'(v1) & (32'h0000ffff << (n <= 16 ? 17 - n : 0))) != 0) p[F_ST] = 1'b1;
+                        if (n >= 1 && n <= 16 && v1[16 - n]) p[F_C] = 1'b1;
+                        lr = 32'(v1) << n;
+                        r16 = lr[15:0];
+                    end
+                    default: begin
+                        if (n >= 2 && (v1 & (16'hffff >> (n <= 16 ? 17 - n : 0))) != 0) p[F_ST] = 1'b1;
+                        if (n >= 1 && n <= 16 && v1[n - 1]) p[F_C] = 1'b1;
+                        lr = op[1] ? 32'($signed({{16{v1[15]}}, v1}) >>> n) : 32'(v1) >> n;
+                        r16 = lr[15:0];
+                    end
+                endcase
+                p[F_Z] = r16 == 0;
+                p[F_N] = r16[15];
+            end else begin
+                case (op[1:0])
+                    2'b01: begin
+                        if (n >= 2 && (32'(v1) & (32'h000000ff << (n <= 8 ? 9 - n : 0))) != 0) p[F_ST] = 1'b1;
+                        if (n >= 1 && n <= 8 && v1[8 - n]) p[F_C] = 1'b1;
+                        lr = 32'(v1) << n;
+                    end
+                    default: begin
+                        if (n >= 2 && (v1 & (16'h00ff >> (n <= 8 ? 9 - n : 0))) != 0) p[F_ST] = 1'b1;
+                        if (n >= 1 && n <= 8 && v1[n - 1]) p[F_C] = 1'b1;
+                        lr = op[1] ? 32'($signed({{24{v1[7]}}, v1[7:0]}) >>> n) : 32'(v1) >> n;
+                    end
+                endcase
+                r16 = {8'h00, lr[7:0]};
+                p[F_Z] = r16[7:0] == 0;
+                p[F_N] = r16[7];
+            end
+        end
+        return '{p: p, lr: lr, r16: r16};
+    endfunction
+
+    // NORML: the shift that brings the top set bit to bit 31, at most 31.
+    function automatic logic [4:0] norml_count(input logic [31:0] lv);
+        logic [4:0] cnt;
+        cnt = 5'd31;
+        for (int k = 30; k >= 0; --k) if (lv[31 - k]) cnt = 5'(k);
+        return cnt;
+    endfunction
+
+    // Results of the multi-clock bodies, from the registered operands and
+    // the access data of this clock.
+    wire [48:0] div_next = div_step(div_n, div_r, div_d);
+    wire [31:0] unary_result = unary(ist[2:0], dec.a_word, acc_rdata, psw);
+    wire [5:0] shift_n = op1[5:0];
+    shift_t shift_result;
+    assign shift_result = shift(ist[2:0], dec.a_word, shift_n, acc_rdata, vb, psw);
+    wire [31:0] norml_lv = {acc_rdata, vb};
+    wire [4:0] norml_cnt = norml_count(norml_lv);
+    wire [31:0] norml_lr = norml_lv << norml_cnt;
+    wire jbit_taken = acc_rdata[{1'b0, ist[2:0]}] == ist[3];
+    wire [7:0] djnz_count = acc_rdata[7:0] - 8'd1;
+
+    // Signs, quotient, remainder and overflow of a finished division.
+    wire neg_n = dec.a_word ? vb_high[15] : vb[15];
+    wire neg_d = dec.a_word ? va[15] : va[7];
+    // The overflow checks look at the full quotient; the results keep the
+    // low 16 bits. A negative divisor converts to 2^32 - |d|, so the
+    // remainder subtracts it at most once.
+    wire [31:0] div_quotient = div_second ? div_q : div_n;
+    wire [31:0] div_signed = neg_n != neg_d ? -div_quotient : div_quotient;
+    // Only the carry and the low half of the sum are read.
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [32:0] div_wide = {1'b0, vb_high, vb} + {17'h00000, -va};
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [15:0] div_lq = dec.sgn ? div_signed[15:0] : div_quotient[15:0];
+    wire [15:0] div_lr = !dec.sgn ? div_r[15:0] :
+                         dec.a_word ? (neg_d ? (div_wide[32] ? div_wide[15:0] : vb[15:0]) : div_r[15:0]) :
+                         neg_n ? -div_r[15:0] : div_r[15:0];
+    wire div_ovf = !dec.sgn ? (dec.a_word ? div_quotient > 32'h0000ffff : div_quotient > 32'h000000ff) :
+                   dec.a_word ? $signed(div_signed) > 32'sd32767 || $signed(div_signed) < -32'sd32768 :
+                   $signed(div_signed[15:0]) > 16'sd127 || $signed(div_signed[15:0]) < -16'sd128;
+
+    // The operands of the body, the last ALU operand or the new stack pointer
+    // of a call or push are complete in this clock, and the next step starts
+    // in the same clock (see the end of the state machine).
+    wire [15:0] offset = opi[0] ? {ob[1], ob[0]} : sext8(ob[0]);
+    logic body, alu, stack;
+    logic [15:0] body1, alu_a, alu_b, stack_addr;
+    logic [7:0] body2, body3;
+    always_comb begin
         stack = 1'b0;
         stack_addr = tmp16;
         alu = 1'b0;
@@ -356,10 +522,52 @@ module mt32_mcs96_cpu (
         body1 = op1;
         body2 = op2;
         body3 = op3;
+        case (state)
+            OPERANDS: case (dec.ea)
+                EA_REL8: begin body = 1'b1; body1 = sext8(ob[0]); body2 = op2; body3 = op3; end
+                EA_REL11: begin body = 1'b1; body1 = {{5{ist[2]}}, ist[2:0], ob[0]}; body2 = op2; body3 = op3; end
+                EA_REL16: begin body = 1'b1; body1 = {ob[1], ob[0]}; body2 = op2; body3 = op3; end
+                EA_RREL8: begin body = 1'b1; body1 = sext8(ob[1]); body2 = ob[0]; body3 = op3; end
+                EA_BYTES: begin body = 1'b1; body1 = {8'h00, ob[0]}; body2 = ob[1]; body3 = ob[2]; end
+                // A count below 10h is immediate.
+                EA_IMMREG: if (ob[0] < 8'h10) begin body = 1'b1; body1 = {8'h00, ob[0]}; body2 = ob[1]; body3 = op3; end
+                EA_IMMW: begin body = 1'b1; body1 = {ob[1], ob[0]}; body2 = ob[2]; body3 = ob[3]; end
+                EA_IND, EA_IND1N: begin end
+                default: if (opi[7:1] == 0) begin  // EA_IDX without an index register
+                    body = 1'b1;
+                    body1 = offset;
+                    body2 = opi[0] ? ob[2] : ob[1];
+                    body3 = opi[0] ? ob[3] : ob[2];
+                end
+            endcase
+            EA_POINTER: begin body = 1'b1; body1 = acc_rdata; body2 = op2; body3 = op3; end
+            EA_INDEX_ADD: begin body = 1'b1; body1 = op1 + acc_rdata; body2 = op2; body3 = op3; end
+            EA_COUNT_READ: begin body = 1'b1; body1 = {11'b0, acc_rdata[4:0]}; body2 = op2; body3 = op3; end
+            X_START: begin body = 1'b1; body1 = op1; body2 = op2; body3 = op3; end
+            // The loads need no B operand.
+            X_A: if (dec.cls == C_ALU && (dec.alu == OP_LD || dec.alu == OP_LDZE || dec.alu == OP_LDSE)) begin
+                alu = 1'b1;
+                alu_a = dec.a_word ? acc_rdata : {8'h00, acc_rdata[7:0]};
+            end
+            X_B: if (dec.cls == C_ALU) begin
+                alu = 1'b1;
+                alu_b = acc_rdata;
+            end
+            // A call's or PUSHF's external stack write needs nothing that the
+            // SP write changes, so it starts at once.
+            X_STACK: if (dec.cls != C_PUSH && acc_rdata - 16'd2 >= 16'h0100) begin
+                stack = 1'b1;
+                stack_addr = acc_rdata - 16'd2;
+            end
+            X_STACK_WRITE: stack = 1'b1;
+            default: begin end
+        endcase
+    end
+
+    always_ff @(posedge clk) begin
         exec_done <= 1'b0;
         irq_ack <= 1'b0;
         trace_insn <= 1'b0;
-        trace_irq <= 1'b0;
         rf_we_lo <= 1'b0;
         rf_we_hi <= 1'b0;
 
@@ -401,7 +609,6 @@ module mt32_mcs96_cpu (
                     end else if (!next_noirq && irq_requested) begin
                         for (int l = 0; l < 8; ++l) if (irq_pending[l]) irq_level <= 3'(l);
                         irq_ack <= 1'b1;
-                        trace_irq <= 1'b1;
                         read_reg(1'b1, 8'h18, IRQ_SP);
                     end else begin
                         trace_insn <= 1'b1;
@@ -431,20 +638,15 @@ module mt32_mcs96_cpu (
                 end
                 OPERANDS: begin
                     case (dec.ea)
-                        EA_REL8: begin body = 1'b1; body1 = sext8(ob[0]); body2 = op2; body3 = op3; end
-                        EA_REL11: begin body = 1'b1; body1 = {{5{ist[2]}}, ist[2:0], ob[0]}; body2 = op2; body3 = op3; end
-                        EA_REL16: begin body = 1'b1; body1 = {ob[1], ob[0]}; body2 = op2; body3 = op3; end
-                        EA_RREL8: begin body = 1'b1; body1 = sext8(ob[1]); body2 = ob[0]; body3 = op3; end
-                        EA_BYTES: begin body = 1'b1; body1 = {8'h00, ob[0]}; body2 = ob[1]; body3 = ob[2]; end
+                        // The body starts at once (body).
+                        EA_REL8, EA_REL11, EA_REL16, EA_RREL8, EA_BYTES, EA_IMMW: begin end
                         EA_IMMREG: begin
                             // A count of 10h or more names the register that
                             // holds it.
                             op1 <= {8'h00, ob[0]};
                             op2 <= ob[1];
                             if (ob[0] >= 8'h10) read_reg(1'b0, ob[0], EA_COUNT_READ);
-                            else begin body = 1'b1; body1 = {8'h00, ob[0]}; body2 = ob[1]; body3 = op3; end
                         end
-                        EA_IMMW: begin body = 1'b1; body1 = {ob[1], ob[0]}; body2 = ob[2]; body3 = ob[3]; end
                         EA_IND, EA_IND1N: begin
                             opi <= dec.ea == EA_IND1N ? {ob[0][7:1], 1'b0} : ob[0];
                             op2 <= ob[1];
@@ -452,21 +654,16 @@ module mt32_mcs96_cpu (
                             read_reg(1'b1, ob[0], EA_POINTER);
                         end
                         default: begin  // EA_IDX
-                            offset = opi[0] ? {ob[1], ob[0]} : sext8(ob[0]);
                             op1 <= offset;
                             op2 <= opi[0] ? ob[2] : ob[1];
                             op3 <= opi[0] ? ob[3] : ob[2];
                             opi[0] <= 1'b0;
                             if (opi[7:1] != 0) read_reg(1'b1, {opi[7:1], 1'b0}, EA_INDEX_ADD);
-                            else begin body = 1'b1; body1 = offset; body2 = opi[0] ? ob[2] : ob[1]; body3 = opi[0] ? ob[3] : ob[2]; end
                         end
                     endcase
                 end
-                EA_POINTER: begin body = 1'b1; body1 = acc_rdata; body2 = op2; body3 = op3; end
-                EA_INDEX_ADD: begin body = 1'b1; body1 = op1 + acc_rdata; body2 = op2; body3 = op3; end
-                EA_COUNT_READ: begin body = 1'b1; body1 = {11'b0, acc_rdata[4:0]}; body2 = op2; body3 = op3; end
-
-                X_START: begin body = 1'b1; body1 = op1; body2 = op2; body3 = op3; end
+                // The operands are complete; the body starts (body).
+                EA_POINTER, EA_INDEX_ADD, EA_COUNT_READ, X_START: begin end
 
                 // ALU, multiply, divide and store bodies.
                 X_A: begin
@@ -476,8 +673,7 @@ module mt32_mcs96_cpu (
                     end else if (dec.cls == C_DIV && (dec.a_word ? acc_rdata == 0 : acc_rdata[7:0] == 0)) begin
                         go(post_next);
                     end else if (dec.cls == C_ALU && (dec.alu == OP_LD || dec.alu == OP_LDZE || dec.alu == OP_LDSE)) begin
-                        alu = 1'b1;
-                        alu_a = dec.a_word ? acc_rdata : {8'h00, acc_rdata[7:0]};
+                        // The loads go straight to the ALU (alu).
                     end else if (dec.cls == C_DIV) begin
                         read_reg(1'b1, op2, dec.a_word ? X_B_HIGH : X_B);
                     end else begin
@@ -491,10 +687,8 @@ module mt32_mcs96_cpu (
                 X_B: begin
                     if (dec.cls == C_DIV && dec.a_word) vb_high <= acc_rdata;
                     else vb <= acc_rdata;
-                    if (dec.cls == C_ALU) begin
-                        alu = 1'b1;
-                        alu_b = acc_rdata;
-                    end else state <= X_COMPUTE;
+                    // The ALU operations start at once (alu).
+                    if (dec.cls != C_ALU) state <= X_COMPUTE;
                 end
                 X_COMPUTE: begin
                     case (dec.cls)
@@ -541,24 +735,11 @@ module mt32_mcs96_cpu (
                 // comes from the state count, so the clocks spent here only
                 // use the CPU's share of fabric time.
                 X_DIV: begin
-                    lv = div_n;
-                    rr = div_r;
-                    for (int k = 0; k < 2; ++k) begin
-                        rr = {rr[15:0], lv[31]};
-                        lv = {lv[30:0], 1'b0};
-                        if (rr >= {1'b0, div_d}) begin
-                            rr = rr - {1'b0, div_d};
-                            lv[0] = 1'b1;
-                        end
-                    end
-                    div_n <= lv;
-                    div_r <= rr;
+                    {div_n, div_r} <= div_next;
                     div_count <= div_count + 1'b1;
                     if (div_count == 5'd15) state <= X_DIV_SIGNED;
                 end
                 X_DIV_SIGNED: begin
-                    neg_n = dec.a_word ? vb_high[15] : vb[15];
-                    neg_d = dec.a_word ? va[15] : va[7];
                     if (dec.sgn && dec.a_word && !div_second && neg_n && !neg_d) begin
                         // DIV takes the remainder of the unsigned dividend
                         // by the sign-extended divisor, which for a positive
@@ -570,33 +751,14 @@ module mt32_mcs96_cpu (
                         div_second <= 1'b1;
                         state <= X_DIV;
                     end else begin
-                        lq = div_second ? div_q : div_n;
-                        lr = {16'h0000, div_r[15:0]};
-                        ovf = 1'b0;
-                        if (!dec.sgn) begin
-                            ovf = dec.a_word ? lq > 32'h0000ffff : lq > 32'h000000ff;
-                        end else if (dec.a_word) begin
-                            if (neg_n != neg_d) lq = -lq;
-                            ovf = $signed(lq) > 32'sd32767 || $signed(lq) < -32'sd32768;
-                            // A negative divisor converts to 2^32 - |d|, so the
-                            // remainder subtracts it at most once.
-                            if (neg_d) begin
-                                wide = {1'b0, vb_high, vb} + {17'h00000, -va};
-                                lr = wide[32] ? wide[31:0] : {vb_high, vb};
-                            end
-                        end else begin
-                            if (neg_n != neg_d) lq = -lq;
-                            ovf = $signed(lq[15:0]) > 16'sd127 || $signed(lq[15:0]) < -16'sd128;
-                            if (neg_n) lr = -lr;
-                        end
-                        if (ovf) begin
+                        if (div_ovf) begin
                             psw[F_V] <= 1'b1;
                             psw[F_VT] <= 1'b1;
                         end
                         if (dec.a_word) begin
-                            tmp <= {lr[15:0], lq[15:0]};
-                            write_reg(1'b1, op2, lq[15:0], X_WRITE_HIGH);
-                        end else write_reg(1'b1, op2, {lr[7:0], lq[7:0]}, post_next);
+                            tmp <= {div_lr[15:0], div_lq[15:0]};
+                            write_reg(1'b1, op2, div_lq[15:0], X_WRITE_HIGH);
+                        end else write_reg(1'b1, op2, {div_lr[7:0], div_lq[7:0]}, post_next);
                     end
                 end
                 X_WRITE_HIGH: write_reg(1'b1, (dec.three ? op3 : op2) + 8'd2, tmp[31:16], post_next);
@@ -609,152 +771,50 @@ module mt32_mcs96_cpu (
                 end
 
                 X_UNARY: begin
-                    v1 = acc_rdata;
-                    p = psw;
-                    r16 = v1;
-                    word = dec.a_word;
-                    case (ist[2:0])
-                        3'h2: begin  // NOT
-                            r16 = ~v1;
-                            p[F_Z] = word ? r16 == 0 : r16[7:0] == 0;
-                            p[F_N] = word ? r16[15] : r16[7];
-                            p[F_V] = 1'b0;
-                            p[F_C] = 1'b0;
-                        end
-                        3'h6: begin  // EXT, EXTB
-                            p[F_Z] = word ? v1 == 0 : v1[7:0] == 0;
-                            p[F_N] = word ? v1[15] : v1[7];
-                            p[F_V] = 1'b0;
-                            p[F_C] = 1'b0;
-                            r16 = word ? {16{v1[15]}} : sext8(v1[7:0]);
-                        end
-                        default: begin  // NEG, DEC, INC
-                            if (ist[2:0] == 3'h3) {p, r16} = arith(word, 1'b1, 1'b0, 16'h0000, v1, psw);
-                            else {p, r16} = arith(word, ist[2:0] != 3'h7, 1'b0, v1, 16'h0001, psw);
-                        end
-                    endcase
-                    psw <= p;
-                    if (ist[2:0] == 3'h6 && word) write_reg(1'b1, op1[7:0] + 8'd2, r16, DONE);
-                    else write_reg(word || ist[2:0] == 3'h6, op1[7:0], r16, DONE);
+                    psw <= unary_result[31:16];
+                    if (ist[2:0] == 3'h6 && dec.a_word) write_reg(1'b1, op1[7:0] + 8'd2, unary_result[15:0], DONE);
+                    else write_reg(dec.a_word || ist[2:0] == 3'h6, op1[7:0], unary_result[15:0], DONE);
                 end
                 X_SHIFT_HIGH: begin
                     vb <= acc_rdata;
                     read_reg(1'b1, op2 + 8'd2, dec.cls == C_NORML ? X_NORML : X_SHIFT);
                 end
                 X_SHIFT: begin
-                    n = op1[5:0];
-                    p = psw;
-                    p[F_Z] = 1'b0;
-                    p[F_N] = 1'b0;
-                    p[F_C] = 1'b0;
-                    p[F_V] = 1'b0;
-                    p[F_ST] = 1'b0;
+                    psw <= shift_result.p;
                     if (ist[2]) begin
-                        lv = {acc_rdata, vb};
-                        case (ist[1:0])
-                            2'b00: begin
-                                if (n >= 2 && (lv & (32'hffffffff >> (33 - n))) != 0) p[F_ST] = 1'b1;
-                                if (n >= 1 && lv[n - 1]) p[F_C] = 1'b1;
-                                lr = lv >> n;
-                            end
-                            2'b01: begin
-                                if (n >= 2 && (lv & (32'hffffffff << (33 - n))) != 0) p[F_ST] = 1'b1;
-                                if (n >= 1 && lv[32 - n]) p[F_C] = 1'b1;
-                                lr = lv << n;
-                            end
-                            default: begin
-                                if (n >= 2 && (lv & (32'hffffffff >> (33 - n))) != 0) p[F_ST] = 1'b1;
-                                if (n >= 1 && lv[n - 1]) p[F_C] = 1'b1;
-                                lr = 32'($signed(lv) >>> n);
-                            end
-                        endcase
-                        p[F_Z] = lr == 0;
-                        p[F_N] = lr[31];
-                        tmp <= lr;
-                        psw <= p;
-                        write_reg(1'b1, op2, lr[15:0], X_WRITE_HIGH);
-                    end else begin
-                        v1 = dec.a_word ? acc_rdata : {8'h00, acc_rdata[7:0]};
-                        if (dec.a_word) begin
-                            case (ist[1:0])
-                                2'b01: begin
-                                    if (n >= 2 && (32'(v1) & (32'h0000ffff << (n <= 16 ? 17 - n : 0))) != 0) p[F_ST] = 1'b1;
-                                    if (n >= 1 && n <= 16 && v1[16 - n]) p[F_C] = 1'b1;
-                                    lr = 32'(v1) << n;
-                                    r16 = lr[15:0];
-                                end
-                                default: begin
-                                    if (n >= 2 && (v1 & (16'hffff >> (n <= 16 ? 17 - n : 0))) != 0) p[F_ST] = 1'b1;
-                                    if (n >= 1 && n <= 16 && v1[n - 1]) p[F_C] = 1'b1;
-                                    lr = ist[1] ? 32'($signed({{16{v1[15]}}, v1}) >>> n) : 32'(v1) >> n;
-                                    r16 = lr[15:0];
-                                end
-                            endcase
-                            p[F_Z] = r16 == 0;
-                            p[F_N] = r16[15];
-                        end else begin
-                            case (ist[1:0])
-                                2'b01: begin
-                                    if (n >= 2 && (32'(v1) & (32'h000000ff << (n <= 8 ? 9 - n : 0))) != 0) p[F_ST] = 1'b1;
-                                    if (n >= 1 && n <= 8 && v1[8 - n]) p[F_C] = 1'b1;
-                                    lr = 32'(v1) << n;
-                                end
-                                default: begin
-                                    if (n >= 2 && (v1 & (16'h00ff >> (n <= 8 ? 9 - n : 0))) != 0) p[F_ST] = 1'b1;
-                                    if (n >= 1 && n <= 8 && v1[n - 1]) p[F_C] = 1'b1;
-                                    lr = ist[1] ? 32'($signed({{24{v1[7]}}, v1[7:0]}) >>> n) : 32'(v1) >> n;
-                                end
-                            endcase
-                            r16 = {8'h00, lr[7:0]};
-                            p[F_Z] = r16[7:0] == 0;
-                            p[F_N] = r16[7];
-                        end
-                        psw <= p;
-                        write_reg(dec.a_word, op2, r16, DONE);
-                    end
-                    states <= n != 0 ? 6'd7 + n : 6'd8;
+                        tmp <= shift_result.lr;
+                        write_reg(1'b1, op2, shift_result.lr[15:0], X_WRITE_HIGH);
+                    end else write_reg(dec.a_word, op2, shift_result.r16, DONE);
+                    states <= shift_n != 0 ? 6'd7 + shift_n : 6'd8;
                 end
                 X_NORML: begin
-                    lv = {acc_rdata, vb};
-                    cnt = 5'd31;
-                    for (int k = 30; k >= 0; --k) if (lv[31 - k]) cnt = 5'(k);
-                    lr = lv << cnt;
-                    tmp <= lr;
-                    psw[F_Z] <= lr == 0;
+                    tmp <= norml_lr;
+                    psw[F_Z] <= norml_lr == 0;
                     psw[F_N] <= 1'b0;
                     psw[F_C] <= 1'b0;
-                    states <= 6'd11 + 6'(cnt);
-                    write_reg(1'b0, op1[7:0], {11'b0, cnt}, X_NORML_WRITE);
+                    states <= 6'd11 + 6'(norml_cnt);
+                    write_reg(1'b0, op1[7:0], {11'b0, norml_cnt}, X_NORML_WRITE);
                 end
                 X_NORML_WRITE: write_reg(1'b1, op2, tmp[15:0], X_NORML_WRITE2);
                 X_NORML_WRITE2: write_reg(1'b1, op2 + 8'd2, tmp[31:16], DONE);
                 X_JBIT: begin
-                    taken = acc_rdata[{1'b0, ist[2:0]}] == ist[3];
-                    if (taken) pc <= pc + op1;
-                    states <= taken ? 6'd9 : 6'd5;
+                    if (jbit_taken) pc <= pc + op1;
+                    states <= jbit_taken ? 6'd9 : 6'd5;
                     finish();
                 end
                 X_DJNZ: begin
-                    b = acc_rdata[7:0] - 8'd1;
-                    if (b != 0) pc <= pc + op1;
-                    states <= b != 0 ? 6'd9 : 6'd5;
-                    write_reg(1'b0, op2, {8'h00, b}, DONE);
+                    if (djnz_count != 0) pc <= pc + op1;
+                    states <= djnz_count != 0 ? 6'd9 : 6'd5;
+                    write_reg(1'b0, op2, {8'h00, djnz_count}, DONE);
                 end
 
                 // Stack: push forms, calls, PUSHF and TRAP.
                 X_STACK: begin
                     tmp16 <= acc_rdata - 16'd2;
                     write_reg(1'b1, 8'h18, acc_rdata - 16'd2, X_STACK_WRITE);
-                    // A call's or PUSHF's external stack write needs nothing
-                    // that the SP write changes, so it starts at once.
-                    if (dec.cls != C_PUSH && acc_rdata - 16'd2 >= 16'h0100) begin
-                        stack = 1'b1;
-                        stack_addr = acc_rdata - 16'd2;
-                    end
                 end
-                X_STACK_WRITE: begin
-                    stack = 1'b1;
-                end
+                // The external stack access starts (stack).
+                X_STACK_WRITE: begin end
                 X_STACK_DATA: begin
                     op1 <= acc_rdata;
                     write_any(1'b1, tmp16, acc_rdata, post_next);
@@ -1019,11 +1079,13 @@ module mt32_mcs96_cpu (
 
     // Decode the opcode and fetch the operand bytes that follow it.
     task automatic begin_operands(input logic [8:0] code);
+        decoded_t x;
         decode_t d;
-        d = decode(code);
+        x = decode(code);
+        d = x.d;
         ist <= code[3:0];
         dec <= d;
-        if (!d.valid) begin
+        if (!x.valid) begin
             // The reference loops forever on these opcodes.
             halted <= 1'b1;
             states <= 6'd4;

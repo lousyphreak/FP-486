@@ -46,7 +46,7 @@ module sb_resampler #(
     // history fills with copies within 45 ms.
     localparam logic [23:0] MIN_STEP = 24'h100000;
     // The offset moves toward a whole sample by 2^-16 sample per request.
-    localparam logic signed [39:0] SLEW = 40'sd256;
+    localparam logic signed [39:0] SLEW_STEP = 40'sd256;
 
     // Right half of the kernel, 1/256 input sample apart, in 11 RAMB36 tiles.
     (* rom_style = "block" *) logic [21:0] weights [0:16383];
@@ -111,8 +111,8 @@ module sb_resampler #(
     always_ff @(posedge clk) begin
         dsp_position <= {frame_used, phase_s, 8'd0};
         free_position <= position + {16'd0, free_step};
-        slewed_offset <= offset < whole_offset - SLEW ? offset + SLEW :
-                         offset > whole_offset + SLEW ? offset - SLEW : whole_offset;
+        slewed_offset <= offset < whole_offset - SLEW_STEP ? offset + SLEW_STEP :
+                         offset > whole_offset + SLEW_STEP ? offset - SLEW_STEP : whole_offset;
         new_offset <= gap < -40'sh2000000 ? -40'sh2000000 : gap > 40'sh0ffffff ? 40'sh0ffffff : gap;
         resume_position <= gap < -40'sh2000000 ? dsp_position - 40'h2000000 :
                            gap > 40'sh0ffffff ? dsp_position + 40'h0ffffff : free_position;
@@ -175,16 +175,19 @@ module sb_resampler #(
     // Filter pipeline: read, weight difference, scaled difference,
     // interpolated weight, products, sums.
     logic [6:0] tap;
-    logic [15:0] base, age;
+    logic [7:0] base;
+    logic [15:0] age;
     logic [7:0] phase, fraction;
     logic [7:0] fresh_d;
     logic [31:0] held_d;
     logic [5:0] valid_pipe;
     logic [21:0] weight_a, weight_b;
     logic zero_a, zero_b;
-    logic [31:0] sample, sample_d1, sample_d2, sample_d3;
+    logic [31:0] sample, sample_d1;
+    logic signed [15:0] left_d2, right_d2, left_d3, right_d3;
     logic signed [22:0] weight_delta, a_d1, a_d2;
-    logic signed [31:0] delta_product;
+    // A 23-bit by 9-bit product, which 31 bits hold.
+    logic signed [30:0] delta_product;
     logic signed [22:0] weight;
     logic signed [38:0] product_left, product_right;
     logic signed [45:0] sum_left, sum_right;
@@ -210,7 +213,7 @@ module sb_resampler #(
         weight_b <= weights[address_b[13:0]];
         zero_a <= address_a[14];
         zero_b <= address_b[14];
-        sample <= stale ? held_d : history[8'(base + 16'(tap))];
+        sample <= stale ? held_d : history[base + 8'(tap)];
         // Stage 2: difference toward the neighbouring table point.
         weight_delta <= (zero_b ? 23'sd0 : 23'(signed'(weight_b))) - (zero_a ? 23'sd0 : 23'(signed'(weight_a)));
         a_d1 <= zero_a ? 23'sd0 : 23'(signed'(weight_a));
@@ -218,13 +221,14 @@ module sb_resampler #(
         // Stage 3: scaled difference.
         delta_product <= weight_delta * $signed({1'b0, fraction});
         a_d2 <= a_d1;
-        sample_d2 <= sample_d1;
+        {left_d2, right_d2} <= sample_d1;
         // Stage 4: interpolated weight.
         weight <= a_d2 + 23'(delta_product >>> 8);
-        sample_d3 <= sample_d2;
+        left_d3 <= left_d2;
+        right_d3 <= right_d2;
         // Stage 5: products, then sums.
-        product_left <= $signed(sample_d3[31:16]) * weight;
-        product_right <= $signed(sample_d3[15:0]) * weight;
+        product_left <= left_d3 * weight;
+        product_right <= right_d3 * weight;
         if (valid_pipe[4]) begin
             sum_left <= sum_left + 46'(product_left);
             sum_right <= sum_right + 46'(product_right);
@@ -282,7 +286,7 @@ module sb_resampler #(
                 end
                 SETUP: begin
                     // Taps start TAPS / 2 - 1 entries before the output's integer position.
-                    base <= position[39:24] - DELAY - 16'(TAPS / 2 - 1);
+                    base <= 8'(position[39:24] - DELAY - 16'(TAPS / 2 - 1));
                     age <= count - 1'b1 - (position[39:24] - DELAY - 16'(TAPS / 2 - 1));
                     phase <= position[23:16];
                     fraction <= position[15:8];

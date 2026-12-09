@@ -83,7 +83,8 @@ module synth_resampler #(
     logic [4:0] valid_pipe;
     logic last_phase;
     logic [17:0] weight_a, weight_b;
-    logic [31:0] sample, sample_d1, sample_d2, sample_d3;
+    logic [31:0] sample, sample_d1;
+    logic signed [15:0] left_d2, right_d2, left_d3, right_d3;
     logic signed [18:0] weight_delta;
     logic signed [17:0] weight_a_d1, weight_a_d2;
     logic signed [28:0] delta_product;
@@ -116,13 +117,14 @@ module synth_resampler #(
         // Stage 3: scaled difference.
         delta_product <= weight_delta * $signed({1'b0, fraction});
         weight_a_d2 <= weight_a_d1;
-        sample_d2 <= sample_d1;
+        {left_d2, right_d2} <= sample_d1;
         // Stage 4: interpolated weight.
         weight <= 19'(weight_a_d2) + 19'(delta_product >>> 10);
-        sample_d3 <= sample_d2;
+        left_d3 <= left_d2;
+        right_d3 <= right_d2;
         // Stage 5: products, then sums.
-        product_left <= $signed(sample_d3[31:16]) * weight;
-        product_right <= $signed(sample_d3[15:0]) * weight;
+        product_left <= left_d3 * weight;
+        product_right <= right_d3 * weight;
         if (valid_pipe[4]) begin
             sum_left <= sum_left + 42'(product_left);
             sum_right <= sum_right + 42'(product_right);

@@ -44,15 +44,17 @@ module sc55_h8_peripherals (
     // The CPU samples the result at phi, so a request raised on one of the two
     // clocks before phi is taken one phi later. A pairwise tree keeps the
     // lowest-numbered source among those with the highest level.
-    logic [8:0] sources [0:17], requests [0:31];
+    // The tree has 32 leaves. Those beyond the 18 sources stay empty.
+    logic [8:0] sources [0:17], requests [0:17];
     always_ff @(posedge clk) begin : interrupt_priority
-        logic [8:0] tree [0:31];
-        for (int index = 0; index < 32; ++index) tree[index] = requests[index];
+        automatic logic [8:0] tree [0:31];
+        for (int index = 0; index < 18; ++index) tree[index] = requests[index];
+        for (int index = 18; index < 32; ++index) tree[index] = 9'd0;
         for (int width = 16; width >= 1; width /= 2)
             for (int index = 0; index < width; ++index)
                 tree[index] = tree[2 * index + 1][8:6] > tree[2 * index][8:6] ? tree[2 * index + 1] : tree[2 * index];
-        for (int index = 0; index < 32; ++index)
-            requests[index] <= reset || index >= 18 ? 9'd0 : sources[index < 18 ? index : 0];
+        for (int index = 0; index < 18; ++index)
+            requests[index] <= reset ? 9'd0 : sources[index];
         {irq_level, irq_vector} <= reset || tree[0][8:6] == 0 ? 9'd0 : tree[0];
     end
 
@@ -107,8 +109,8 @@ module sc55_h8_peripherals (
     end
 
     always_ff @(posedge clk) begin : peripheral_registers
-        logic advance, match_a, match_b;
-        logic [9:0] adc_sample;
+        automatic logic advance, match_a, match_b;
+        automatic logic [9:0] adc_sample;
         if (reset) begin
             for (int index = 0; index < 128; ++index) registers[index] <= '0;
             registers[SCI_SMR] <= 8'h04;

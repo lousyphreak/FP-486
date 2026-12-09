@@ -134,11 +134,6 @@ module mpu401 #(
     logic wc_to_cond, notes_send, notes_reset, q1_send, q2_send, out2_send, ut_from_tick;
     logic [2:0] ut_ch, notes_phase;
     logic [3:0] ut_k, ev_i, notes_ch;
-    // Testbench view: an operation starts.
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic op_begin;
-    logic [1:0] op_kind;
-    /* verilator lint_on UNUSEDSIGNAL */
 
     // Timers. The tick timer runs while playing or sending clock-to-host.
     logic [MW-1:0] tick_left;
@@ -294,14 +289,13 @@ module mpu401 #(
     endfunction
 
     always_ff @(posedge clk) begin : control
-        logic [7:0] v, c;
-        logic [3:0] posd;
-        logic [2:0] cnt, t;
-        logic [1:0] len;
-        logic [15:0] r;
-        logic rt, notes, reset_notes, q1, q2, o1, o2, done, tick_reload, eoi_pop;
+        automatic logic [7:0] v, c;
+        automatic logic [3:0] posd;
+        automatic logic [2:0] cnt, t;
+        automatic logic [1:0] len;
+        automatic logic [15:0] r;
+        automatic logic rt, notes, reset_notes, q1, q2, o1, o2, done, tick_reload, eoi_pop;
         ack <= 1'b0;
-        op_begin <= 1'b0;
         value_we <= 1'b0;
         tick_reload = 1'b0;
         eoi_pop = 1'b0;
@@ -341,10 +335,6 @@ module mpu401 #(
         case (state)
             S_IDLE:
                 if (host_active && (host_started || !(reset_done || eoi_due || tick_pending))) begin
-                    if (!host_started) begin
-                        op_begin <= 1'b1;
-                        op_kind <= OP_HOST;
-                    end
                     host_started <= 1'b1;
                     if (host_lanes[0]) begin
                         host_lanes[0] <= 1'b0;
@@ -379,8 +369,6 @@ module mpu401 #(
                 end else if (reset_done) begin
                     // DOSBox's MPU401_ResetDone runs a command held during
                     // the reset.
-                    op_begin <= 1'b1;
-                    op_kind <= OP_RESET_DONE;
                     reset_wait <= 1'b0;
                     if (cmd_pending != 0) begin
                         wc_val <= cmd_pending - 1'b1;
@@ -389,15 +377,11 @@ module mpu401 #(
                         state <= S_WC;
                     end
                 end else if (eoi_due) begin
-                    op_begin <= 1'b1;
-                    op_kind <= OP_EOI;
                     eoi_pop = 1'b1;
                     state <= S_EOI;
                 end else if (tick_pending) begin
                     // DOSBox's MPU401_Event. It waits while a request is
                     // pending.
-                    op_begin <= 1'b1;
-                    op_kind <= OP_TICK;
                     tick_reload = 1'b1;
                     ev_i <= 4'd0;
                     if (!irq_pending) state <= playing ? S_EV_TRACK : S_EV_CTH;
@@ -877,4 +861,28 @@ module mpu401 #(
             eoi_tail <= '0;
         end
     end
+
+`ifndef SYNTHESIS
+    // Testbench view: an operation starts, as the idle state takes up a host
+    // access, the end of a reset, an end of input or a tick.
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic op_begin;
+    logic [1:0] op_kind;
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire idle_host = host_active && (host_started || !(reset_done || eoi_due || tick_pending));
+    always_ff @(posedge clk) begin
+        op_begin <= 1'b0;
+        if (state == S_IDLE) begin
+            if (idle_host) begin
+                if (!host_started) begin
+                    op_begin <= 1'b1;
+                    op_kind <= OP_HOST;
+                end
+            end else if (reset_done || eoi_due || tick_pending) begin
+                op_begin <= 1'b1;
+                op_kind <= reset_done ? OP_RESET_DONE : eoi_due ? OP_EOI : OP_TICK;
+            end
+        end
+    end
+`endif
 endmodule

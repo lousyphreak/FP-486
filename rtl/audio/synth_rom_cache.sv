@@ -17,7 +17,8 @@ module synth_rom_cache (
     input  wire         clear,
     output wire         busy,
     input  wire         rom_valid,
-    input  wire [21:0]  rom_addr,
+    // The 32-bit word to read.
+    input  wire [21:2]  rom_addr,
     output wire         rom_ready,
     output logic [31:0] rom_data,
     output wire         fill_stb,
@@ -86,7 +87,7 @@ module synth_rom_cache (
                     if (&clear_set) state <= IDLE;
                 end
                 IDLE: if (rom_valid) begin
-                    request <= rom_addr[21:2];
+                    request <= rom_addr;
                     state <= LOOKUP;
                 end
                 LOOKUP: begin

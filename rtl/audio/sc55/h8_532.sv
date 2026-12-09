@@ -207,16 +207,16 @@ module sc55_h8_532 (
     endtask
 
     always_ff @(posedge clk) begin : execute
-        logic [7:0] code;
-        logic [2:0] index;
-        logic [4:0] major;
-        logic [15:0] value, lhs, rhs, address, step_size;
-        logic [19:0] alu;
-        logic [3:0] flags, bit_index;
-        logic [31:0] product, quotient;
-        logic [16:0] trial;
-        logic signed [5:0] decimal_low, decimal_high;
-        logic carry, word_size;
+        automatic logic [7:0] code;
+        automatic logic [2:0] index;
+        automatic logic [4:0] major;
+        automatic logic [15:0] value, lhs, rhs, address, step_size;
+        automatic logic [19:0] alu;
+        automatic logic [3:0] flags, bit_index;
+        automatic logic [31:0] product, quotient;
+        automatic logic [16:0] trial;
+        automatic logic signed [5:0] decimal_low, decimal_high;
+        automatic logic carry, word_size;
 
         if (reset) begin
             state <= RESET_VECTOR;

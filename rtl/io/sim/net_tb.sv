@@ -64,7 +64,7 @@ module net_tb (
         .uart_rx_data(), .ps2_enabled(2'b00), .ps2_tx_valid(2'b00), .ps2_rx_ready(2'b11), .ps2_tx_data(8'h00),
         .ps2_tx_done(), .ps2_tx_failed(), .ps2_rx_valid(), .ps2_rx_data,
         .rtc_write(1'b0), .rtc_set(1'b0), .rtc_current(64'h0), .rtc_seed(), .rtc_calendar(),
-        .io_cyc(pico_cyc), .io_stb(stb), .io_we(we), .io_data_port(addr[2]), .io_sel(sel), .io_wdata(wdata),
+        .io_cyc(pico_cyc), .io_stb(stb), .io_we(we), .io_data_port(addr[2]), .io_sel(sel), .io_wdata(wdata[23:0]),
         .io_ack(pico_ack), .io_rdata(pico_rdata),
         .wlan_mac, .nic_tx_request, .nic_tx_page, .nic_tx_length, .nic_tx_done, .nic_tx_carrier,
         .nic_rx_enabled, .nic_rx_room, .nic_rx_busy, .nic_rx_page, .nic_rx_start, .nic_rx_stop,

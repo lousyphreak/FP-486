@@ -25,7 +25,9 @@ module qmtech_clocks #(
             .CLKOUT1_DIVIDE(DDR3_ENABLED ? MMCM_OUTPUT_DIV / 4 : 1)
         ) wb_mmcm (
             .CLKIN1(DDR3_ENABLED ? ref_clk : clk50), .CLKFBIN(feedback), .CLKFBOUT(feedback),
-            .CLKOUT0(raw_clk), .CLKOUT1(raw_ddr), .LOCKED(wb_locked), .PWRDWN(1'b0), .RST(!ref_locked)
+            .CLKOUT0(raw_clk), .CLKOUT1(raw_ddr), .LOCKED(wb_locked), .PWRDWN(1'b0), .RST(!ref_locked),
+            .CLKFBOUTB(), .CLKOUT0B(), .CLKOUT1B(), .CLKOUT2(), .CLKOUT2B(), .CLKOUT3(), .CLKOUT3B(),
+            .CLKOUT4(), .CLKOUT5(), .CLKOUT6()
         );
         BUFG wb_clock_buffer (.I(raw_clk), .O(wb_clk));
         BUFG ddr_clock_buffer (.I(raw_ddr), .O(ddr_clk));
@@ -40,7 +42,8 @@ module qmtech_clocks #(
         // The 200 MHz clock is the IDELAYCTRL reference and the MMCM input.
         PLLE2_BASE #(.CLKIN1_PERIOD(20.0), .CLKFBOUT_MULT(20), .CLKOUT0_DIVIDE(5)) ref_pll (
             .CLKIN1(clk50), .CLKFBIN(feedback), .CLKFBOUT(feedback), .CLKOUT0(raw_ref),
-            .LOCKED(ref_locked), .PWRDWN(1'b0), .RST(1'b0)
+            .LOCKED(ref_locked), .PWRDWN(1'b0), .RST(1'b0),
+            .CLKOUT1(), .CLKOUT2(), .CLKOUT3(), .CLKOUT4(), .CLKOUT5()
         );
         BUFG ref_clock_buffer (.I(raw_ref), .O(ref_clk));
     end else begin : no_ref_clock

@@ -2,9 +2,10 @@
 module vga_scanout (
     input  wire clk, reset, pixel_clk, pixel_reset,
     input  vga_types::display_config_t config_i,
+    // The plane 2 byte of each dword in a VRAM write: the font.
     input  wire [13:0] font_block,
-    input  wire [127:0] font_data,
-    input  wire [15:0] font_sel,
+    input  wire [31:0] font_data,
+    input  wire [3:0] font_sel,
     input  wire font_write,
     output wire [7:0] pixel_index,
     input  wire [17:0] pixel_color,
@@ -52,22 +53,26 @@ module vga_scanout (
     // display vertically. A repeated source row reuses its line buffer.
     typedef struct packed {
         logic [22:0] addr;
-        logic [9:0] y, fraction;
+        logic [9:0] y;
         logic [4:0] scan;
         logic split, bank;
     } raster_row_t;
     raster_row_t next_row, row, advancing;
+    // The scaling remainder belongs to the next row alone.
+    logic [9:0] next_fraction, advancing_fraction;
     wire [9:0] height = vesa_active ? display.vesa.height : display.height;
-    wire [10:0] vertical_sum = {1'b0, next_row.fraction} + {1'b0, height};
+    wire [10:0] vertical_sum = {1'b0, next_fraction} + {1'b0, height};
     wire step_y = vertical_sum >= 11'(VIEW_HEIGHT);
     always_comb begin
         advancing = next_row;
+        advancing_fraction = next_fraction;
         if (cy == 749) begin
             advancing = '0;
+            advancing_fraction = '0;
             advancing.addr = vesa_active ? display.vesa.origin : {7'b0, display.origin};
             advancing.scan = display.preset_scan;
         end else begin
-            advancing.fraction = 10'(vertical_sum - (step_y ? 11'(VIEW_HEIGHT) : 11'd0));
+            advancing_fraction = 10'(vertical_sum - (step_y ? 11'(VIEW_HEIGHT) : 11'd0));
             if (step_y) begin
                 advancing.y = next_row.y + 1'b1;
                 if (!vesa_active && display.cga_interlace && next_row.y[0])
@@ -125,6 +130,7 @@ module vga_scanout (
         if (pixel_reset) begin
             display <= '0;
             next_row <= '0;
+            next_fraction <= '0;
             row <= '0;
             valid_banks <= '0;
             line_send <= 1'b0;
@@ -146,6 +152,7 @@ module vga_scanout (
                 end
                 if (cy < 719 || cy == 749) begin
                     next_row <= advancing;
+                    next_fraction <= advancing_fraction;
                     if (!line_ack && !line_send && enabled && (vesa_active ? row_bytes != 0 : groups != 0) &&
                         (!valid_banks[advancing.bank] || bank_block[advancing.bank] != fetch_block)) begin
                         line_command <= {advancing.bank, fetch_block, fetch_blocks};
@@ -216,8 +223,8 @@ module vga_scanout (
     for (genvar lane = 0; lane < 4; lane++) begin : font_bytes
         (* ram_style = "block" *) logic [7:0] glyphs [16384];
         always_ff @(posedge clk)
-            if (font_write && font_sel[4*lane+2])
-                glyphs[font_block] <= font_data[32*lane+16 +: 8];
+            if (font_write && font_sel[lane])
+                glyphs[font_block] <= font_data[8*lane +: 8];
         always_ff @(posedge pixel_clk)
             font_word[lane*8 +: 8] <= glyphs[glyph_addr[15:2]];
     end

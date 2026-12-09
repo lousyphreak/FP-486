@@ -17,11 +17,14 @@ module midi_port #(
 );
     localparam int BIT_CLOCKS = (WB_HZ + 15_625) / 31_250;
     localparam int ADDR_BITS = $clog2(DEPTH);
-    if (DEPTH < 2 || DEPTH != 1 << ADDR_BITS) begin : depth_check
-        $error("midi_port: DEPTH must be a power of two of at least 2");
+    if (DEPTH < 4 || DEPTH != 1 << ADDR_BITS) begin : depth_check
+        $error("midi_port: DEPTH must be a power of two of at least 4");
     end
 
-    logic [7:0] queue [0:DEPTH-1];
+    // The FIFO in two banks by address parity: both writers can push in one
+    // clock, to neighbouring entries, so each bank has one write port and
+    // maps to distributed RAM.
+    logic [7:0] queue_even [0:DEPTH/2-1], queue_odd [0:DEPTH/2-1];
     logic [ADDR_BITS-1:0] head, tail;
     logic [ADDR_BITS:0] count;
     assign ready = count <= (ADDR_BITS+1)'(DEPTH - 2);
@@ -32,11 +35,20 @@ module midi_port #(
     assign tx = shifter[0];
     wire start = bits_left == 0 && count != 0;
     wire [1:0] pushed = 2'(mpu_valid) + 2'(dsp_valid);
+    // The MPU's byte goes to the tail, the DSP's after it.
+    wire [ADDR_BITS-1:0] dsp_at = tail + ADDR_BITS'(mpu_valid);
+    wire mpu_even = mpu_valid && !tail[0], mpu_odd = mpu_valid && tail[0];
+    wire [ADDR_BITS-2:0] even_at = mpu_even ? tail[ADDR_BITS-1:1] : dsp_at[ADDR_BITS-1:1];
+    wire [ADDR_BITS-2:0] odd_at = mpu_odd ? tail[ADDR_BITS-1:1] : dsp_at[ADDR_BITS-1:1];
+    wire [7:0] head_byte = head[0] ? queue_odd[head[ADDR_BITS-1:1]] : queue_even[head[ADDR_BITS-1:1]];
+
+    always_ff @(posedge clk)
+        if (mpu_even || dsp_valid && !dsp_at[0]) queue_even[even_at] <= mpu_even ? mpu_data : dsp_data;
+    always_ff @(posedge clk)
+        if (mpu_odd || dsp_valid && dsp_at[0]) queue_odd[odd_at] <= mpu_odd ? mpu_data : dsp_data;
 
     always_ff @(posedge clk) begin
         byte_valid <= 1'b0;
-        if (mpu_valid) queue[tail] <= mpu_data;
-        if (dsp_valid) queue[tail + ADDR_BITS'(mpu_valid)] <= dsp_data;
         if (reset) begin
             {head, tail, count, bits_left, bit_timer} <= '0;
             shifter <= '1;
@@ -44,12 +56,12 @@ module midi_port #(
             tail <= tail + ADDR_BITS'(pushed);
             count <= count + (ADDR_BITS+1)'(pushed) - (ADDR_BITS+1)'(start);
             if (start) begin
-                shifter <= {1'b1, queue[head], 1'b0};
+                shifter <= {1'b1, head_byte, 1'b0};
                 bits_left <= 4'd10;
                 bit_timer <= '0;
                 head <= head + 1'b1;
                 byte_valid <= 1'b1;
-                byte_data <= queue[head];
+                byte_data <= head_byte;
             end else if (bits_left != 0) begin
                 if (bit_timer == $bits(bit_timer)'(BIT_CLOCKS - 1)) begin
                     bit_timer <= '0;

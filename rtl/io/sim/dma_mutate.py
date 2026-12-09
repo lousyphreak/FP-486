@@ -46,7 +46,7 @@ MUTATIONS = [
     ("terminal count does not write back", DMA, "                if (done_tc) flush_request <= 1'b1;\n", ""),
     ("idle line never written back", DMA, "        else if (unflushed)\n            flush_request <= 1'b1;\n", ""),
     ("polling does not write back", DMA, "wire publish = reg_read &&", "wire publish = 1'b0 &&"),
-    ("no hold-off after DACK", DMA, "holdoff[channel] <= 3'd4;", "holdoff[channel] <= 3'd0;"),
+    ("no hold-off after DACK", DMA, "if (i >= FIRST) holdoff[i] <= 3'd4;", "if (i >= FIRST) holdoff[i] <= 3'd0;"),
     ("two DACKs in one clock", DMA, ".slot(slot == c)", ".slot(1'b1)"),
     ("software request outside block mode", DMA, "(block && software_request[i])", "(software_request[i])"),
     ("mask ignored", DMA, "((!masked[i] && ((dreq[i]", "((1'b1 && ((dreq[i]"),

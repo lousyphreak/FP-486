@@ -105,14 +105,14 @@ package sc55_gp_math;
     endfunction
 
     typedef struct packed {
-        logic [15:0] level;
+        logic [14:0] level;
         logic [15:0] gain;
     } ramp_t;
 
     // Envelope ramp in three steps: operand selection, the shifted sum and
     // the final comparison. Each step is registered in the voice pipeline.
     typedef struct packed {
-        logic w3, update, lane1, error_sign;
+        logic w3, update, error_sign;
         logic [3:0] shift;
         logic [31:0] source, addend, level;
         logic [7:0] target;
@@ -141,7 +141,6 @@ package sc55_gp_math;
         error = (target << 11) - ((lane != 2 || active) ? prior << 4 : 0);
         result.w3 = w3;
         result.update = update_level && running;
-        result.lane1 = lane == 1;
         result.error_sign = error[19];
         result.target = adjust[15:8];
         result.prior = current_level[14:0];
@@ -161,31 +160,34 @@ package sc55_gp_math;
     endfunction
 
     function automatic ramp_step_t ramp_level(input ramp_step_t step);
-        step.level = (int'(step.addend) + (int'(step.source) >>> step.shift)) >>> 4;
-        return step;
+        ramp_step_t result;
+        result = step;
+        result.level = (int'(step.addend) + (int'(step.source) >>> step.shift)) >>> 4;
+        return result;
     endfunction
 
-    function automatic ramp_t ramp_finish(input ramp_step_t step);
+    // Lane 1 gain jumps to the target once the level has passed it.
+    function automatic ramp_t ramp_finish(input ramp_step_t step, input logic lane1);
         ramp_t result;
         int level, target;
         logic approach;
         level = int'(step.level);
         target = int'(step.target);
-        result.level = 16'(step.prior);
+        result.level = step.prior;
         if (!step.w3) begin
-            if (step.update) result.level = 16'(level & 'h7fff);
+            if (step.update) result.level = 15'(level & 'h7fff);
             result.gain = 16'(level & 'h7ffe);
         end else begin
             approach = 1'(((target << 11) - (level << 4)) >> 19) == step.error_sign;
-            if (step.update) result.level = 16'(approach ? level & 'h7fff : target << 7);
-            result.gain = 16'(step.lane1 && !approach ? target << 7 : level & 'h7ffe);
+            if (step.update) result.level = 15'(approach ? level & 'h7fff : target << 7);
+            result.gain = 16'(lane1 && !approach ? target << 7 : level & 'h7ffe);
         end
         return result;
     endfunction
 
     function automatic ramp_t ramp(input int lane, input logic [15:0] adjust, current_level,
                                     input logic active, running, input logic [13:0] counter);
-        return ramp_finish(ramp_level(ramp_start(lane, adjust, current_level, active, running, counter)));
+        return ramp_finish(ramp_level(ramp_start(lane, adjust, current_level, active, running, counter)), lane == 1);
     endfunction
 
     function automatic logic [15:0] dac_word(input logic signed [17:0] value);

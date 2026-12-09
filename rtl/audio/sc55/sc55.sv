@@ -91,6 +91,7 @@ module sc55 #(
     wire sram_alias = gp4 ? bus_addr[19:16] == 10 || (!bus_write && bus_addr[19:16] == 11) :
                            bus_addr[19:16] == 5;
     wire sram_sel = sram_alias || (page_zero && local_addr >= 16'h8000 && local_addr < 16'he000);
+    wire ram_enable, gp_irq;
     wire iram_sel = page_zero && local_addr >= 16'hfb80 && local_addr < 16'hff80 && ram_enable;
     wire io_sel = bus_valid && page_zero && local_addr >= 16'hff80;
     wire gp_sel = bus_valid && page_zero && (gp4 ? local_addr[15:10] == 6'h38 : local_addr[15:6] == 10'h380);
@@ -140,7 +141,6 @@ module sc55 #(
                           adc_mux == 2 ? 10'h3ff : 10'h000;
     wire sub_irq;
     wire [7:0] io_rdata, sub_rdata;
-    wire ram_enable, gp_irq;
     wire midi_frame_valid;
     wire [7:0] midi_frame;
     sc55_midi_wire #(.TICK_HZ(SUB_OSC_HZ), .FIFO_DEPTH(MIDI_FIFO_DEPTH)) midi_wire (

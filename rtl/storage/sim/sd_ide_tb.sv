@@ -64,7 +64,7 @@ module sd_ide_tb (
         .irq(fdc_irq), .dreq(fdc_dreq), .dack(fdc_dack), .terminal(fdc_terminal), .dma_rdata(fdc_dma_rdata),
         .dma_wdata(fdc_dma_wdata), .mount(fdc_mount), .read_only(fdc_read_only), .image_sectors(fdc_sectors),
         .sd_req(fdc_req), .sd_write(fdc_write), .sd_lba(fdc_lba), .sd_accept(fdc_accept), .sd_done(fdc_done),
-        .sd_error(fdc_error), .sd_buf_addr(fdc_buf_addr), .sd_buf_we(fdc_buf_we), .sd_buf_wdata(fdc_buf_wdata),
+        .sd_error(fdc_error), .sd_buf_addr(fdc_buf_addr[6:0]), .sd_buf_we(fdc_buf_we), .sd_buf_wdata(fdc_buf_wdata),
         .sd_buf_rdata(fdc_buf_rdata), .busy(), .dbg_msr(), .dbg_dor(), .dbg_phase(), .dbg_dir(), .dbg_pos(),
         .dbg_len(), .dbg_timer(), .dbg_drives()
     );

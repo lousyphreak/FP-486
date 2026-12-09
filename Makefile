@@ -628,13 +628,12 @@ flash-firmware: $(FIRMWARE_IMAGE)
 	$(FPGALOADER) --fpga-part xc7k325tffg676 --write-flash --verify --file-type bin --offset $(FIRMWARE_OFFSET) $<
 
 ROUTED := $(dir $(BITSTREAM))routed.dcp
-# tools/build.tcl reuses the previous checkpoints in the build directory for
-# incremental synthesis and implementation, so only the implementation needs
-# the RTL; configuration options are applied by tools/bitstream.tcl.
+# Only the implementation needs the RTL; configuration options are applied
+# by tools/bitstream.tcl.
 $(BITSTREAM): $(ROUTED) tools/bitstream.tcl
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/bitstream.tcl
 
-$(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/clock_config.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
+$(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/messages.tcl tools/clock_config.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
 	mkdir -p "$(@D)"
 	cp rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem "$(@D)/"
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")

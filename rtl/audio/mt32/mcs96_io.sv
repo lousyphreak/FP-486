@@ -182,7 +182,9 @@ module mt32_mcs96_io #(
         logic [7:0] ios0, ios1, active, pending;
         logic timer2_reset, ad_start;
     } cam_t;
-    function automatic cam_t cam_trigger(input cam_t s, input logic [2:0] slot, input logic [5:0] cmd);
+    function automatic cam_t cam_trigger(input cam_t s_in, input logic [2:0] slot, input logic [5:0] cmd);
+        cam_t s;
+        s = s_in;
         if (s.active == 8'hff && !s.ios0[7]) s.ios0[6] = 1'b0;
         s.active[slot] = 1'b0;
         case (cmd[3:0])
@@ -261,6 +263,77 @@ module mt32_mcs96_io #(
         cand[11] = '{ticks: since + 18'h10000 - 18'(timer2_at), r: now.r};
     end
 
+    // Chunk length clamp(target - total_cycles(), 4, 33) for the first chunk
+    // of a step and for a further one.
+    function automatic logic [5:0] chunk_length(input logic [TIME_BITS-1:0] diff);
+        return diff > 33 ? 6'd33 : diff < 4 ? 6'd4 : diff[5:0];
+    endfunction
+    wire [5:0] first_len = chunk_length(target_next - total_bin);
+    wire [5:0] next_len = chunk_length(target - total_bin);
+
+    // The periods that the finished instruction charged.
+    wire [7:0] spent = 8'(exec_states) * 8'd3;
+    wire [7:0] elapsed_next = elapsed + spent;
+
+    // One slot of the stepped slot loop, and internal_update() from its start
+    // when that slot starts a conversion.
+    wire slot_match = hso_active[slot] && hso_time[slot] == (hso_cmd[slot][6] ? slot_timer2 : timer1_at);
+    cam_t slot_cam;
+    flags_t slot_flags;
+    assign slot_cam = cam_trigger('{ios0: ios0, ios1: ios1, active: hso_active, pending: 8'h00,
+                                    timer2_reset: 1'b0, ad_start: 1'b0}, slot, hso_cmd[slot][5:0]);
+    assign slot_flags = timer_flags(timer1_at, timer2_update, slot_cam.ios1, ioc1[2:1]);
+    wire nested = slot_match && slot_cam.ad_start;
+
+    // The interrupt of the caller's slot after a re-entered update, see
+    // U_LEVEL_END.
+    wire [1:0] irq_select = refill && free_slot == stack_slot[depth - 1] ? hold_cmd[4:3] :
+                            hso_cmd[stack_slot[depth - 1]][4:3];
+
+    // The next event among the candidates.
+    offset_t event_offset;
+    assign event_offset = min_offset(min_offset(partial_min[0], partial_min[1]), partial_min[2]);
+
+    // The end of internal_update() in U_TRIGGER without re-entry and in
+    // U_LEVEL_END (finish_update).
+    wire finishing = (state == U_TRIGGER && !reenter) || state == U_LEVEL_END;
+
+    // INT_PENDING and SP_STAT after this clock.
+    logic [7:0] pending_next, sp_stat_next;
+    always_comb begin
+        pending_next = pending;
+        sp_stat_next = sp_stat;
+        if (reset) begin
+            pending_next = '0;
+            sp_stat_next = '0;
+        end else begin
+            case (state)
+                EXECUTE: if (!sfr_pending && sfr_req) begin
+                    if (!sfr_write) begin
+                        if (sfr_addr == 5'h11) sp_stat_next &= 8'h80;
+                    end else if (sfr_addr == 5'h09) pending_next = sfr_wdata;
+                end
+                U_TRIGGER: pending_next |= reenter ? first_flags.pending : all_slots.pending;
+                U_SLOT: if (slot_match) pending_next |= slot_cam.ad_start ? slot_flags.pending : slot_cam.pending;
+                U_LEVEL_END: if (depth != 0 && irq_select[1]) pending_next |= irq_select[0] ? IRQ_SOFT : IRQ_HSO;
+                default: begin end
+            endcase
+            if (finishing && ad_finished) pending_next |= IRQ_AD;
+            if (finishing && serial_finished) begin
+                pending_next |= IRQ_SERIAL;
+                sp_stat_next |= 8'h20;
+            end
+            // Interrupt sources outside the CPU's instruction stream. The
+            // board changes extint and delivers serial bytes between steps.
+            if (extint && !extint_q && !ioc1[0]) pending_next |= IRQ_EXTINT;
+            if (rx_valid) begin
+                sp_stat_next |= 8'h40;
+                pending_next |= IRQ_SERIAL;
+            end
+            if (irq_ack) pending_next[irq_level] = 1'b0;
+        end
+    end
+
     logic [7:0] sfr_value;
     assign sfr_rdata = sfr_value;
     always_comb begin
@@ -285,18 +358,6 @@ module mt32_mcs96_io #(
     end
 
     always_ff @(posedge clk) begin
-        logic [7:0] pend, stat;
-        logic [5:0] len;
-        logic [TIME_BITS-1:0] diff;
-        logic [7:0] spent, elapsed_next;
-        logic found, nested;
-        logic [1:0] irq_select;
-        offset_t m;
-        cam_t cam;
-        flags_t flags;
-
-        pend = pending;
-        stat = sp_stat;
         exec_start <= 1'b0;
         tx_valid <= 1'b0;
         if (step) step_held <= 1'b1;
@@ -340,11 +401,9 @@ module mt32_mcs96_io #(
             ios1 <= '0;
             ioc1 <= 3'b000;
             sbuf <= '0;
-            stat = '0;
             port2 <= 8'h01;
             serial_buf <= '0;
             pwm <= '0;
-            pend = '0;
             extint_q <= 1'b0;
             sfr_pending <= 1'b0;
             tx_data <= '0;
@@ -361,14 +420,12 @@ module mt32_mcs96_io #(
                     target_fraction <= target_fraction + 5'd23;
                     target_next <= target_next + TIME_BITS'(11) + TIME_BITS'(target_fraction + 5'd23 >= 5'd9);
                     if (total_bin < target_next) begin
-                        diff = target_next - total_bin;
-                        len = diff > 33 ? 6'd33 : diff < 4 ? 6'd4 : diff[5:0];
-                        chunk <= len;
-                        chunk_end <= qadd(total, 8'(len));
-                        chunk_end_bin <= total_bin + TIME_BITS'(len);
+                        chunk <= first_len;
+                        chunk_end <= qadd(total, 8'(first_len));
+                        chunk_end_bin <= total_bin + TIME_BITS'(first_len);
                         now_bin <= total_bin;
                         elapsed <= '0;
-                        event_in_chunk <= event_ahead < 8'(total.r) + 8'(len);
+                        event_in_chunk <= event_ahead < 8'(total.r) + 8'(first_len);
                         prepared <= 1'b0;
                         stepping <= 1'b1;
                         exec_start <= 1'b1;
@@ -385,11 +442,9 @@ module mt32_mcs96_io #(
                 end
                 // A further chunk within the same clock() call.
                 CHECK: if (total_bin < target) begin
-                    diff = target - total_bin;
-                    len = diff > 33 ? 6'd33 : diff < 4 ? 6'd4 : diff[5:0];
-                    chunk <= len;
-                    chunk_end <= qadd(total, 8'(len));
-                    chunk_end_bin <= total_bin + TIME_BITS'(len);
+                    chunk <= next_len;
+                    chunk_end <= qadd(total, 8'(next_len));
+                    chunk_end_bin <= total_bin + TIME_BITS'(next_len);
                     now <= total;
                     now_bin <= total_bin;
                     elapsed <= '0;
@@ -423,7 +478,6 @@ module mt32_mcs96_io #(
                         if (sfr_req) sfr_pending <= 1'b0;
                     end else if (sfr_req) begin
                         if (!sfr_write) begin
-                            if (sfr_addr == 5'h11) stat &= 8'h80;
                             if (sfr_addr == 5'h16) ios1 <= ios1 & 8'hc0;
                         end else case (sfr_addr)
                             5'h02: begin
@@ -439,15 +493,12 @@ module mt32_mcs96_io #(
                             end
                             5'h04: hso_time_low <= sfr_wdata;
                             5'h05: begin
-                                found = 1'b0;
-                                for (int i = 0; i < 8; ++i) if (!found && !hso_active[i]) begin
-                                    found = 1'b1;
-                                    hso_active[i] <= 1'b1;
-                                    hso_cmd[i] <= hso_command;
-                                    hso_time[i] <= {sfr_wdata, hso_time_low};
-                                    if ((hso_active | (8'h01 << i)) == 8'hff) ios0[6] <= 1'b1;
-                                end
-                                if (found) begin
+                                // The command goes to the first free slot.
+                                if (hso_active != 8'hff) begin
+                                    hso_active[free_slot] <= 1'b1;
+                                    hso_cmd[free_slot] <= hso_command;
+                                    hso_time[free_slot] <= {sfr_wdata, hso_time_low};
+                                    if ((hso_active | (8'h01 << free_slot)) == 8'hff) ios0[6] <= 1'b1;
                                     update_time <= now;
                                     update_return <= EXECUTE;
                                     sfr_pending <= 1'b1;
@@ -463,7 +514,6 @@ module mt32_mcs96_io #(
                                 serial_buf <= sfr_wdata;
                                 serial_timer <= '{q: now.q + QB'(400), r: now.r};
                             end
-                            5'h09: pend = sfr_wdata;
                             5'h10: port2 <= sfr_wdata & 8'h21;
                             5'h15: if (sfr_wdata[1]) timer2_base <= now;
                             5'h16: ioc1 <= sfr_wdata[3:1];
@@ -472,8 +522,6 @@ module mt32_mcs96_io #(
                         endcase
                     end
                     if (exec_done) begin
-                        spent = 8'(exec_states) * 8'd3;
-                        elapsed_next = elapsed + spent;
                         now <= qadd(now, spent);
                         now_bin <= now_bin + TIME_BITS'(spent);
                         elapsed <= elapsed_next;
@@ -503,7 +551,6 @@ module mt32_mcs96_io #(
                 U_TRIGGER: begin
                     if (reenter) begin
                         ios1 <= first_flags.ios1;
-                        pend |= first_flags.pending;
                         slot <= 3'd0;
                         slot_timer2 <= timer2_at;
                         depth <= 4'd0;
@@ -512,36 +559,28 @@ module mt32_mcs96_io #(
                         ios0 <= all_slots.ios0;
                         ios1 <= all_slots.ios1;
                         hso_active <= all_slots.active;
-                        pend |= all_slots.pending;
                         if (all_slots.timer2_reset) timer2_base <= update_time;
-                        finish_update(pend, stat);
+                        finish_update();
                         state <= U_HOLD;
                     end
                 end
                 // The slot loop of the reference with its re-entry.
                 U_SLOT: begin
-                    nested = 1'b0;
-                    if (hso_active[slot] && hso_time[slot] == (hso_cmd[slot][6] ? slot_timer2 : timer1_at)) begin
-                        cam = cam_trigger('{ios0: ios0, ios1: ios1, active: hso_active, pending: 8'h00,
-                                            timer2_reset: 1'b0, ad_start: 1'b0}, slot, hso_cmd[slot][5:0]);
-                        ios0 <= cam.ios0;
-                        ios1 <= cam.ios1;
-                        hso_active <= cam.active;
-                        if (!cam.ad_start) pend |= cam.pending;
-                        if (cam.timer2_reset) timer2_base <= update_time;
-                        if (cam.ad_start) begin
+                    if (slot_match) begin
+                        ios0 <= slot_cam.ios0;
+                        ios1 <= slot_cam.ios1;
+                        hso_active <= slot_cam.active;
+                        if (slot_cam.timer2_reset) timer2_base <= update_time;
+                        if (slot_cam.ad_start) begin
                             ad_result <= {ad_channel == 3'd7 ? knob_value : 10'd0, 6'(8 | ad_channel)};
                             ad_done <= '{q: update_time.q + QB'(21), r: update_time.r};
                             // internal_update() again from its start.
-                            flags = timer_flags(timer1_at, timer2_update, cam.ios1, ioc1[2:1]);
-                            ios1 <= flags.ios1;
-                            pend |= flags.pending;
+                            ios1 <= slot_flags.ios1;
                             stack_slot[depth] <= slot;
                             stack_timer2[depth] <= slot_timer2;
                             depth <= depth + 1'b1;
                             slot <= 3'd0;
                             slot_timer2 <= timer2_update;
-                            nested = 1'b1;
                         end
                     end
                     if (!nested) begin
@@ -550,17 +589,14 @@ module mt32_mcs96_io #(
                     end
                 end
                 U_LEVEL_END: begin
-                    finish_update(pend, stat);
+                    finish_update();
                     if (depth != 0) begin
                         // The re-entered update moves a held command before
                         // its caller continues with the next slot. The
                         // caller's trigger_cam() then picks the interrupt
                         // from the slot's command, which the move may have
-                        // replaced.
+                        // replaced (irq_select).
                         if (refill) move_hold();
-                        irq_select = refill && free_slot == stack_slot[depth - 1] ? hold_cmd[4:3] :
-                                     hso_cmd[stack_slot[depth - 1]][4:3];
-                        if (irq_select[1]) pend |= irq_select[0] ? IRQ_SOFT : IRQ_HSO;
                         slot <= stack_slot[depth - 1] + 1'b1;
                         slot_timer2 <= stack_timer2[depth - 1];
                         depth <= depth - 1'b1;
@@ -585,9 +621,9 @@ module mt32_mcs96_io #(
                     state <= U_MIN;
                 end
                 U_MIN: begin
-                    m = min_offset(min_offset(partial_min[0], partial_min[1]), partial_min[2]);
-                    event_time <= '{q: update_time.q + QB'(m.ticks), r: m.r};
-                    event_ahead <= m.ticks >= 18'd3 ? 8'hff : 8'(m.ticks[1:0]) * 8'd24 + 8'(m.r);
+                    event_time <= '{q: update_time.q + QB'(event_offset.ticks), r: event_offset.r};
+                    event_ahead <= event_offset.ticks >= 18'd3 ? 8'hff :
+                                   8'(event_offset.ticks[1:0]) * 8'd24 + 8'(event_offset.r);
                     state <= U_CHUNK;
                 end
                 U_CHUNK: begin
@@ -597,31 +633,24 @@ module mt32_mcs96_io #(
                 default: state <= IDLE;
             endcase
 
-            // Interrupt sources outside the CPU's instruction stream. The
-            // board changes extint and delivers serial bytes between steps.
-            if (extint && !extint_q && !ioc1[0]) pend |= IRQ_EXTINT;
+            // The board delivers serial bytes between steps; the requests
+            // they raise are in pending_next.
             extint_q <= extint;
-            if (rx_valid) begin
-                sbuf <= rx_data;
-                stat |= 8'h40;
-                pend |= IRQ_SERIAL;
-            end
-            if (irq_ack) pend[irq_level] = 1'b0;
+            if (rx_valid) sbuf <= rx_data;
         end
-        pending <= pend;
-        sp_stat <= stat;
+        pending <= pending_next;
+        sp_stat <= sp_stat_next;
     end
 
-    task automatic finish_update(inout logic [7:0] pend, stat);
+    // finish_update(); its interrupt requests and status bits are in
+    // pending_next and sp_stat_next.
+    task automatic finish_update;
         if (ad_finished) begin
             ad_done <= '0;
             ad_result[3] <= 1'b0;
-            pend |= IRQ_AD;
         end
         if (serial_finished) begin
             serial_timer <= '0;
-            pend |= IRQ_SERIAL;
-            stat |= 8'h20;
             tx_valid <= 1'b1;
             tx_data <= serial_buf;
         end

@@ -134,7 +134,7 @@ module isa_dma #(
             .hold(pending), .slot(slot == c), .merging(merging[c]),
             .flush_pending(flush_pending[c]),
             .dreq(dreq[4 * c +: 4]), .dack(dack[4 * c +: 4]), .terminal(terminal[4 * c +: 4]),
-            .read_data(unit_data[c]), .write_data,
+            .read_data(unit_data[c]), .write_data(write_data[8 * c + 7:0]),
             .mem_req(line_req[c]), .mem_we(line_we[c]), .mem_addr(line_addr[c]), .mem_wdata(line_wdata[c]),
             .mem_sel(line_sel[c]), .mem_ack(line_ack[c]), .mem_rdata
         );
@@ -169,7 +169,7 @@ module isa_dma_controller #(
     input  wire  [3:0]   dreq,
     output wire  [3:0]   dack, terminal,
     output logic [15:0]  read_data,
-    input  wire  [15:0]  write_data,
+    input  wire  [(WORD ? 15 : 7):0] write_data,
     output logic         mem_req = 1'b0,
     output logic         mem_we,
     output logic [23:4]  mem_addr,
@@ -189,6 +189,8 @@ module isa_dma_controller #(
     logic [7:0] page [4];
     logic [3:0] masked = '1, software_request = '0, tc = '0, block_active = '0;
     logic disabled = 1'b0, high_byte = 1'b0;
+    // The word controller's channel 0 never transfers and has no holdoff.
+    localparam int FIRST = WORD ? 1 : 0;
     logic [2:0] holdoff [4];
 
     // The line buffer. mem_addr is its line and mem_wdata its bytes; dirty
@@ -270,7 +272,7 @@ module isa_dma_controller #(
     end
 
     always_ff @(posedge clk) begin
-        for (int i = 0; i < 4; i++)
+        for (int i = FIRST; i < 4; i++)
             if (holdoff[i] != 0)
                 holdoff[i] <= holdoff[i] - 1'b1;
 
@@ -285,22 +287,31 @@ module isa_dma_controller #(
             end else if (channel_mode[5:4] == BLOCK) begin
                 block_active[channel] <= 1'b1;
             end
-            current_addr[channel] <= count == 0 && channel_mode[2] ? base_addr[channel] :
-                                     channel_mode[3] ? address - 1'b1 : address + 1'b1;
-            current_count[channel] <= count == 0 && channel_mode[2] ? base_count[channel] : count - 1'b1;
-            holdoff[channel] <= 3'd4;
+        end
+        // Each channel's address, count and holdoff as registers, written
+        // by its transfers and register writes.
+        for (int i = 0; i < 4; i++) begin
+            if (transfer && channel == 2'(i)) begin
+                current_addr[i] <= count == 0 && channel_mode[2] ? base_addr[channel] :
+                                   channel_mode[3] ? address - 1'b1 : address + 1'b1;
+                current_count[i] <= count == 0 && channel_mode[2] ? base_count[channel] : count - 1'b1;
+                if (i >= FIRST) holdoff[i] <= 3'd4;
+            end
+            if (reg_write && !reg_index[3] && reg_index[2:1] == 2'(i)) begin
+                if (reg_index[0])
+                    current_count[i][8 * high_byte +: 8] <= reg_wdata;
+                else
+                    current_addr[i][8 * high_byte +: 8] <= reg_wdata;
+            end
         end
         if (page_write)
             page[page_channel] <= reg_wdata;
         if (reg_write) begin
             if (!reg_index[3]) begin
-                if (reg_index[0]) begin
+                if (reg_index[0])
                     base_count[reg_index[2:1]][8 * high_byte +: 8] <= reg_wdata;
-                    current_count[reg_index[2:1]][8 * high_byte +: 8] <= reg_wdata;
-                end else begin
+                else
                     base_addr[reg_index[2:1]][8 * high_byte +: 8] <= reg_wdata;
-                    current_addr[reg_index[2:1]][8 * high_byte +: 8] <= reg_wdata;
-                end
                 high_byte <= !high_byte;
             end else begin
                 case (reg_index[2:0])
@@ -335,7 +346,7 @@ module isa_dma_controller #(
         // Reset masks every channel; addresses, counts, modes and pages
         // keep their values, as on an 8237A.
         if (reset) begin
-            for (int i = 0; i < 4; i++)
+            for (int i = FIRST; i < 4; i++)
                 holdoff[i] <= '0;
             masked <= '1;
             software_request <= '0;

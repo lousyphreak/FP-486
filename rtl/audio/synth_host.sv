@@ -142,7 +142,7 @@ module synth_host #(
     wire [21:4] fill_line;
     synth_rom_cache cache (
         .clk, .reset, .clear(clear_cache), .busy(cache_busy),
-        .rom_valid, .rom_addr, .rom_ready, .rom_data,
+        .rom_valid, .rom_addr(rom_addr[21:2]), .rom_ready, .rom_data,
         .fill_stb, .fill_line, .fill_stall(ddr_stall),
         // Only the cache has requests outstanding while running or stopping.
         .fill_ack(ddr_ack && (state == RUNNING || state == STOPPING)),

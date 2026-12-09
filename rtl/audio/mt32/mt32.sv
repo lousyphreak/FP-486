@@ -100,18 +100,6 @@ module mt32 #(
     wire pcm_valid;
     wire [19:0] pcm_address;
     wire sound_bus_valid = cpu_bus_valid && sound_page;
-    la32_sound #(.REVERB_ROM_INIT(REVERB_ROM_INIT)) sound (
-        .clk, .reset(reset || clearing), .pcm_1mib, .gen1,
-        .step_valid(step_state == LA32_START), .step_ready(la32_step_ready), .partial,
-        .bus_valid(sound_bus_valid), .bus_write(cpu_bus_write), .bus_address(cpu_bus_addr),
-        .bus_wdata(cpu_bus_wdata), .bus_ready(sound_bus_ready), .bus_rdata(sound_bus_rdata),
-        .irq(la32_irq), .sh3(la32_sh3), .pwm,
-        .pcm_valid, .pcm_address, .pcm_ready((rom_ready || pcm_kept_hit) && !cpu_owns_rom),
-        .pcm_data(pcm_rom_word[pcm_address[1] * 16 +: 16]),
-        .rom_load, .rom_load_address, .rom_load_data,
-        .sample_valid, .sample_left, .sample_right
-    );
-    assign sample_start = step_state == LA32_START && la32_step_ready && partial == 5'd0;
 
     // The CPU reads the control ROM only while the LA32 is idle, so the two
     // never compete for the ROM port. The CPU and the LA32 each keep the last
@@ -128,6 +116,20 @@ module mt32 #(
     assign rom_addr = cpu_owns_rom ? {cpu_word, 2'b0} : {2'b0, pcm_address[19:2], 2'b0};
     wire [31:0] cpu_rom_word = cpu_kept_hit ? cpu_kept : rom_data;
     wire [31:0] pcm_rom_word = pcm_kept_hit ? pcm_kept : rom_data;
+
+    la32_sound #(.REVERB_ROM_INIT(REVERB_ROM_INIT)) sound (
+        .clk, .reset(reset || clearing), .pcm_1mib, .gen1,
+        .step_valid(step_state == LA32_START), .step_ready(la32_step_ready), .partial,
+        .bus_valid(sound_bus_valid), .bus_write(cpu_bus_write), .bus_address(cpu_bus_addr),
+        .bus_wdata(cpu_bus_wdata), .bus_ready(sound_bus_ready), .bus_rdata(sound_bus_rdata),
+        .irq(la32_irq), .sh3(la32_sh3), .pwm,
+        .pcm_valid, .pcm_address, .pcm_ready((rom_ready || pcm_kept_hit) && !cpu_owns_rom),
+        .pcm_data(pcm_rom_word[pcm_address[1] * 16 +: 16]),
+        .rom_load, .rom_load_address, .rom_load_data,
+        .sample_valid, .sample_left, .sample_right
+    );
+    assign sample_start = step_state == LA32_START && la32_step_ready && partial == 5'd0;
+
     always_ff @(posedge clk) begin
         if (reset) begin
             cpu_kept_valid <= 1'b0;

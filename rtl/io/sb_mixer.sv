@@ -52,8 +52,8 @@ module sb_mixer (
     input  wire        clk, reset, config_reset,
     // cyc selects 224h/225h (sel[1:0]), config_cyc selects 52Ch.
     input  wire        cyc, config_cyc, stb, we,
-    input  wire [3:0]  sel,
-    input  wire [31:0] wdata,
+    input  wire [1:0]  sel,
+    input  wire [15:0] wdata,
     output logic       ack, config_ack,
     output logic [31:0] rdata, config_rdata,
     input  wire        irq8_pending, irq16_pending, mpu_irq,

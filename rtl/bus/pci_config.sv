@@ -52,14 +52,19 @@ module pci_config (
     logic [1:0] nic_command = '0;
     logic [15:5] bar0 = '0;
     logic [7:0] nic_line = '0;
-    logic [31:0] scratch [4][16];
+    // 40h-7Fh of the four functions in distributed RAM, which has no reset:
+    // a dword not written since reset reads its reset value, and its first
+    // write fills the lanes it leaves with that value.
+    logic [31:0] scratch [64];
+    logic [63:0] written = '0;
+    logic [7:0] pirqc = 8'h80;
 
     assign bmiba = bar4;
     assign bm_io_enable = ide_command[0];
     assign bm_master_enable = ide_command[2];
     assign nic_base = bar0;
     assign nic_io_enable = nic_command[0];
-    assign nic_irq_route = scratch[ISA[1:0]][8][23:16];
+    assign nic_irq_route = pirqc;
 
     // Reset values of 40h-7Fh, per function and dword.
     function automatic logic [31:0] scratch_default(input logic [2:0] f, input logic [3:0] r);
@@ -131,8 +136,16 @@ module pci_config (
     endfunction
 
     wire in_scratch = register[5:4] == 2'b01;
-    wire [31:0] current = target == NONE ? '1 :
-                          in_scratch ? scratch[target[1:0]][register[3:0]] : header(target, register);
+    wire [5:0] scratch_index = {target[1:0], register[3:0]};
+    wire [31:0] scratch_reset = scratch_default(target, register[3:0]);
+    wire [31:0] scratch_word = written[scratch_index] ? scratch[scratch_index] : scratch_reset;
+    wire [31:0] current = target == NONE ? '1 : in_scratch ? scratch_word : header(target, register);
+    wire scratch_write = cyc && stb && !ack && !reset && addr && we && target != NONE && in_scratch;
+
+    always_ff @(posedge clk)
+        for (int lane = 0; lane < 4; lane++)
+            if (scratch_write && (sel[lane] || !written[scratch_index]))
+                scratch[scratch_index][8*lane +: 8] <= sel[lane] ? wdata[8*lane +: 8] : scratch_reset[8*lane +: 8];
 
     always_ff @(posedge clk) begin
         ack <= 1'b0;
@@ -144,9 +157,8 @@ module pci_config (
             nic_command <= '0;
             bar0 <= '0;
             nic_line <= '0;
-            for (int f = 0; f < 4; f++)
-                for (int r = 0; r < 16; r++)
-                    scratch[f][r] <= scratch_default(3'(f), 4'(r));
+            written <= '0;
+            pirqc <= 8'h80;
         end else if (cyc && stb && !ack) begin
             ack <= 1'b1;
             if (!addr) begin
@@ -157,9 +169,9 @@ module pci_config (
                 rdata <= current;
                 if (we && target != NONE) begin
                     if (in_scratch) begin
-                        for (int lane = 0; lane < 4; lane++)
-                            if (sel[lane])
-                                scratch[target[1:0]][register[3:0]][8*lane +: 8] <= wdata[8*lane +: 8];
+                        written[scratch_index] <= 1'b1;
+                        if (target == ISA && register[3:0] == 4'h8 && sel[2])
+                            pirqc <= wdata[23:16];
                     end else if (target == IDE) begin
                         if (register == 6'h01 && sel[0])
                             ide_command <= {5'b0, wdata[2], 1'b0, wdata[0]};

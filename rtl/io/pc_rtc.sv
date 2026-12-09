@@ -8,7 +8,9 @@ module pc_rtc #(
     output logic [31:0] rdata,
     output wire        irq,
     input  wire        seed_valid,
-    input  wire [63:0] seed_calendar,
+    // Seconds, minutes, hours, weekday, day, month, year and century, 7 bits
+    // each from bit 0.
+    input  wire [55:0] seed_calendar,
     output wire        calendar_write, calendar_set,
     output wire [63:0] current_calendar
 );
@@ -137,14 +139,7 @@ module pc_rtc #(
             endcase
         end
         if (seed_valid) begin
-            seconds <= seed_calendar[6:0];
-            minutes <= seed_calendar[14:8];
-            hours <= seed_calendar[22:16];
-            weekday <= seed_calendar[30:24];
-            day <= seed_calendar[38:32];
-            month <= seed_calendar[46:40];
-            year <= seed_calendar[54:48];
-            century <= seed_calendar[62:56];
+            {century, year, month, day, weekday, hours, minutes, seconds} <= seed_calendar;
         end
     end
 

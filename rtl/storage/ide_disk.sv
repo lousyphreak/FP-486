@@ -120,7 +120,7 @@ module ide_disk #(
     logic [4:0] cfg_hpc;
     logic params_specified;
     logic [15:0] spec_cyl;
-    logic [28:0] spec_cap;
+    logic [27:0] spec_cap;
 
     // Command steps.
     typedef enum logic [2:0] {P_IDLE, P_DELAY, P_READ_WAIT, P_WRITE, P_FORMAT, P_DIVIDE, P_MOUNT,

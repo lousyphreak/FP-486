@@ -120,12 +120,12 @@ module cd_audio #(
     wire [5:0] want_sectors = cur_span > 33'd4096 ? 6'd32 : 6'((cur_span + 33'd127) >> 7);
     wire [12:0] want_room = {want_sectors, 7'b0};
     wire [12:0] want_take = cur_span > 33'd4096 ? 13'(13'd4096 - 13'(cur_skip)) : 13'(cur_left);
+    wire flush = reg_we && reg_waddr == A_CTRL && reg_wdata[1];
     wire can_read = !flush && cur_valid && !cur_silent && cur_left != 0 && !busy && zeros == 0 &&
                     room >= (RING_BITS+1)'(want_room);
 
 
     wire write_run = reg_we && reg_waddr == A_RUN && !next_valid;
-    wire flush = reg_we && reg_waddr == A_CTRL && reg_wdata[1];
 
     // The 44.1 kHz tick.
     logic [31:0] phase;

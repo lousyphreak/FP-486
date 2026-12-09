@@ -25,24 +25,8 @@ set threads 8
 catch {set threads [exec nproc]}
 set_param general.maxThreads [expr {min($threads, 32)}]
 
-# The last completed checkpoints guide this run. A missing or unreadable
-# reference, such as in a fresh checkout or after a Vivado update, runs the
-# full flow.
-file mkdir reference
-foreach checkpoint {synth.dcp routed.dcp} {
-    if {[file exists $checkpoint]} {
-        file rename -force $checkpoint reference/$checkpoint
-    }
-}
-set synth_args {}
-if {[file exists reference/synth.dcp]} {
-    if {[catch {read_checkpoint -incremental reference/synth.dcp} message]} {
-        puts "Incremental synthesis unavailable: $message"
-    } else {
-        set synth_args {-incremental_mode default}
-    }
-}
-synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic $clock_generics {*}$synth_args
+source [file join $project_dir tools messages.tcl]
+synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic $clock_generics
 write_checkpoint -force synth.dcp
 reset_param general.maxThreads
 set_false_path -from [get_ports {pico_data[*]}]
@@ -57,7 +41,9 @@ source [file join $project_dir constraints cpu_timing.tcl]
 source [file join $project_dir constraints cpu_placement.tcl]
 source [file join $project_dir rtl audio sc55 sc55_timing.tcl]
 sc55_timing video.synth/sc55_synth
-create_clock -name audio_sample -period 20833.333 [get_pins -hier -filter {NAME =~ */audio_clock_q_reg/Q}]
+# 48 kHz. Vivado keeps periods in single precision, which holds 20833.334
+# to within a picosecond but not 20833.333.
+create_clock -name audio_sample -period 20833.334 [get_pins -hier -filter {NAME =~ */audio_clock_q_reg/Q}]
 set pixel_clock [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */pixel_buffer/O}]]
 set opl_clock [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */opl_buffer/O}]]
 set wb_clock [get_clocks -of_objects $cpu_clock_source]
@@ -105,18 +91,6 @@ proc place_and_route {effort} {
     }
 }
 
-# Incremental place and route reuses the previous routed design where the
-# netlist matches. Vivado falls back to the full algorithms when the reuse
-# would be low; if the result misses timing, the exploring flow runs from
-# the optimized netlist.
-set incremental 0
-if {[file exists reference/routed.dcp]} {
-    if {[catch {read_checkpoint -auto_incremental -directive TimingClosure reference/routed.dcp} message]} {
-        puts "Incremental implementation unavailable: $message"
-    } else {
-        set incremental 1
-    }
-}
 place_and_route default
 if {![timing_met]} {
     puts "The default pass missed timing, running the exploring flow."
@@ -126,9 +100,6 @@ if {![timing_met]} {
 }
 report_timing_summary -file timing.rpt
 report_utilization -file utilization.rpt
-if {$incremental} {
-    report_incremental_reuse -file incremental_reuse.rpt
-}
 if {![timing_met]} {
     error "The routed design failed timing. See timing.rpt."
 }

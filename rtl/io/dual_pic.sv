@@ -27,8 +27,10 @@ module dual_pic (
         .interrupt_request(master_irq), .poll_acknowledged(), .cascade_irq2(master_cascade),
         .vector(master_vector)
     );
+    // IRQ 2 takes the cascade, so as on the AT bus a device on IRQ 2 raises
+    // IRQ 9.
     pic8259 #(.MASTER(1'b0)) slave (
-        .clk, .reset, .irq_inputs(irq_inputs[15:8]),
+        .clk, .reset, .irq_inputs({irq_inputs[15:10], irq_inputs[9] || irq_inputs[2], irq_inputs[8]}),
         .read(access && !we && slave_port), .write(access && we && slave_port), .data_port,
         .wdata(write_byte), .rdata(slave_data), .inta_start(slave_start),
         .inta_end(inta_second && ack_state == ACK_SLAVE),

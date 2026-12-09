@@ -41,7 +41,9 @@ module vga_display #(
     ) video_mmcm (
         .CLKIN1(ref_clk), .CLKFBIN(feedback), .CLKFBOUT(feedback),
         .CLKOUT0(opl_raw), .CLKOUT1(pixel_raw), .CLKOUT2(serial_raw), .LOCKED(video_locked),
-        .PWRDWN(1'b0), .RST(!clock_ready)
+        .PWRDWN(1'b0), .RST(!clock_ready),
+        .CLKFBOUTB(), .CLKOUT0B(), .CLKOUT1B(), .CLKOUT2B(), .CLKOUT3(), .CLKOUT3B(), .CLKOUT4(), .CLKOUT5(),
+        .CLKOUT6()
     );
     BUFG pixel_buffer (.I(pixel_raw), .O(pixel_clk));
     BUFG serial_buffer (.I(serial_raw), .O(serial_clk));
@@ -82,7 +84,7 @@ module vga_display #(
     wire [6:0] vesa_bank;
     vesa_registers svga (
         .clk, .reset(cpu_reset), .cyc(io_cyc && io_vesa_port), .stb(register_stb), .we(io_we),
-        .addr(io_addr[4:2]), .wdata(io_wdata), .ack(vesa_ack), .rdata(vesa_rdata),
+        .addr(io_addr[4:2]), .wdata(io_wdata[25:0]), .ack(vesa_ack), .rdata(vesa_rdata),
         .config_o(vesa), .bank(vesa_bank)
     );
 
@@ -145,7 +147,9 @@ module vga_display #(
     wire legacy_vram = vram_addr[27:18] == VGA_VRAM_BASE[27:18];
     vga_scanout scanout (
         .clk, .reset(!clock_ready), .pixel_clk, .pixel_reset, .config_i(scan_config),
-        .font_block(vram_addr[17:4]), .font_data(vram_wdata), .font_sel(vram_sel),
+        .font_block(vram_addr[17:4]),
+        .font_data({vram_wdata[119:112], vram_wdata[87:80], vram_wdata[55:48], vram_wdata[23:16]}),
+        .font_sel({vram_sel[14], vram_sel[10], vram_sel[6], vram_sel[2]}),
         .font_write(vram_ack && vram_we && legacy_vram), .pixel_index, .pixel_color, .cx, .cy, .rgb, .underrun, .frame_visible,
         .read_cyc(line_cyc), .read_stb(line_stb), .read_addr(line_addr),
         .read_stall(owner != LINE || ddr_stall), .read_ack(owner == LINE && ddr_ack),

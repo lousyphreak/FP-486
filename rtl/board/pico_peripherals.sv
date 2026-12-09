@@ -19,12 +19,13 @@ module pico_peripherals #(
     input  wire        rtc_write, rtc_set,
     input  wire [63:0] rtc_current,
     output logic       rtc_seed,
-    output logic [63:0] rtc_calendar,
+    // The Pico's calendar bytes, 7 bits each, seconds first.
+    output logic [55:0] rtc_calendar,
     // 55Ch-55Fh: EDID data at 55Ch; 55Dh and 55Eh the WLAN control
     // channel (see below).
     input  wire        io_cyc, io_stb, io_we, io_data_port,
     input  wire [3:0]  io_sel,
-    input  wire [31:0] io_wdata,
+    input  wire [23:0] io_wdata,
     output logic       io_ack,
     output logic [31:0] io_rdata,
     // The RTL8029 (rtl8029): the WLAN station address, the frame waiting
@@ -373,7 +374,7 @@ module pico_peripherals #(
                         end
                         RTC_TOKEN: reply_rtc <= reply_byte;
                         RTC, RTC+1, RTC+2, RTC+3, RTC+4, RTC+5, RTC+6, RTC+7:
-                            rtc_calendar[{rtc_index, 3'b000} +: 8] <= reply_byte;
+                            rtc_calendar[7 * rtc_index +: 7] <= reply_byte[6:0];
                         EDID_TOKEN: reply_edid <= reply_byte;
                         RESET_TOKEN: reply_reset <= reply_byte;
                         NET_STATE: reply_net <= reply_byte;

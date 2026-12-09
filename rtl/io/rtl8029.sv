@@ -210,8 +210,9 @@ module rtl8029 (
         settle <= state == FILTER || state == HASH;
     assign rx_busy = rx_frame || commit || state == FILTER || state == HASH || settle;
 
-    function automatic logic [31:0] crc_byte(input logic [31:0] c, input logic [7:0] data);
+    function automatic logic [31:0] crc_byte(input logic [31:0] crc_in, input logic [7:0] data);
         // The 8390 multicast hash: big-endian CRC-32, bits in wire order.
+        logic [31:0] c = crc_in;
         for (int j = 0; j < 8; j++) begin
             logic carry = c[31] ^ data[j];
             c = {c[30:0], 1'b0};

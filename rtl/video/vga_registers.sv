@@ -31,9 +31,9 @@ module vga_registers #(parameter int WB_HZ = 100_000_000) (
 
     // Keep VGA horizontal timing and the original vertical timing for compatibility.
     localparam int DOT_PHASE_BITS = $clog2(WB_HZ);
+    logic [DOT_PHASE_BITS-1:0] dot_phase;
     wire [DOT_PHASE_BITS:0] dot_sum = {1'b0, dot_phase} +
         (misc[2] ? (DOT_PHASE_BITS+1)'(28_322_000) : (DOT_PHASE_BITS+1)'(25_175_000));
-    logic [DOT_PHASE_BITS-1:0] dot_phase;
     logic [3:0] dot;
     logic [8:0] hchar;
     logic [10:0] vline;
