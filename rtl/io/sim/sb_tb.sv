@@ -44,14 +44,15 @@ module sb_tb #(parameter int CLOCK_HZ = 100_000_000) (
     assign rdata = (mixer_cyc ? mixer_rdata : 32'hffffffff) & (dsp_cyc ? dsp_rdata : 32'hffffffff) &
                    (config_cyc ? config_rdata : 32'hffffffff);
 
+    mixer_pkg::mixer_controls_t controls;
+    assign {master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r, output_switches,
+            output_gain_l, output_gain_r, treble_l, treble_r, bass_l, bass_r, pcm_filter} = controls;
     sb_mixer mixer (
         .clk, .reset, .config_reset, .cyc(mixer_cyc), .config_cyc, .stb, .we, .sel, .wdata,
         .ack(mixer_ack), .config_ack, .rdata(mixer_rdata), .config_rdata,
         .irq8_pending, .irq16_pending, .mpu_irq, .volume_up, .volume_down,
         .card_type, .irq_select, .dma8_channel, .dma16_channel,
-        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .cd_l, .cd_r,
-        .output_switches, .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r,
-        .pcm_stereo, .pcm_filter
+        .controls, .pcm_stereo
     );
     sb_dsp #(.WB_HZ(CLOCK_HZ)) dsp (
         .clk, .reset, .cyc(dsp_cyc), .stb, .we, .addr(addr[3:2]), .sel, .wdata, .ack(dsp_ack), .rdata(dsp_rdata),

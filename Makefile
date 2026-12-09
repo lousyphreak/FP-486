@@ -15,7 +15,7 @@ ALLOW_OVERCLOCK ?= 0
 BITSTREAM := build/wb-$(WB_MHZ)-div-$(CPU_DIV)$(if $(filter 1,$(ALLOW_OVERCLOCK)),-oc)-cache-$(RAM_CACHE)/qmtech_486.bit
 OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
-RTL += $(addprefix rtl/,board/memory_map_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
+RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
 	board/pico_link_phy.sv board/pico_frame_io.sv board/pico_peripherals.sv \
 	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv bus/dma_line_mux.sv bus/pci_config.sv \
 	cpu/cpu486_wishbone.sv cpu/picorv32.v \
@@ -163,7 +163,7 @@ SB_REF_STUBS := private/cms.h private/gus.h hardware/audio/opl.h audio/mixer.h a
 	config/config.h config/setup.h hardware/dma.h hardware/pic.h hardware/port.h hardware/timer.h ints/bios.h \
 	midi/midi.h misc/messages.h misc/notifications.h misc/support.h shell/autoexec.h shell/shell.h \
 	utils/bit_view.h utils/bitops.h utils/math_utils.h utils/rwqueue.h utils/string_utils.h
-SB_TB_RTL := rtl/io/sb_mixer.sv rtl/io/sb_dsp.sv rtl/io/sim/sb_tb.sv
+SB_TB_RTL := rtl/audio/mixer_pkg.sv rtl/io/sb_mixer.sv rtl/io/sb_dsp.sv rtl/io/sim/sb_tb.sv
 SB_SCENARIOS := detect pcm8 stereo highspeed adpcm pcm16 pause irq record speaker midi
 SB_CARDS := 3 4 6
 SB_FUZZ_SEEDS ?= 1 2 3 4 5 6 7 8

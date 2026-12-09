@@ -1,14 +1,7 @@
 module hdmi_audio (
     input  wire        wb_clk, speaker, pixel_clk, pixel_reset,
-    // CT1745 mixer controls on WB, as register values: 5-bit volumes, the
-    // output switches (bits 4 and 3 connect line left and right, bits 2 and
-    // 1 CD left and right), output gain, treble and bass per side, and the
-    // SB Pro output filter.
-    input  wire [4:0]  master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r,
-    input  wire [4:0]  output_switches,
-    input  wire [1:0]  output_gain_l, output_gain_r,
-    input  wire [3:0]  treble_l, treble_r, bass_l, bass_r,
-    input  wire        pcm_filter,
+    // The CT1745 mixer's controls on WB (sb_mixer).
+    input  mixer_pkg::mixer_controls_t controls,
     // The keyboard's Mute key.
     input  wire        board_mute,
     // FM is in the pixel clock domain.
@@ -57,12 +50,17 @@ module hdmi_audio (
         .measure_tick(audio_divider != HALF_PERIOD), .pcm(speaker_pcm)
     );
 
-    wire [75:0] audio_inputs = {output_switches[2:1], cd_r, cd_l,
-                                board_mute, pcm_filter, output_switches[4:3], output_gain_r, output_gain_l,
-                                bass_r, bass_l, treble_r, treble_l, line_r, line_l, fm_r, fm_l,
-                                voice_r, voice_l, master_r, master_l};
-    logic [75:0] sending = '0;
-    wire [75:0] received;
+    // The controls cross to the pixel clock whenever they change.
+    typedef struct packed {
+        logic board_mute;
+        mixer_pkg::mixer_controls_t controls;
+    } audio_inputs_t;
+    localparam int INPUT_BITS = $bits(audio_inputs_t);
+    wire audio_inputs_t audio_inputs = '{board_mute: board_mute, controls: controls};
+    audio_inputs_t sending = '0;
+    wire [INPUT_BITS-1:0] received_bits;
+    wire audio_inputs_t received = received_bits;
+    wire mixer_pkg::mixer_controls_t mix = received.controls;
     logic send = 1'b0;
     wire received_ack;
     always_ff @(posedge wb_clk) begin
@@ -73,9 +71,9 @@ module hdmi_audio (
             send <= 1'b1;
         end
     end
-    xpm_cdc_handshake #(.WIDTH(76), .DEST_EXT_HSK(0)) audio_crossing (
+    xpm_cdc_handshake #(.WIDTH(INPUT_BITS), .DEST_EXT_HSK(0)) audio_crossing (
         .src_clk(wb_clk), .src_in(sending), .src_send(send), .src_rcv(received_ack),
-        .dest_clk(pixel_clk), .dest_out(received), .dest_req(), .dest_ack(1'b0)
+        .dest_clk(pixel_clk), .dest_out(received_bits), .dest_req(), .dest_ack(1'b0)
     );
 
     // Each HDMI tick requests the next voice, line and CD samples, which
@@ -165,11 +163,12 @@ module hdmi_audio (
     audio_mixer mixer (
         .clk(pixel_clk), .reset(pixel_reset), .tick(mix_tick), .speaker(speaker_pcm),
         .fm(resampled_fm), .voice(stream_samples[0]), .line(stream_samples[1]), .cd(stream_samples[2]),
-        .master_volume('{received[9:5], received[4:0]}), .voice_volume('{received[19:15], received[14:10]}),
-        .fm_volume('{received[29:25], received[24:20]}), .line_volume('{received[39:35], received[34:30]}),
-        .treble('{received[47:44], received[43:40]}), .bass('{received[55:52], received[51:48]}),
-        .output_gain('{received[59:58], received[57:56]}), .line_switch({received[60], received[61]}),
-        .pcm_filter(received[62]), .board_mute(received[63]), .cd_volume('{received[73:69], received[68:64]}),
-        .cd_switch({received[74], received[75]}), .samples
+        .master_volume('{mix.master_r, mix.master_l}), .voice_volume('{mix.voice_r, mix.voice_l}),
+        .fm_volume('{mix.fm_r, mix.fm_l}), .line_volume('{mix.line_r, mix.line_l}),
+        .cd_volume('{mix.cd_r, mix.cd_l}), .treble('{mix.treble_r, mix.treble_l}),
+        .bass('{mix.bass_r, mix.bass_l}), .output_gain('{mix.output_gain_r, mix.output_gain_l}),
+        .line_switch({mix.output_switches[3], mix.output_switches[4]}),
+        .cd_switch({mix.output_switches[1], mix.output_switches[2]}),
+        .pcm_filter(mix.pcm_filter), .board_mute(received.board_mute), .samples
     );
 endmodule

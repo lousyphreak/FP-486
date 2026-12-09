@@ -61,16 +61,22 @@ module sb_mixer (
     output logic [3:0] card_type, irq_select,
     output logic [2:0] dma8_channel,
     output wire  [2:0] dma16_channel,
-    // CT1745 values, unscaled.
-    output logic [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r,
-    output wire  [4:0] output_switches,
-    output wire  [1:0] output_gain_l, output_gain_r,
-    output wire  [3:0] treble_l, treble_r, bass_l, bass_r,
+    // CT1745 values, unscaled, for the HDMI audio path.
+    output mixer_pkg::mixer_controls_t controls,
     // 0Eh bit 1: SB Pro stereo for the 8-bit commands of DSP 3.xx.
-    output logic       pcm_stereo,
-    // The SB Pro output low-pass filter: SB Pro 2 with 0Eh bit 5 clear.
-    output wire        pcm_filter
+    output logic       pcm_stereo
 );
+    logic [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r;
+    wire  [4:0] output_switches;
+    wire  [1:0] output_gain_l, output_gain_r;
+    wire  [3:0] treble_l, treble_r, bass_l, bass_r;
+    wire        pcm_filter;
+    assign controls = '{
+        master_l: master_l, master_r: master_r, voice_l: voice_l, voice_r: voice_r, fm_l: fm_l, fm_r: fm_r,
+        line_l: line_l, line_r: line_r, cd_l: cd_l, cd_r: cd_r, output_switches: output_switches,
+        output_gain_l: output_gain_l, output_gain_r: output_gain_r, treble_l: treble_l, treble_r: treble_r,
+        bass_l: bass_l, bass_r: bass_r, pcm_filter: pcm_filter
+    };
     localparam logic [4:0] RESET_VOLUME = 5'd24;
     // Registers 3Bh-47h.
     localparam logic [7:0] EXT_RESET [13] = '{

@@ -123,7 +123,8 @@ def run(args, index, mutation):
         [args.verilator, "--cc", "--exe", "--build", "-j", "4", "--top-module", "sb_tb", f"-GCLOCK_HZ={CLOCK_HZ}",
          "--Mdir", str(work / "obj"), "-CFLAGS",
          f"-O2 -std=c++20 -DNDEBUG -DCLOCK_HZ={CLOCK_HZ} -I{HERE} -I{ref} -I{ref / 'stub'}",
-         str(sources["mixer"]), str(sources["dsp"]), str(HERE / "sb_tb.sv"), str(HERE / "sb_tb.cpp")],
+         str(HERE.parents[1] / "audio" / "mixer_pkg.sv"), str(sources["mixer"]), str(sources["dsp"]),
+         str(HERE / "sb_tb.sv"), str(HERE / "sb_tb.cpp")],
         capture_output=True, text=True)
     if build.returncode != 0:
         return f"{name}: build failed\n{build.stderr[-2000:]}", False

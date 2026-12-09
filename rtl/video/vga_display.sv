@@ -3,26 +3,11 @@ module vga_display #(
     parameter bit COMBINE_WRITES = 1'b0,
     parameter bit HDMI_INVERT = 1'b1
 ) (
-    input  wire clk, clock_ready, ref_clk, cpu_reset, speaker,
-    // CT1745 mixer controls, passed to hdmi_audio.
-    input  wire [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r,
-    input  wire [4:0] output_switches,
-    input  wire [1:0] output_gain_l, output_gain_r,
-    input  wire [3:0] treble_l, treble_r, bass_l, bass_r,
-    input  wire pcm_filter,
-    input  wire board_mute,
-    output wire pixel_clk, opl_clk,
-    input  wire fm_valid,
-    input  wire signed [15:0] fm_pcm [1:0],
-    output wire voice_request,
-    input  wire voice_valid,
-    input  wire signed [15:0] voice_pcm [1:0],
-    output wire line_request,
-    input  wire line_valid,
-    input  wire signed [15:0] line_pcm [1:0],
-    output wire cd_request,
-    input  wire cd_valid,
-    input  wire signed [15:0] cd_pcm [1:0],
+    input  wire clk, clock_ready, ref_clk, cpu_reset,
+    output wire pixel_clk, pixel_reset, opl_clk,
+    // The 48 kHz mix from hdmi_audio, on pixel_clk, for the HDMI audio packets.
+    input  wire audio_clk,
+    input  wire [15:0] audio_samples [1:0],
     input  wire io_cyc, io_stb, io_we, io_timing_port, io_vesa_port,
     input  wire [5:2] io_addr,
     input  wire [3:0] io_sel,
@@ -65,7 +50,7 @@ module vga_display #(
     always_ff @(posedge pixel_clk or negedge video_locked)
         if (!video_locked) pixel_start <= '0;
         else pixel_start <= {pixel_start[0], 1'b1};
-    wire pixel_reset = !pixel_start[1];
+    assign pixel_reset = !pixel_start[1];
 
     wire [10:0] cx;
     wire [9:0] cy;
@@ -167,22 +152,12 @@ module vga_display #(
         .read_data(ddr_rdata)
     );
 
-    wire audio_clk;
-    wire [15:0] samples [1:0];
-    hdmi_audio audio (
-        .wb_clk(clk), .speaker, .pixel_clk, .pixel_reset,
-        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .cd_l, .cd_r, .output_switches,
-        .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_filter,
-        .board_mute, .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm, .line_request, .line_valid, .line_pcm,
-        .cd_request, .cd_valid, .cd_pcm, .audio_clk, .samples
-    );
-
     wire [2:0] tmds;
     wire tmds_clock;
     hdmi #(.VIDEO_ID_CODE(4), .VIDEO_REFRESH_RATE(60.0), .AUDIO_RATE(48_000),
            .XILINX_TMDS_INVERT(HDMI_INVERT)) transmitter (
         .clk_pixel(pixel_clk), .clk_pixel_x5(serial_clk), .clk_audio(audio_clk), .reset(pixel_reset),
-        .rgb, .audio_sample_word(samples), .tmds, .tmds_clock, .cx, .cy,
+        .rgb, .audio_sample_word(audio_samples), .tmds, .tmds_clock, .cx, .cy,
         .frame_width(), .frame_height(), .screen_width(), .screen_height()
     );
     for (genvar lane = 0; lane < 3; lane++) begin : tmds_output

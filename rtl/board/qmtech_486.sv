@@ -261,7 +261,7 @@ module qmtech_486 #(
     logic [7:0] dma_dreq = '0;
     wire [7:0] dma_dack;
     wire [15:0] dma_read_data, dma_write_data;
-    wire mixer_cyc, mixer_ack, sbcfg_cyc, sbcfg_ack, pcm_filter, pcm_stereo;
+    wire mixer_cyc, mixer_ack, sbcfg_cyc, sbcfg_ack, pcm_stereo;
     wire [31:0] mixer_rdata, sbcfg_rdata;
     wire opl_cyc, opl_ack;
     wire [31:0] opl_rdata;
@@ -272,11 +272,9 @@ module qmtech_486 #(
     wire [31:0] dsp_rdata;
     wire [3:0] sb_card_type, sb_irq_select;
     wire [2:0] sb_dma8, sb_dma16;
-    wire [4:0] master_l, master_r, voice_l, voice_r, fm_l, fm_r, line_l, line_r, cd_l, cd_r, output_switches;
+    mixer_pkg::mixer_controls_t mixer_controls;
     // The keyboard's volume keys (media_keys).
     wire volume_up, volume_down, board_mute;
-    wire [1:0] output_gain_l, output_gain_r;
-    wire [3:0] treble_l, treble_r, bass_l, bass_r;
     wire mpu_cyc, mpu_ack, mpu_irq;
     wire [31:0] mpu_rdata;
     wire dsp_midi_valid, mpu_midi_valid, midi_ready, midi_byte_valid;
@@ -371,8 +369,7 @@ module qmtech_486 #(
         .ack(mixer_ack), .config_ack(sbcfg_ack), .rdata(mixer_rdata), .config_rdata(sbcfg_rdata),
         .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16), .mpu_irq, .volume_up, .volume_down,
         .card_type(sb_card_type), .irq_select(sb_irq_select), .dma8_channel(sb_dma8), .dma16_channel(sb_dma16),
-        .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .cd_l, .cd_r, .output_switches,
-        .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_stereo, .pcm_filter
+        .controls(mixer_controls), .pcm_stereo
     );
     // The DSP's 8-bit and 16-bit requests go to the configured channels.
     // With both set to the same channel the DSP moves 16-bit samples as
@@ -412,7 +409,7 @@ module qmtech_486 #(
     );
 
     if (DDR3_ENABLED) begin : video
-        wire pixel_clk, opl_clk, fm_valid;
+        wire pixel_clk, pixel_reset, opl_clk, fm_valid;
         wire signed [15:0] fm_pcm [1:0];
         // The SC-55 or MT-32 family synth survives CPU resets. Its output
         // reaches the mixer's line input through the resampler.
@@ -478,13 +475,20 @@ module qmtech_486 #(
             .request(cd_request), .out_valid(cd_valid), .out_left(cd_pcm[0]), .out_right(cd_pcm[1])
         );
 
+        // The HDMI audio path: the PC speaker, FM, voice, line and CD, mixed
+        // at 48 kHz with the CT1745 controls.
+        wire audio_clk;
+        wire [15:0] audio_samples [1:0];
+        hdmi_audio audio (
+            .wb_clk, .speaker, .pixel_clk, .pixel_reset, .controls(mixer_controls), .board_mute,
+            .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm, .line_request, .line_valid, .line_pcm,
+            .cd_request, .cd_valid, .cd_pcm, .audio_clk, .samples(audio_samples)
+        );
+
         vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(RAM_COMBINE_WRITES),
                       .HDMI_INVERT(HDMI_INVERT)) device (
-            .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .speaker,
-            .master_l, .master_r, .voice_l, .voice_r, .fm_l, .fm_r, .line_l, .line_r, .cd_l, .cd_r,
-            .output_switches, .output_gain_l, .output_gain_r, .treble_l, .treble_r, .bass_l, .bass_r, .pcm_filter,
-            .board_mute, .pixel_clk, .opl_clk, .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm,
-            .line_request, .line_valid, .line_pcm, .cd_request, .cd_valid, .cd_pcm,
+            .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
+            .audio_clk, .audio_samples,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
             .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
