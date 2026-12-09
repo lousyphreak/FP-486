@@ -92,13 +92,13 @@ Both AT DMA controllers are present: channels 0–3 at 00h–0Fh and 4–7 at C0
 
 The BIOS and VGA BIOS images are stored in block RAM in the bitstream. Every full CPU reset, at power-on and from the keyboard controller, copies them into DDR3 at F0000 and C0000 and holds the CPU in reset until the copy is done. The copy takes about 1.5 ms of the 10 ms reset. The 486 and the RAM cache then treat both ranges as ordinary write-back memory, so SeaBIOS can update its variables there. ISA DMA reaches them like other memory. The reset vector region at FFFF0000 maps to F0000 but is not cached by the 486. A pulse on SRESET from the Pico does not copy.
 
-The [Pico–FPGA link](docs/pico-link.md) routes COM1, keyboard, mouse, RTC, HDMI DDC, and soft reset at 50 MHz. See the [hardware acceptance steps](docs/pico-link.md#hardware-acceptance) for programming and verification.
+The [Pico–FPGA link](docs/pico-link.md) routes COM1, the BIOS console, keyboard, mouse, RTC, HDMI DDC, and soft reset at 50 MHz. See the [hardware acceptance steps](docs/pico-link.md#hardware-acceptance) for programming and verification.
 
 ## Pico USB bring-up
 
 Run `make -j24 pico` to produce `build/pico/fp486.uf2`. The build uses CMake, the Arm GNU toolchain and a host C++ compiler. It uses the pinned Pico SDK, Pico DirtyJTAG and Pico-PIO-USB submodules. If a compatible `picotool` is unavailable, the SDK builds its UF2 conversion tool from the picotool submodule. Use a USB-enabled installation of `picotool` to flash the Pico.
 
-The firmware builds with one guest USB CDC serial port by default. Set `FP486_SERIAL_PORTS` to 0–3 in the CMake cache to choose how many guest ports to expose alongside the console.
+The firmware builds with one guest USB CDC serial port by default. Set `FP486_SERIAL_PORTS` to 0–3 in the CMake cache to choose how many guest ports to expose alongside the console. A last CDC interface, "FP-486 BIOS Console", carries the SeaBIOS serial console, which keeps it away from COM1.
 
 ```sh
 cmake -S firmware/pico -B build/pico -DFP486_SERIAL_PORTS=3

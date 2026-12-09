@@ -13,6 +13,9 @@ struct serial_status {
 };
 
 // Port numbers are zero-based. CDC instance zero belongs to the console.
+// The BIOS console follows the guest ports.
+#define SERIAL_BIOS_CONSOLE FP486_SERIAL_PORTS
+
 size_t serial_read(unsigned port, uint8_t *bytes, size_t length);
 size_t serial_write(unsigned port, const uint8_t *bytes, size_t length);
 size_t serial_link_credit(unsigned port, size_t limit);

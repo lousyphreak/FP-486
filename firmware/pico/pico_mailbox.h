@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 enum {
-    MAILBOX_BYTES = 224,
+    MAILBOX_BYTES = 256,
     MB_FLAGS = 4,
     MB_UART_COUNT = 5,
     MB_UART_CREDIT = 6,
@@ -20,6 +20,10 @@ enum {
     MB_UART = 24,
     MB_UART_BYTES = 64,
     MB_EDID = 88,
+    MB_CONSOLE_COUNT = 216,
+    MB_CONSOLE_CREDIT = 217,
+    MB_CONSOLE = 220,
+    MB_CONSOLE_BYTES = 32,
 };
 
 void pico_mailbox_reset(void);

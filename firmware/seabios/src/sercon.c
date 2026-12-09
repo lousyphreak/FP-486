@@ -47,6 +47,20 @@ static void cursor_pos_set(u8 row, u8 col)
  ****************************************************************/
 
 VARLOW u16 sercon_port;
+
+// On QMTECH the console is the Pico link's BIOS console stream, away from
+// COM1. It is a data byte and a status byte, not a UART.
+#define QMTECH_CONSOLE_PORT 0x55a
+#define QMTECH_CONSOLE_STATUS 1
+#define QMTECH_CONSOLE_RX 0x01
+#define QMTECH_CONSOLE_TX 0x02
+
+static int sercon_rx_ready(u16 addr)
+{
+    if (CONFIG_QMTECH_486)
+        return inb(addr + QMTECH_CONSOLE_STATUS) & QMTECH_CONSOLE_RX;
+    return inb(addr + SEROFF_LSR) & 0x01;
+}
 VARLOW u8 sercon_split;
 VARLOW u8 sercon_enable;
 VARFSEG struct segoff_s sercon_real_vga_handler;
@@ -87,7 +101,7 @@ static void sercon_putchar(u8 chr)
     if (CONFIG_QMTECH_486) {
         // IRQ0 also flushes the console. Don't let it interrupt an update.
         int timeout = 100000;
-        while (!(inb(addr + SEROFF_LSR) & 0x20))
+        while (!(inb(addr + QMTECH_CONSOLE_STATUS) & QMTECH_CONSOLE_TX))
             if (!--timeout)
                 return;
     } else {
@@ -518,7 +532,7 @@ void sercon_setup(void)
     struct segoff_s seabios, vgabios;
     u16 addr;
 
-    addr = CONFIG_QMTECH_486 ? PORT_SERIAL1
+    addr = CONFIG_QMTECH_486 ? QMTECH_CONSOLE_PORT
         : romfile_loadint("etc/sercon-port", 0);
     if (!addr)
         return;
@@ -543,6 +557,8 @@ void sercon_setup(void)
 
     SET_IVT(0x10, FUNC16(entry_sercon));
     SET_LOW(sercon_port, addr);
+    if (CONFIG_QMTECH_486)
+        return;
     outb(0x03, addr + SEROFF_LCR); // 8N1
     outb(0x01, addr + SEROFF_FCR); // enable fifo
 }
@@ -634,25 +650,16 @@ sercon_check_event(void)
     // check to see if there is a active serial port
     if (!addr)
         return;
-    if (inb(addr + SEROFF_LSR) == 0xFF)
+    if (!CONFIG_QMTECH_486 && inb(addr + SEROFF_LSR) == 0xFF)
         return;
 
     // flush pending output
     sercon_lazy_flush();
 
-    if (CONFIG_QMTECH_486) {
-        // DOS drivers with receive interrupts enabled own the input stream.
-        if (inb(addr + SEROFF_IER) & 1)
-            return;
-        // Restore the FIFO if the driver turned it off when releasing COM1.
-        if (!(inb(addr + SEROFF_IIR) & 0xc0))
-            outb(0x01, addr + SEROFF_FCR);
-    }
-
-    // On QMTECH the UART FIFO queues bytes until the BIOS keyboard queue
-    // has room, including when a whole command arrives in one paste.
+    // On QMTECH the link queues bytes until the BIOS keyboard queue has
+    // room, including when a whole command arrives in one paste.
     while ((!CONFIG_QMTECH_486 || GET_LOW(rx_bytes) < sizeof(rx_buf)) &&
-           (inb(addr + SEROFF_LSR) & 0x01)) {
+           sercon_rx_ready(addr)) {
         byte = inb(addr + SEROFF_DATA);
         u8 rb = GET_LOW(rx_bytes);
         if (rb < sizeof(rx_buf)) {

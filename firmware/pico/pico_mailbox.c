@@ -82,23 +82,28 @@ static void service_ps2(enum ps2_device device, const uint8_t *request, uint8_t 
         reply[MB_FLAGS] |= data_flag;
 }
 
+static void service_stream(unsigned port, unsigned count_at, unsigned credit_at,
+                           unsigned data_at, size_t bytes, const uint8_t *request, uint8_t *reply)
+{
+    size_t count = request[count_at];
+    if (count > bytes)
+        count = bytes;
+    serial_write(port, request + data_at, count);
+    reply[credit_at] = serial_link_credit(port, bytes);
+
+    count = request[credit_at];
+    if (count > bytes)
+        count = bytes;
+    reply[count_at] = serial_link_read(port, reply + data_at, count);
+}
+
 static void service_serial(const uint8_t *request, uint8_t *reply)
 {
 #if FP486_SERIAL_PORTS > 0
-    size_t count = request[MB_UART_COUNT];
-    if (count > MB_UART_BYTES)
-        count = MB_UART_BYTES;
-    serial_write(0, request + MB_UART, count);
-    reply[MB_UART_CREDIT] = serial_link_credit(0, MB_UART_BYTES);
-
-    count = request[MB_UART_CREDIT];
-    if (count > MB_UART_BYTES)
-        count = MB_UART_BYTES;
-    reply[MB_UART_COUNT] = serial_link_read(0, reply + MB_UART, count);
-#else
-    (void)request;
-    (void)reply;
+    service_stream(0, MB_UART_COUNT, MB_UART_CREDIT, MB_UART, MB_UART_BYTES, request, reply);
 #endif
+    service_stream(SERIAL_BIOS_CONSOLE, MB_CONSOLE_COUNT, MB_CONSOLE_CREDIT, MB_CONSOLE,
+                   MB_CONSOLE_BYTES, request, reply);
 }
 
 static void service_rtc(const uint8_t *request, uint8_t *reply)

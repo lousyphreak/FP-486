@@ -39,7 +39,7 @@ On the assembled carrier, the 200 MHz build passed 120,000 packet pairs at both 
 
 ## Peripheral mailbox
 
-The normal FPGA image alternates a request and response. Both are 224 bytes and use the same READY pulse, phase settings, and all-high turnaround word as the bring-up image. The low nibble goes first. DMA moves each frame as 56 little-endian words. The FPGA uses separate transmit and receive buffers, with a request/reply toggle crossing between the Wishbone and PHY clocks.
+The normal FPGA image alternates a request and response. Both are 256 bytes and use the same READY pulse, phase settings, and all-high turnaround word as the bring-up image. The low nibble goes first. DMA moves each frame as 64 little-endian words. The FPGA uses separate transmit and receive buffers, with a request/reply toggle crossing between the Wishbone and PHY clocks.
 
 | Offset | FPGA to Pico | Pico to FPGA |
 | --- | --- | --- |
@@ -51,14 +51,17 @@ The normal FPGA image alternates a request and response. Both are 224 bytes and 
 | 20–22 | EDID token, block number, and SRESET token | Completed EDID and SRESET tokens |
 | 24–87 | COM1 bytes | COM1 bytes |
 | 88–215 | Reserved | 128-byte EDID block |
-| 220–223 | All ones | All ones |
+| 216–217 | BIOS console byte count and receive credit | BIOS console byte count and transmit credit for the next request |
+| 220–251 | BIOS console bytes | BIOS console bytes |
+| 252–255 | All ones | All ones |
 
 Calendar bytes are second, minute, hour, weekday (Sunday = 1), day, month, year within century, and century. Zero command tokens mean idle. The Pico acknowledges each PS/2 command after transmitting it on the wire or delivering it to the USB HID adapter. The device ACK and data still return through the i8042 output buffer. The FPGA advertises receive space before the Pico removes bytes from its queues.
 
 ### PC interfaces
 
 - **Keyboard and mouse.** Ports 60h and 64h keep their standard AT meanings. Keyboard scan-set translation applies only to keyboard data. The auxiliary output buffer flag and IRQ12 are available for the PS/2 mouse, including a USB mouse translated by the Pico. SeaBIOS exposes its standard INT 15h mouse services.
-- **COM1.** The 16550 at 3F8h uses the guest USB CDC interface for bytes and keeps the configured baud timing, FIFO, IRQ4, and local UART loopback. The first guest CDC interface belongs to COM1. Closing it allows the guest to continue sending console output.
+- **COM1.** The 16550 at 3F8h uses the guest USB CDC interface for bytes and keeps the configured baud timing, FIFO, IRQ4, and local UART loopback. The first guest CDC interface belongs to COM1. Closing it allows the guest to continue sending output.
+- **BIOS console.** The SeaBIOS serial console uses a separate stream so that DOS programs own COM1. It has no UART registers. Port 55Ah reads or writes one byte, and port 55Bh reports a waiting received byte (bit 0), room in the transmit queue (bit 1) and the link (bit 7). The stream uses the last CDC interface, after the guest ports. Bytes written while the link is down or the interface is closed are dropped.
 - **RTC.** Ports 70h and 71h keep the PC calendar, alarms, and periodic IRQ8 in the FPGA. The first valid RX8130CE snapshot seeds the calendar. Calendar writes are coalesced and written back after DOS or the BIOS releases SET. The RX8130CE retains years 2000–2099 with a fitted CR2032.
 - **Monitor and reset.** Port 558h reports link (bit 0), HDMI hot-plug (1), EDID busy (2), EDID ready (3), RTC valid (4), RTC write error (5), and SRESET pending (6). Writing an EDID block number to 558h starts a read. Read the resulting 128 bytes from 55Ch. VGA BIOS VBE function 4F15h uses these ports. Writing bit 0 to 559h requests the Pico's 1 ms SRESET pulse. VGA timing and the existing full CPU reset paths stay in the FPGA.
 - **WLAN.** Wi-Fi configuration and radio diagnostics remain available on the Pico service console. The optional DOS networking interface is a separate integration.
@@ -76,7 +79,7 @@ make program
 
 `make program` loads the image only until the next power cycle. `make flash` writes it to the core board's configuration flash instead.
 
-1. On the first CDC interface (usually `/dev/ttyACM0`), enter `link` and check for `online=1` and increasing counts. Open the guest CDC interface (usually `/dev/ttyACM1`) for COM1. Confirm BIOS boot and a round trip through the DOS console.
+1. On the first CDC interface (usually `/dev/ttyACM0`), enter `link` and check for `online=1` and increasing counts. Open the BIOS console CDC interface (usually `/dev/ttyACM2`) and confirm BIOS boot and a round trip through the DOS console. Open the COM1 interface (usually `/dev/ttyACM1`) and check it with a DOS terminal program.
 2. Check keyboard navigation and a DOS PS/2 mouse driver. Repeat with USB keyboard and mouse. An attached USB HID device takes over the matching input stream.
 3. If `rtc` reports an invalid clock, initialize it on the Pico console with `rtc set YYYY-MM-DD HH:MM:SS` and restart the FPGA. Compare DOS date and time to `rtc`, then change them in DOS and compare again. With a CR2032 fitted, power-cycle and compare after boot.
 4. Use a VBE DDC reader for block 0 and check it against the Pico console's `hdmi edid 0`. Reconnect the monitor and check hot-plug status.

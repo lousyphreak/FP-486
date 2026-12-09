@@ -9,6 +9,9 @@ module pico_peripherals #(
     input  wire [7:0]  uart_tx_data,
     output wire        uart_tx_ready, uart_rx_valid,
     output wire [7:0]  uart_rx_data,
+    // The BIOS console stream. It is not a UART, the guest reads and writes it
+    // directly: 55Ah is the data byte, 55Bh the status (bit 0 a received byte
+    // waits, bit 1 the transmit queue has room, bit 7 the link is up).
     input  wire [1:0]  ps2_enabled, ps2_tx_valid, ps2_rx_ready,
     input  wire [7:0]  ps2_tx_data,
     output logic [1:0] ps2_tx_done, ps2_tx_failed, ps2_rx_valid,
@@ -24,11 +27,12 @@ module pico_peripherals #(
     output logic [31:0] io_rdata
 );
     // Byte offsets in the FPGA/Pico mailbox. A word of ones marks turnaround.
-    localparam int FRAME_BYTES = 224, UART_BYTES = 64;
+    localparam int FRAME_BYTES = 256, UART_BYTES = 64, CONSOLE_BYTES = 32;
     localparam logic [7:0] FLAGS = 4, UART_COUNT = 5, UART_CREDIT = 6,
         KBD_TOKEN = 7, KBD_BYTE = 8, AUX_TOKEN = 9, AUX_BYTE = 10,
         RTC_TOKEN = 11, RTC = 12, EDID_TOKEN = 20, EDID_BLOCK = 21,
-        RESET_TOKEN = 22, UART = 24, EDID = 88;
+        RESET_TOKEN = 22, UART = 24, EDID = 88, CONSOLE_COUNT = 216,
+        CONSOLE_CREDIT = 217, CONSOLE = 220;
     localparam logic [31:0] REQUEST_MAGIC = 32'h31515046, REPLY_MAGIC = 32'h31525046;
     typedef enum logic [2:0] {PREPARE, PACK, SEND, WAIT_REPLY, UNPACK, APPLY} state_t;
     state_t state = PREPARE;
@@ -63,19 +67,35 @@ module pico_peripherals #(
         return token == 255 ? 8'd1 : token + 1'b1;
     endfunction
 
-    logic [7:0] uart_out [0:UART_BYTES-1], uart_in [0:UART_BYTES-1];
-    logic [5:0] tx_head, tx_tail, rx_head, rx_tail;
-    logic [6:0] tx_count, rx_count, send_count, send_credit, receive_count, pico_credit;
     logic [31:0] reply_magic;
-    wire [5:0] tx_index = tx_head + frame_offset[5:0] - UART[5:0];
     wire [2:0] rtc_index = frame_offset[2:0] - RTC[2:0];
-    wire tx_push = online && uart_tx_valid && uart_tx_ready;
-    wire rx_pop = uart_rx_ready && uart_rx_valid;
-    wire rx_push = state == UNPACK && reply_magic == REPLY_MAGIC &&
-                   frame_offset >= UART && frame_offset < UART + {1'b0,receive_count};
-    assign uart_tx_ready = !online || tx_count != 7'(UART_BYTES);
-    assign uart_rx_valid = rx_count != 0;
-    assign uart_rx_data = uart_in[rx_head];
+    wire io_access = io_cyc && io_stb && |io_sel;
+    wire reply_ok = state == APPLY && reply_magic == REPLY_MAGIC;
+    wire link_lost = (state == WAIT_REPLY && frame_done && !frame_received) ||
+                     (state == APPLY && reply_magic != REPLY_MAGIC);
+
+    wire prepare = state == PREPARE && !frame_busy;
+    wire [1:0] stream_hit;
+    wire [7:0] stream_byte [0:1];
+    pico_stream #(.BYTES(UART_BYTES), .COUNT_AT(UART_COUNT), .CREDIT_AT(UART_CREDIT), .DATA_AT(UART)) uart (
+        .clk, .reset, .online, .prepare, .send(state == SEND), .unpack(state == UNPACK),
+        .reply_valid(reply_magic == REPLY_MAGIC), .link_lost, .frame_offset, .reply_byte,
+        .frame_hit(stream_hit[0]), .frame_byte(stream_byte[0]),
+        .tx_valid(uart_tx_valid), .tx_data(uart_tx_data), .tx_ready(uart_tx_ready),
+        .rx_valid(uart_rx_valid), .rx_data(uart_rx_data), .rx_ready(uart_rx_ready)
+    );
+
+    wire console_port = io_access && !io_data_port && io_sel[2];
+    wire console_tx_ready, console_rx_valid;
+    wire [7:0] console_rx_data;
+    pico_stream #(.BYTES(CONSOLE_BYTES), .COUNT_AT(CONSOLE_COUNT), .CREDIT_AT(CONSOLE_CREDIT),
+                  .DATA_AT(CONSOLE)) console (
+        .clk, .reset, .online, .prepare, .send(state == SEND), .unpack(state == UNPACK),
+        .reply_valid(reply_magic == REPLY_MAGIC), .link_lost, .frame_offset, .reply_byte,
+        .frame_hit(stream_hit[1]), .frame_byte(stream_byte[1]),
+        .tx_valid(console_port && io_we), .tx_data(io_wdata[23:16]), .tx_ready(console_tx_ready),
+        .rx_valid(console_rx_valid), .rx_data(console_rx_data), .rx_ready(console_port && !io_we)
+    );
 
     logic [8*24-1:0] header;
     logic [7:0] reply_flags, reply_kbd, reply_aux, reply_rtc, reply_edid, reply_reset;
@@ -86,18 +106,16 @@ module pico_peripherals #(
 
     always_comb begin
         send_byte = 0;
-        if (frame_offset < UART)
+        if (stream_hit[0])
+            send_byte = stream_byte[0];
+        else if (stream_hit[1])
+            send_byte = stream_byte[1];
+        else if (frame_offset < UART)
             send_byte = header[8*frame_offset[4:0] +: 8];
-        else if (frame_offset < UART + {1'b0,send_count})
-            send_byte = uart_out[tx_index];
         else if (frame_offset >= 8'(FRAME_BYTES-4))
             send_byte = 8'hff;
     end
 
-    wire io_access = io_cyc && io_stb && |io_sel;
-    wire reply_ok = state == APPLY && reply_magic == REPLY_MAGIC;
-    wire link_lost = (state == WAIT_REPLY && frame_done && !frame_received) ||
-                     (state == APPLY && reply_magic != REPLY_MAGIC);
     always_ff @(posedge clk) begin
         ps2_tx_done <= 0;
         ps2_tx_failed <= 0;
@@ -105,7 +123,9 @@ module pico_peripherals #(
         io_ack <= io_access;
         if (io_access && !io_we)
             io_rdata <= io_data_port ? {24'hffffff, edid_ram[edid_index]} :
-                        {24'hffffff, 1'b0, reset_pending, rtc_failed, rtc_valid, edid_ok,
+                        {online, 5'b0, console_tx_ready, console_rx_valid,
+                         console_rx_valid ? console_rx_data : 8'h00,
+                         8'hff, 1'b0, reset_pending, rtc_failed, rtc_valid, edid_ok,
                          edid_busy, hdmi_present, online};
         if (reset) begin
             state <= PREPARE;
@@ -128,30 +148,9 @@ module pico_peripherals #(
             edid_token <= 0;
             reset_pending <= 0;
             reset_token <= 0;
-            tx_head <= 0;
-            tx_tail <= 0;
-            tx_count <= 0;
-            rx_head <= 0;
-            rx_tail <= 0;
-            rx_count <= 0;
-            pico_credit <= 0;
         end else begin
             if (boot_ticks != 0)
                 boot_ticks <= boot_ticks - 1'b1;
-            if (tx_push) begin
-                uart_out[tx_tail] <= uart_tx_data;
-                tx_tail <= tx_tail + 1'b1;
-            end
-            if (state == SEND)
-                tx_head <= tx_head + send_count[5:0];
-            tx_count <= tx_count + 7'(tx_push) - (state == SEND ? send_count : 7'd0);
-            if (rx_push) begin
-                uart_in[rx_tail] <= reply_byte;
-                rx_tail <= rx_tail + 1'b1;
-            end
-            if (rx_pop)
-                rx_head <= rx_head + 1'b1;
-            rx_count <= rx_count + 7'(rx_push) - 7'(rx_pop);
 
             for (int port = 0; port < 2; port++) begin
                 if (ps2_rx_ready[port])
@@ -203,14 +202,12 @@ module pico_peripherals #(
 
             case (state)
                 PREPARE: if (!frame_busy) begin
-                    send_count <= tx_count < pico_credit ? tx_count : pico_credit;
-                    send_credit <= 7'(UART_BYTES) - rx_count;
                     header <= {
                         8'b0, reset_pending ? reset_token : 8'b0, edid_block, edid_busy ? edid_token : 8'b0,
                         rtc_output, rtc_pending ? rtc_token : 8'b0,
                         ps2_output[1], ps2_pending[1] ? ps2_token[1] : 8'b0,
                         ps2_output[0], ps2_pending[0] ? ps2_token[0] : 8'b0,
-                        8'(7'(UART_BYTES) - rx_count), 8'(tx_count < pico_credit ? tx_count : pico_credit),
+                        16'b0,
                         2'b0, !online, rtc_seed_pending, ps2_enabled,
                         ps2_enabled & ~ps2_rx_valid, REQUEST_MAGIC
                     };
@@ -232,8 +229,6 @@ module pico_peripherals #(
                     case (frame_offset)
                         0,1,2,3: reply_magic[8*frame_offset[1:0] +: 8] <= reply_byte;
                         FLAGS: reply_flags <= reply_byte;
-                        UART_COUNT: receive_count <= reply_byte > {1'b0,send_credit} ? send_credit : reply_byte[6:0];
-                        UART_CREDIT: pico_credit <= reply_byte > 8'(UART_BYTES) ? 7'(UART_BYTES) : reply_byte[6:0];
                         KBD_TOKEN: reply_kbd <= reply_byte;
                         KBD_BYTE: if (reply_magic == REPLY_MAGIC && reply_flags[0]) begin
                             ps2_rx_data[0] <= reply_byte;
@@ -291,11 +286,97 @@ module pico_peripherals #(
                 edid_ok <= 0;
                 edid_busy <= 0;
                 reset_pending <= 0;
-                pico_credit <= 0;
                 ps2_tx_done <= ps2_pending;
                 ps2_tx_failed <= ps2_pending;
                 ps2_pending <= 0;
                 ps2_rx_valid <= 0;
+            end
+        end
+    end
+endmodule
+
+// One byte stream through the mailbox. Each direction has a count and a
+// credit byte and a region of BYTES data bytes. The Pico grants the credit
+// for the FPGA's next frame, and the FPGA grants room in its receive queue.
+module pico_stream #(
+    parameter int BYTES = 64,
+    parameter logic [7:0] COUNT_AT = 5, CREDIT_AT = 6, DATA_AT = 24
+) (
+    input  wire        clk, reset, online,
+    // prepare latches the request, send passes it to the link, and unpack
+    // walks the reply. reply_valid holds once the reply's magic matched.
+    input  wire        prepare, send, unpack, reply_valid, link_lost,
+    input  wire [7:0]  frame_offset, reply_byte,
+    output logic       frame_hit,
+    output logic [7:0] frame_byte,
+    input  wire        tx_valid, rx_ready,
+    input  wire [7:0]  tx_data,
+    output wire        tx_ready, rx_valid,
+    output wire [7:0]  rx_data
+);
+    localparam int IB = $clog2(BYTES);
+    logic [7:0] tx_ram [0:BYTES-1], rx_ram [0:BYTES-1];
+    logic [IB-1:0] tx_head, tx_tail, rx_head, rx_tail;
+    logic [IB:0] tx_count, rx_count, send_count, send_credit, receive_count, pico_credit;
+    wire [8:0] data_offset = 9'(frame_offset) - 9'(DATA_AT);
+    wire [IB-1:0] tx_index = tx_head + data_offset[IB-1:0];
+    wire tx_push = online && tx_valid && tx_ready;
+    wire rx_pop = rx_ready && rx_valid;
+    wire rx_push = unpack && reply_valid && !data_offset[8] && data_offset < 9'(receive_count);
+    assign tx_ready = !online || tx_count != (IB+1)'(BYTES);
+    assign rx_valid = rx_count != 0;
+    assign rx_data = rx_ram[rx_head];
+
+    always_comb begin
+        frame_hit = 1;
+        frame_byte = 0;
+        if (frame_offset == COUNT_AT)
+            frame_byte = 8'(send_count);
+        else if (frame_offset == CREDIT_AT)
+            frame_byte = 8'(send_credit);
+        else if (!data_offset[8] && data_offset < 9'(send_count))
+            frame_byte = tx_ram[tx_index];
+        else
+            frame_hit = 0;
+    end
+
+    always_ff @(posedge clk) begin
+        if (tx_push)
+            tx_ram[tx_tail] <= tx_data;
+        if (rx_push)
+            rx_ram[rx_tail] <= reply_byte;
+    end
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            tx_head <= 0;
+            tx_tail <= 0;
+            tx_count <= 0;
+            rx_head <= 0;
+            rx_tail <= 0;
+            rx_count <= 0;
+            pico_credit <= 0;
+        end else begin
+            if (tx_push)
+                tx_tail <= tx_tail + 1'b1;
+            if (send)
+                tx_head <= tx_head + send_count[IB-1:0];
+            tx_count <= tx_count + (IB+1)'(tx_push) - (send ? send_count : '0);
+            if (rx_push)
+                rx_tail <= rx_tail + 1'b1;
+            if (rx_pop)
+                rx_head <= rx_head + 1'b1;
+            rx_count <= rx_count + (IB+1)'(rx_push) - (IB+1)'(rx_pop);
+            if (prepare) begin
+                send_count <= tx_count < pico_credit ? tx_count : pico_credit;
+                send_credit <= (IB+1)'(BYTES) - rx_count;
+            end
+            if (unpack && frame_offset == COUNT_AT)
+                receive_count <= reply_byte > 8'(send_credit) ? send_credit : reply_byte[IB:0];
+            if (unpack && frame_offset == CREDIT_AT)
+                pico_credit <= reply_byte > 8'(BYTES) ? (IB+1)'(BYTES) : reply_byte[IB:0];
+            if (link_lost) begin
+                pico_credit <= 0;
                 tx_head <= tx_tail;
                 tx_count <= 0;
             end

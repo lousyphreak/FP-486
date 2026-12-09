@@ -50,7 +50,7 @@ enum {
     ITF_CDC_DATA,
     ITF_RESET = PICO_USB_RESET_MS_OS_20_DESCRIPTOR_ITF,
     ITF_SERIAL = ITF_RESET + 1,
-    ITF_COUNT = ITF_SERIAL + 2 * FP486_SERIAL_PORTS,
+    ITF_COUNT = ITF_SERIAL + 2 * (FP486_SERIAL_PORTS + 1),
 };
 
 enum {
@@ -100,6 +100,7 @@ static const uint8_t config_descriptor[] = {
 #if FP486_SERIAL_PORTS >= 3
     SERIAL_DESCRIPTOR(2),
 #endif
+    SERIAL_DESCRIPTOR(FP486_SERIAL_PORTS),
 };
 
 const uint8_t *tud_descriptor_device_cb(void)
@@ -133,6 +134,7 @@ const uint16_t *tud_descriptor_string_cb(uint8_t index, uint16_t langid)
 #if FP486_SERIAL_PORTS >= 3
         [STR_SERIAL_PORT + 2] = "FP-486 COM3",
 #endif
+        [STR_SERIAL_PORT + FP486_SERIAL_PORTS] = "FP-486 BIOS Console",
     };
 
     size_t len = 1;
