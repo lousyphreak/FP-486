@@ -1,0 +1,111 @@
+#!/bin/sh
+# FP486.EXE's commands on Linux against a FAT32 card image and a model of
+# the board's ports (host.c). Usage: run.sh fatfs-dir work-dir
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+src=$here/..
+fatfs=$(cd "$1" && pwd)
+work=$2
+rm -rf "$work" && mkdir -p "$work"
+work=$(cd "$work" && pwd)
+cc -std=c99 -D_DEFAULT_SOURCE -DFP486_HOST -O1 -g -Wall -Wno-format-truncation -I"$src" -I"$fatfs" \
+    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/card.c "$src"/cfg.c \
+    "$here"/host.c "$fatfs"/ff.c "$fatfs"/ffunicode.c
+
+export FP486_CARD=$work/card.img FP486_STATE=$work/state FP486_CD_LOG=$work/cd.log MTOOLS_SKIP_CHECK=1
+mkfs.fat -F 32 -s 8 -C "$FP486_CARD" 614400 > /dev/null
+img="-i $FP486_CARD"
+fails=0
+step() { printf '\n$ FP486 %s\n' "$*"; }
+fp() { step "$@"; "$work/fp486" "$@"; }
+fails_with() { step "$@"; if "$work/fp486" "$@"; then echo "FAIL: should have failed"; fails=$((fails + 1)); fi; }
+expect() { if ! grep -q -- "$1" "$2"; then echo "FAIL: $2 lacks $1"; fails=$((fails + 1)); fi; }
+check() { if ! eval "$1"; then echo "FAIL: $1"; fails=$((fails + 1)); fi; }
+
+fp
+fp NEW HDD.IMG 20M
+check '[ $(mdir $img -b ::HDD.IMG >/dev/null && stat -c %s "$FP486_CARD") -gt 0 ]'
+check '[ "$(mdir $img ::HDD.IMG | awk "/HDD/ {print \$3}")" = 21159936 ]'   # 41 cylinders
+fp NEW FDD.IMG 1.44M
+fp NEW GAMES/DISK1.IMG 720K || true
+fp MD GAMES
+fp NEW GAMES/DISK1.IMG 720K
+fp NEW "GAMES/Long Name Disk.img" 1.44M
+fails_with NEW FDD.IMG 1.44M
+# A fragmented image: two files interleaved, then one deleted.
+head -c 600000 /dev/urandom > "$work/a.bin"
+for i in 1 2 3 4 5 6; do head -c 8192 /dev/urandom > "$work/p$i"; mcopy $img "$work/p$i" ::P$i; done
+mdel $img ::P2 ::P4
+# Allocation starts again at cluster 2 (FSInfo's next-free hint), into the gaps.
+printf '\002\000\000\000' | dd of="$FP486_CARD" bs=1 seek=$((512 + 492)) conv=notrunc status=none
+head -c 1474560 /dev/urandom > "$work/frag.img"
+mcopy $img "$work/frag.img" ::FRAG.IMG
+fp DIR
+fp DIR GAMES
+fails_with FDD FRAG.IMG
+fails_with FDD A.BIN
+fp FDD FDD.IMG /S
+fp CFG
+mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+expect 'FDD=FDD.IMG' "$work/cfg.txt"
+fails_with DEL FDD.IMG
+fp FDD "GAMES/Long Name Disk.img" /RO
+fp FDD
+fp DEL FDD.IMG
+fp FDD /E
+fp CFG FDDLIST=GAMES/DISK1.IMG,GAMES/LONGNA~1.IMG
+fp FDD /NEXT
+fp FDD /NEXT
+fp FDD /NEXT
+# PUT and GET round trip, contiguous.
+fp PUT "$work/a.bin" GAMES/
+fp GET GAMES/A.BIN "$work/a.back"
+check 'cmp "$work/a.bin" "$work/a.back"'
+fp PUT "$work/frag.img" BIG.IMG
+fp FDD BIG.IMG
+fails_with PUT "$work/frag.img" BIG.IMG
+# CDs: an ISO and a two-track cue sheet.
+head -c 4194304 /dev/urandom > "$work/game.iso"
+fp PUT "$work/game.iso" GAME.ISO
+fp CD GAME.ISO /S
+expect 'cmd 3' "$FP486_CD_LOG"
+head -c $((2352 * 3000)) /dev/urandom > "$work/data.bin"
+head -c $((2352 * 1500)) /dev/urandom > "$work/audio.bin"
+printf 'FILE "DATA.BIN" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\nFILE "AUDIO.BIN" BINARY\r\n  TRACK 02 AUDIO\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:02:00\r\n' > "$work/game.cue"
+fp MD CDS
+fp PUT "$work/data.bin" CDS/
+fp PUT "$work/audio.bin" CDS/
+fp PUT "$work/game.cue" CDS/
+fp CD CDS/GAME.CUE
+fp CD
+fails_with DEL CDS/DATA.BIN
+fp DEL GAME.ISO
+fp CD /E
+fp DEL CDS/DATA.BIN
+fails_with CD CDS/GAME.CUE
+# Hard disk and boot.
+fails_with HDD P1
+fails_with HDD MISSING.IMG
+fp HDD HDD.IMG
+fp BOOT FDD
+fp BOOT CD /ONCE
+check '[ "$(od -An -tu4 -j 48 -N 4 "$FP486_STATE" | tr -d " ")" = 3 ]'
+fp BOOT
+fp REN HDD.IMG DOS.IMG
+mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+expect 'HDD=DOS.IMG' "$work/cfg.txt"
+expect 'BOOT=FDD' "$work/cfg.txt"
+fp BOOT HDD
+fp CFG
+fp SB /T:4 /I:7
+fp SB
+fp
+fp BOOT /R
+fails_with BOGUS
+fails_with FDD /X
+fp /?
+
+printf '\n'
+check 'fsck.fat -n "$FP486_CARD" | tee "$work/fsck.txt"; ! grep -qi "wrong\|corrupt\|bad\|differ" "$work/fsck.txt"' 
+if [ $fails -ne 0 ]; then echo "$fails check(s) failed"; exit 1; fi
+echo "FP486 host test passed"

@@ -1,0 +1,153 @@
+/* FP486.EXE: the FP-486 board's control program. It reaches the board's
+ * hardware directly, and the SD card's own FAT32 volume through the SD
+ * engine as the BIOS does: DOS sees the card only through the drives.
+ *
+ *   FP486                      the board's state
+ *   FP486 DIR [dir]            files on the card, images marked
+ *   FP486 FDD [path] [/RO] [/S] | /E | /NEXT    drive A's floppy
+ *   FP486 CD [path] [/S] [/NW] | /E | /NEXT     the CD-ROM's disc
+ *   FP486 HDD path | /NONE     the hard disk image from the next boot on
+ *   FP486 BOOT [HDD|FDD|CD] [/ONCE] [/R]        the boot drive
+ *   FP486 NEW path size        a new image (not formatted)
+ *   FP486 PUT dosfile [cardpath]                copy to the card
+ *   FP486 GET cardpath [dosfile]                copy from the card
+ *   FP486 DEL / REN / MD       files on the card
+ *   FP486 CFG [KEY=value]      show or change FP486.CFG
+ *   FP486 SB [/T:n] [/I:n] [/D:n] [/H:n]        Sound Blaster type and resources
+ *   FP486 SYNTH [file|SD:path] [/L:n] [/NV] | /STOP | /STATUS
+ *
+ * Built with Open Watcom as a 32-bit DOS/32A program.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "cfg.h"
+#include "fp486.h"
+
+static const struct command {
+    const char *name;
+    int (*run)(int argc, char **argv);
+    const char *help;
+} commands[] = {
+    { "DIR", cmd_dir, "DIR [dir]                  files on the SD card; images are marked" },
+    { "FDD", cmd_fdd, "FDD [path] [/RO] [/S]      insert a floppy into drive A (/S: also at boot)\n"
+                      "FDD /E [/S] | FDD /NEXT    eject it, or step through FDDLIST" },
+    { "CD", cmd_cd, "CD [path] [/S] [/NW]       insert a disc: a .CUE sheet or an ISO image\n"
+                    "CD /E [/S] | CD /NEXT      eject it, or step through CDLIST\n"
+                    "                           (waits 8 s for DOS to see it; /NW: no wait)" },
+    { "HDD", cmd_hdd, "HDD path | /NONE           the hard disk image from the next boot on" },
+    { "BOOT", cmd_boot, "BOOT [HDD|FDD|CD] [/ONCE] [/R]  boot drive; /ONCE: next boot only, /R: restart" },
+    { "NEW", cmd_new, "NEW path size              a new image: 720K, 1.44M, 2.88M or e.g. 500M, 2G" },
+    { "PUT", cmd_put, "PUT dosfile [cardpath]     copy a file to the card (contiguous)" },
+    { "GET", cmd_get, "GET cardpath [dosfile]     copy a file from the card" },
+    { "DEL", cmd_del, "DEL path                   delete a file or empty directory on the card" },
+    { "REN", cmd_ren, "REN path newpath           rename or move on the card (FP486.CFG follows)" },
+    { "MD", cmd_md, "MD dir                     make a directory on the card" },
+    { "CFG", cmd_cfg, "CFG [KEY=value ...]        show or change FP486.CFG (KEY= removes a key)" },
+    { "SB", cmd_sb, "SB [/T:3|4|6] [/I:2|5|7|10] [/D:0|1|3] [/H:5|6|7]  Sound Blaster type, IRQ, DMA" },
+    { "SYNTH", cmd_synth, "SYNTH file|SD:path [/L:n] [/NV]  load and start an MT-32 or SC-55 image\n"
+                          "SYNTH /STOP | /STATUS" },
+};
+#define COMMANDS (int)(sizeof(commands) / sizeof(commands[0]))
+
+static const struct command *current;
+
+static void help(void)
+{
+    int i;
+    puts("FP486 [command]: the FP-486 board. Without a command, its state.\n");
+    for (i = 0; i < COMMANDS; i++) {
+        const char *h = commands[i].help, *nl;
+        while ((nl = strchr(h, '\n')) != NULL) {
+            printf("  %.*s\n", (int)(nl - h), h);
+            h = nl + 1;
+        }
+        printf("  %s\n", h);
+    }
+    puts("\nPaths on the card use \\ or /, 8.3 or long names. Images must be contiguous;\n"
+         "PUT and NEW make them so. Settings saved with /S, HDD and BOOT go to FP486.CFG\n"
+         "in the card's root, which the BIOS reads at power-on.");
+}
+
+int usage_error(const char *arg)
+{
+    printf("Not understood: %s\n", arg);
+    if (current) {
+        const char *h = current->help, *nl;
+        printf("Usage:\n");
+        while ((nl = strchr(h, '\n')) != NULL) {
+            printf("  FP486 %.*s\n", (int)(nl - h), h);
+            h = nl + 1;
+        }
+        printf("  FP486 %s\n", h);
+    }
+    return 2;
+}
+
+static void show_card(void)
+{
+    u32 sectors = card_sectors(), hz = card_clock_hz();
+    printf("SD card    ");
+    if (!card_ready()) {
+        puts("not ready");
+        return;
+    }
+    print_size(sectors * 512ull);
+    printf(", %u.%u MHz", hz / 1000000, hz / 100000 % 10);
+    if (fs_open())
+        printf(", no FAT32 volume");
+    else if (cfg_load())
+        printf(", %s unreadable", CFG_NAME);
+    printf("\n");
+}
+
+static void show_pico(void)
+{
+    u32 s = inp(PICO_STATUS);
+    if (s == 0xff)
+        return;
+    printf("Pico link  %s, HDMI %s, RTC %s\n", s & 1 ? "up" : "down", s & 2 ? "connected" : "unplugged",
+           s & 0x10 ? (s & 0x20 ? "write error" : "set") : "not set");
+}
+
+static void overview(void)
+{
+    if (in32(SD_CONTROL) == 0xffffffffu && inpw(SB_CONFIG) == 0xffff) {
+        puts("No FP-486 board found.");
+        return;
+    }
+    puts("FP-486");
+    show_card();
+    if (card_ready())
+        show_drives();
+    show_boot();
+    show_sound();
+    show_synth();
+    show_pico();
+    puts("\nFP486 /? lists the commands.");
+}
+
+int main(int argc, char **argv)
+{
+    int i;
+    if (argc < 2) {
+        overview();
+        return 0;
+    }
+    if (!strcmp(argv[1], "/?") || !stricmp(argv[1], "HELP") || !stricmp(argv[1], "/H")) {
+        help();
+        return 0;
+    }
+    for (i = 0; i < COMMANDS; i++)
+        if (!stricmp(argv[1], commands[i].name)) {
+            current = &commands[i];
+            if (argc > 2 && !strcmp(argv[2], "/?")) {
+                usage_error(argv[2]);
+                return 0;
+            }
+            return commands[i].run(argc - 2, argv + 2);
+        }
+    printf("Unknown command %s.\n", argv[1]);
+    help();
+    return 2;
+}

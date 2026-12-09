@@ -40,7 +40,7 @@ SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 BOOT_MEM := build/bios/boot.mem build/bios/vga.mem
 
-.PHONY: all bios bitstream pico dos midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: all bios bitstream pico dos fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test shadow-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash
 
 all: bios
@@ -51,22 +51,44 @@ bitstream: $(BITSTREAM)
 
 # DOS tools, built with Open Watcom (WATCOM, default /opt/watcom).
 WATCOM ?= /opt/watcom
-dos: build/dos/SYNTH.EXE build/dos/SBCFG.EXE build/dos/CDSWAP.EXE
+dos: build/dos/FP486.EXE
 
-build/dos/SYNTH.EXE: firmware/dos/synth.c
-	mkdir -p $(@D)
-	cd $(@D) && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$$PATH \
-	    wcl -q -bt=dos -ms -3 -os -wx -we -fe=SYNTH.EXE $(abspath $<)
+# FP486.EXE reads the SD card's FAT32 volume with ChaN's FatFs R0.15a
+# (BSD-1-clause style), fetched and checked; its configuration is ours.
+# One fix: R0.15a looks for FSInfo's trail signature at offset 498, where the
+# FAT32 specification (and every formatter) puts it at 508, so it ignored the
+# card's FSInfo and left its free cluster count stale after allocating.
+FATFS_URL := http://elm-chan.org/fsw/ff/arc/ff15a.zip
+FATFS_SHA256 := 74737b1cafa1a67a3f722dd0d1a44767c5b54d37b6300ad3825a904cbe88fc3c
+FATFS_DIR := build/fatfs
+FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c card.c cfg.c)
+FP486_HDR := $(wildcard firmware/dos/fp486/*.h) firmware/seabios/src/hw/qmtech_cue.h
 
-build/dos/SBCFG.EXE: firmware/dos/sbcfg.c
-	mkdir -p $(@D)
-	cd $(@D) && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$$PATH \
-	    wcl -q -bt=dos -ms -os -wx -we -fe=SBCFG.EXE $(abspath $<)
+$(FATFS_DIR)/fetched:
+	rm -rf $(@D) && mkdir -p $(@D)
+	curl -sSfL -o $(@D)/ff15a.zip $(FATFS_URL)
+	echo "$(FATFS_SHA256)  $(@D)/ff15a.zip" | sha256sum -c --quiet
+	cd $(@D) && unzip -q -j ff15a.zip source/ff.c source/ff.h source/diskio.h source/ffunicode.c
+	sed -i 's/^\(#define FSI_TrailSig[[:space:]]*\)498/\1508/' $(@D)/ff.c
+	grep -q '^#define FSI_TrailSig[[:space:]]*508' $(@D)/ff.c
+	touch $@
 
-build/dos/CDSWAP.EXE: firmware/dos/cdswap.c firmware/seabios/src/hw/qmtech_cue.h
-	mkdir -p $(@D)
-	cd $(@D) && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$$PATH \
-	    wcl -q -bt=dos -ml -3 -os -za99 -wx -we -fe=CDSWAP.EXE $(abspath $<)
+# FP486.EXE's commands on Linux, against a model of the board's ports and a
+# FAT32 card image (needs mkfs.fat, mtools and fsck.fat).
+fp486-test: $(FATFS_DIR)/fetched
+	firmware/dos/fp486/test/run.sh $(FATFS_DIR) build/fp486-test
+
+build/dos/FP486.EXE: $(FP486_SRC) $(FP486_HDR) $(FATFS_DIR)/fetched
+	mkdir -p $(@D)/fp486
+	cd $(@D)/fp486 && WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$(WATCOM)/binw:$$PATH \
+	    wcl386 -q -c -bt=dos -3r -os -za99 -w3 -wcd=201 -i=$(abspath firmware/dos/fp486) \
+	        $(abspath $(FATFS_DIR)/ff.c) $(abspath $(FATFS_DIR)/ffunicode.c) && \
+	    WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$(WATCOM)/binw:$$PATH \
+	    wcl386 -q -bt=dos -l=dos32a -3r -os -za99 -wx -we -i=$(abspath firmware/dos/fp486) \
+	        -i=$(abspath $(FATFS_DIR)) -fe=../FP486.EXE $(abspath $(FP486_SRC)) ff.o ffunicode.o
+	# DOS/32A's banner off: bit 3 of its second misc byte in the bound ID32 header.
+	python3 -c "import sys; p = sys.argv[1]; d = bytearray(open(p, 'rb').read()); \
+	    assert d[0x80:0x84] == b'ID32'; d[0x95] &= ~8; open(p, 'wb').write(d)" $@
 
 pico:
 	cmake -S firmware/pico -B build/pico

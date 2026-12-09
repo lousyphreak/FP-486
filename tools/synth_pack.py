@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack Roland synth ROMs into the 4 MiB image that SYNTH.EXE uploads.
+"""Pack Roland synth ROMs into the 4 MiB image that FP486 SYNTH uploads.
 
   synth_pack.py sc55 ROM_DIRECTORY OUT
   synth_pack.py MODEL CONTROL.rom PCM.rom REVERB.rom OUT
