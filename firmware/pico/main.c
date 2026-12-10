@@ -435,6 +435,27 @@ static void run_ps2_command(char *args)
     print_ps2_data(device);
 }
 
+// key <hex-byte>...: keyboard bytes (scan code set 2) for the 486, as if
+// typed, so scripts can drive programs that read port 60h directly.
+static void run_key_command(char *args)
+{
+    uint8_t bytes[32];
+    size_t count = 0;
+    for (char *token = strtok(args, " "); token; token = strtok(NULL, " ")) {
+        if (count == sizeof(bytes) || !parse_hex_byte(token, &bytes[count])) {
+            count = 0;
+            break;
+        }
+        ++count;
+    }
+    if (count == 0)
+        puts("Usage: key <hex-byte>... (scan code set 2, up to 32 bytes)");
+    else if (!ps2_inject(PS2_KEYBOARD, bytes, count))
+        puts("Keyboard queue full.");
+    else
+        puts("Queued.");
+}
+
 static void run_command(char *command)
 {
     if (!strcmp(command, "help"))
@@ -449,7 +470,8 @@ static void run_command(char *command)
              "hdmi [edid block]  Show hot-plug status or read EDID\n"
              "link [frames|stop]  Pico–FPGA link bring-up\n"
              "sreset      Pulse the 486 soft-reset pin\n"
-             "ps2 <kbd|mouse> [byte [parameter]]  Read data or send hex bytes");
+             "ps2 <kbd|mouse> [byte [parameter]]  Read data or send hex bytes\n"
+             "key <byte>...  Type scan code set 2 bytes into the 486's keyboard");
     else if (!strcmp(command, "usb"))
         fp486_usb_host_status();
     else if (!strcmp(command, "rtc"))
@@ -470,6 +492,8 @@ static void run_command(char *command)
     }
     else if (!strcmp(command, "ps2") || !strncmp(command, "ps2 ", 4))
         run_ps2_command(command + 3);
+    else if (!strncmp(command, "key ", 4))
+        run_key_command(command + 4);
     else if (!strcmp(command, "scan"))
         scan_networks();
     else if (!strcmp(command, "connect"))

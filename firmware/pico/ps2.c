@@ -63,6 +63,14 @@ bool ps2_queue_usb(enum ps2_device device, const uint8_t *bytes, size_t count)
     return enqueue(&ports[device], bytes, count);
 }
 
+bool ps2_inject(enum ps2_device device, const uint8_t *bytes, size_t count)
+{
+    uint32_t irq_state = save_and_disable_interrupts();
+    bool queued = enqueue(&ports[device], bytes, count);
+    restore_interrupts(irq_state);
+    return queued;
+}
+
 bool ps2_uses_usb(enum ps2_device device)
 {
     return ports[device].usb;

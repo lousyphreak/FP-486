@@ -2,6 +2,7 @@
 #define FP486_PS2_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 enum ps2_device {
@@ -12,6 +13,10 @@ enum ps2_device {
 void ps2_init(void);
 void ps2_poll(void);
 bool ps2_read(enum ps2_device device, uint8_t *byte);
+// Queues device-to-host bytes as if the device had sent them, for the
+// console's key command: test scripts type into programs that read the
+// keyboard controller rather than the BIOS.
+bool ps2_inject(enum ps2_device device, const uint8_t *bytes, size_t count);
 bool ps2_uses_usb(enum ps2_device device);
 void ps2_set_inhibit(enum ps2_device device, bool inhibit);
 
