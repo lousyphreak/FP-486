@@ -97,18 +97,16 @@ module sd_link #(
     logic busy_guard;
     logic [TIMEOUT_BITS-1:0] data_timer;
     wire data_timeout = data_timer == TIMEOUT_BITS'(TIMEOUT);
-    wire [31:0] transmit_word = reverse_bytes(buffer_rdata);
-    wire transmit_bit;
-    if (WB_HZ > 100_000_000) begin : serial_output_pipeline
-        // At these rates there are at least four fabric ticks between
-        // falling SD edges, including the BRAM read on a word boundary.
-        logic next_bit;
-        always_ff @(posedge clk)
-            next_bit <= transmit_word[~data_bit[4:0]];
-        assign transmit_bit = next_bit;
-    end else begin : direct_serial_output
-        assign transmit_bit = transmit_word[~data_bit[4:0]];
-    end
+    // The word being sent, registered after the buffer so that DAT0's
+    // output flop does not wait on the block RAM. A bit lasts at least two
+    // ticks, and the word reaches transmit_word two ticks after its address,
+    // so the address moves on with bit 30 (see WRITE_PAYLOAD). Bit 31 then
+    // comes from last_bit, taken before the next word replaces this one.
+    logic [31:0] transmit_word;
+    logic last_bit;
+    always_ff @(posedge clk)
+        transmit_word <= reverse_bytes(buffer_rdata);
+    wire transmit_bit = &data_bit[4:0] ? last_bit : transmit_word[~data_bit[4:0]];
     wire switch_read = cmd_index == 6;
 
     assign buffer_we = active && sample_rising && data_state == READ_PAYLOAD &&
@@ -275,8 +273,10 @@ module sd_link #(
                     dat_out <= transmit_bit;
                     data_crc <= crc16(data_crc, transmit_bit);
                     data_bit <= data_bit + 1'b1;
-                    if (&data_bit[4:0])
+                    if (data_bit[4:0] == 30) begin
                         buffer_addr <= buffer_addr + 1'b1;
+                        last_bit <= transmit_word[0];
+                    end
                     if (&data_bit) begin
                         crc_bit <= 0;
                         data_state <= WRITE_CRC;
