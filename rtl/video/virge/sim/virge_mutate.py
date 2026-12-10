@@ -25,7 +25,7 @@ RUNS = [["blit", "1", "typical"], ["perf", "1", "typical"], ["tri", "1", "typica
         ["tri", "2", "slow"], ["tri", "3", "fast"], ["tri", "4", "slow"], ["tri", "5", "typical"],
         ["tri", "6", "fast"]] + \
        [[t, "1", "typical"] for t in ("regs", "mapping", "status", "s3d", "memory", "rom", "vga")] + \
-       [[t, "2", "slow"] for t in ("blit", "regs", "mapping", "memory", "vga")] + [["display", "1", "fast"]]
+       [[t, "2", "slow"] for t in ("blit", "regs", "mapping", "memory", "vga")] + [["retrace", "1", "typical"], ["display", "1", "fast"]]
 
 # (name, file, original text, mutated text)
 MUTATIONS = [
@@ -503,6 +503,18 @@ MUTATIONS = [
      "if (1'b0)\n                    attr_data <= 1'b0;"),
     ("15/16 bpp at half the refresh rate", "virge_vga_regs.sv", "double_clock ? dot_numerator << 1 : dot_numerator;",
      "dot_numerator;"),
+    ("retrace at the mode's own rate", "virge_vga_regs.sv", "wire locked = !(emulate_refresh && faster);",
+     "wire locked = 1'b0;"),
+    ("every mode keeps its own rate", "virge_vga_regs.sv", "wire locked = !(emulate_refresh && faster);",
+     "wire locked = !emulate_refresh;"),
+    ("no mode keeps its own rate", "virge_vga_regs.sv", "wire locked = !(emulate_refresh && faster);",
+     "wire locked = 1'b1;"),
+    ("a fast mode runs through its retrace line", "virge_vga_regs.sv", "else if (!(locked && retrace_line)) vline",
+     "else vline"),
+    ("retrace without a retrace line", "virge_vga_regs.sv", "has_retrace <= vretrace_start < vtotal;",
+     "has_retrace <= 1'b1;"),
+    ("retrace at the end of HDMI's blanking", "virge.sv", "vblank_pixel <= cy >= 10'd720;",
+     "vblank_pixel <= cy < 10'd720;"),
     ("retrace interrupt ignores CR11 bit 5", "virge_vga_regs.sv", "irq_pending && !crtc[5'h11][5];", "irq_pending;"),
     ("3C3h ignored", "virge_vga_regs.sv", "assign aperture.ram_enable = misc[1] && subsystem_enable;",
      "assign aperture.ram_enable = misc[1];"),

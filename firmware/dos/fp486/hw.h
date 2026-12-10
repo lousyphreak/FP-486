@@ -19,6 +19,8 @@ enum {
     /* Sound Blaster configuration and mixer (rtl/io/sb_mixer.sv) */
     SB_CONFIG = 0x52c, MIXER_INDEX = 0x224, MIXER_DATA = 0x225,
     DSP_RESET = 0x226, DSP_READ = 0x22a, DSP_STATUS = 0x22e,
+    /* Display refresh (rtl/video/video_virge.sv, vga_display.sv) */
+    VIDEO_TIMING = 0x528,
     /* Roland synth host (rtl/audio/synth_host.sv) */
     SYNTH_ID = 0x530, SYNTH_CONTROL = 0x534, SYNTH_ADDRESS = 0x538, SYNTH_DATA = 0x53c,
     /* Pico link status (docs/pico-link.md) */

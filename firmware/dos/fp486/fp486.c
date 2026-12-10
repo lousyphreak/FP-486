@@ -16,6 +16,7 @@
  *   FP486 CFG [KEY=value]      show or change FP486.CFG
  *   FP486 SB [/T:n] [/I:n] [/D:n] [/H:n]        Sound Blaster type and resources
  *   FP486 SYNTH [file|SD:path] [/L:n] [/NV] | /STOP | /STATUS
+ *   FP486 VIDEO [/60 | /70]    the refresh rate of 70 Hz video modes
  *   FP486 WLAN [ssid [key]] [/NS] | /SCAN | /OFF  the network card's WLAN
  *
  * Built with Open Watcom as a 32-bit DOS/32A program.
@@ -57,6 +58,8 @@ static const struct command {
     { "SB", cmd_sb, "SB [/T:3|4|6] [/I:2|5|7|10] [/D:0|1|3] [/H:5|6|7]  Sound Blaster type, IRQ, DMA" },
     { "SYNTH", cmd_synth, "SYNTH file|SD:path [/L:n] [/NV]  load and start an MT-32 or SC-55 image\n"
                           "SYNTH /STOP | /STATUS" },
+    { "VIDEO", cmd_video, "VIDEO [/60 | /70]          70 Hz video modes: in step with HDMI's 60 Hz (usual),\n"
+                          "                           or at 70 Hz, for games that run too slow" },
     { "WLAN", cmd_wlan, "WLAN [ssid [key]] [/NS]    join a network (saved for power-on; /NS: not)\n"
                         "WLAN /SCAN | WLAN /OFF     networks in range, or leave (and forget) it" },
 };
@@ -135,6 +138,7 @@ void overview(void)
     show_boot();
     show_sound();
     show_synth();
+    show_video();
     show_pico();
     show_wlan();
     outs("\nFP486 /? lists the commands.");

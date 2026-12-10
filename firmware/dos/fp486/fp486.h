@@ -20,6 +20,7 @@ void show_drives(void);
 void show_boot(void);
 void show_sound(void);
 void show_synth(void);
+void show_video(void);
 void show_wlan(void);
 const char *slot_name(int slot, const struct slot *s);
 
@@ -38,6 +39,11 @@ enum {
     SYNTH_RUNNING = 0x010, SYNTH_LOADING = 0x020, SYNTH_HEADER = 0x080,
     SYNTH_CPU_FAULT = 0x100, SYNTH_SUB_FAULT = 0x200
 };
+
+/* The display's refresh rate (video.c): the port is there, and modes faster
+   than 60 Hz run at their own rate. */
+int video_present(void);
+int video_own_rate(void);
 
 /* The WLAN behind the network card (wlan.c). */
 enum { W_OFF, W_JOINING, W_CONNECTED, W_NO_NETWORK, W_BAD_AUTH, W_FAILED, W_UNAVAILABLE };
@@ -76,6 +82,7 @@ int cmd_get(int argc, char **argv);
 int cmd_cfg(int argc, char **argv);
 int cmd_sb(int argc, char **argv);
 int cmd_synth(int argc, char **argv);
+int cmd_video(int argc, char **argv);
 int cmd_info(int argc, char **argv);
 int cmd_wlan(int argc, char **argv);
 

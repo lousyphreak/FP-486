@@ -565,6 +565,34 @@ static void sound_act(int id, int key)
     }
 }
 
+/* ---- Display ------------------------------------------------------------------------------ */
+
+enum { V_RATE = 1 };
+
+static void video_build(void)
+{
+    heading("Refresh rate");
+    add(V_RATE, "70 Hz video modes",
+        "HDMI runs at 60 Hz. VGA's text and 320x200 modes ran at 70 Hz on old monitors.\n\n"
+        "60 Hz: programs see HDMI's retrace, so the picture is smooth.\n\n"
+        "70 Hz: emulated, for games that would run too slow. May flicker.",
+        "[%s]", video_own_rate() ? "70 Hz, emulated" : "60 Hz, as HDMI");
+    gap();
+    add(0, "", NULL, "Other modes always run in step with HDMI.")->attr = A_DIM;
+    add(0, "", NULL, "A restart of the PC restores 60 Hz.")->attr = A_DIM;
+}
+
+static void video_act(int id, int key)
+{
+    static const char *const rates[] = { "60 Hz, as HDMI", "70 Hz, emulated" };
+    int choice;
+    (void)id;
+    (void)key;
+    choice = ui_list("70 Hz video modes", NULL, rates, 2, video_own_rate(), NULL, NULL);
+    if (choice >= 0)
+        run("Display", cmd_video, choice ? "/70" : "/60");
+}
+
 /* ---- Synth ------------------------------------------------------------------------------- */
 
 enum { Y_LOAD_DOS = 1, Y_LOAD_CARD, Y_STOP, Y_LINE, Y_VERIFY };
@@ -937,6 +965,7 @@ static const struct page pages[] = {
     { "Drives", drives_build, drives_act, card_present, 0, 22, "Del Eject", 1 },
     { "Boot", boot_build, boot_act, card_present, 0, 22, "", 0 },
     { "Sound", sound_build, sound_act, always, 0, 22, "", 0 },
+    { "Display", video_build, video_act, video_present, 0, 22, "", 0 },
     { "Synth", synth_build, synth_act, synth_present, 18, 22, "", 0 },
     { "Network", network_build, network_act, wlan_present, 36, 22, "", 0 },
     { "SD card", card_build, card_act, card_present, 0, 74, "Del Delete  F2 Rename  F4 New-image", 3 },

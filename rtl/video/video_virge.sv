@@ -3,7 +3,7 @@
 //
 // The board's buses reach the core's host port, one access at a time, as
 // the 486 issues them:
-//   - I/O: ports 3B0h-3DFh (wb_io_decode);
+//   - I/O: ports 3B0h-3DFh and 528h (wb_io_decode);
 //   - memory: every address outside RAM (wb_mem_decode). The core claims
 //     the VGA aperture, the linear window and the MMIO windows as its
 //     registers place them, wherever software moves BAR0; anything it does
@@ -16,6 +16,10 @@
 // device memory. Its video BIOS ROM is not connected: the BIOS is loaded
 // from flash to C0000 like the board's other firmware, so the expansion ROM
 // BAR finds no image.
+//
+// Port 528h is the board's, as in vga_display: bit 0 clear, the vertical
+// retrace is HDMI's 60 Hz in every mode; set, modes faster than that keep
+// their own rate (70 Hz in VGA's text and 320x200 modes). A reset clears it.
 module video_virge #(
     parameter int WB_HZ = 100_000_000,
     parameter bit HDMI_INVERT = 1'b1,
@@ -79,6 +83,8 @@ module video_virge #(
     logic [31:0] wdata, rdata;
     wire host_ready, host_rvalid;
     wire [31:0] host_rdata;
+    logic emulate_refresh;
+    wire timing_port = {io_addr, 2'b00} == 16'h0528;
 
     wire take_config = cfg_req;
     wire take_io = !take_config && io_cyc && io_stb;
@@ -95,6 +101,7 @@ module video_virge #(
         cfg_ack <= 1'b0;
         if (cpu_reset) begin
             state <= IDLE;
+            emulate_refresh <= 1'b0;
         end else case (state)
             IDLE: begin
                 if (take_config) begin
@@ -110,7 +117,12 @@ module video_virge #(
                     space <= SPACE_MEMORY;
                     {we, addr, sel, wdata} <= {mem_we, mem_addr, mem_sel, mem_wdata};
                 end
-                if (take_config || take_io || take_memory) state <= ISSUE;
+                if (take_io && timing_port) begin
+                    if (io_we && io_sel[0]) emulate_refresh <= io_wdata[0];
+                    rdata <= {31'b0, emulate_refresh};
+                    state <= ACK;
+                end else if (take_config || take_io || take_memory)
+                    state <= ISSUE;
             end
             ISSUE: if (host_ready) state <= we ? ACK : READ;
             READ: if (host_rvalid) begin
@@ -137,6 +149,6 @@ module video_virge #(
         .mem_cyc(ddr_cyc), .mem_stb(ddr_stb), .mem_we(ddr_we), .mem_addr(line), .mem_sel(ddr_sel),
         .mem_wdata(ddr_wdata), .mem_stall(ddr_stall), .mem_ack(ddr_ack), .mem_rdata(ddr_rdata),
         .irq, .config_out(),
-        .pixel_clk, .pixel_reset, .cx, .cy, .rgb, .underrun
+        .pixel_clk, .pixel_reset, .cx, .cy, .rgb, .underrun, .emulate_refresh
     );
 endmodule

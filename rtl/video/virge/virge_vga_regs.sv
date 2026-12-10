@@ -20,6 +20,16 @@
 // 28.322 MHz, or the DCLK PLL, SR12/SR13) to give the status bits, the
 // vertical retrace interrupt (CR11 bits 5-4, gated by CR32 bit 4 at INTA#)
 // and the start-address latch at vertical retrace.
+//
+// The retrace is the HDMI output's. The picture leaves at HDMI's own rate,
+// and a program that shows a new frame buffer at the retrace draws into the
+// old one right after it, so HDMI must be done with the old one by then.
+// At the start of HDMI's vertical blanking the CRTC therefore goes to its
+// own retrace line: a mode faster than HDMI has waited for it on the line
+// before, a slower one skips the rest of its lines. With emulate_refresh,
+// modes faster than HDMI keep their own rate instead (VGA's 70 Hz), for
+// programs that take their speed from it; their retraces then fall anywhere
+// in the HDMI frame.
 module virge_vga_regs #(
     parameter int CLK_HZ = 100_000_000
 ) (
@@ -34,6 +44,8 @@ module virge_vga_regs #(
     output virge_pkg::vga_aperture_t aperture,
     output virge_pkg::vga_state_t state,
     input  wire double_clock,           // a 15/16 bpp display
+    input  wire hdmi_vblank,            // HDMI's vertical blanking
+    input  wire emulate_refresh,        // modes faster than HDMI keep their rate
     output logic vsync_event,
     output logic vga_irq,
     // DAC lookup for the display, in its clock domain.
@@ -118,12 +130,50 @@ module virge_vga_regs #(
     logic [10:0] vline;
     logic v_retrace, irq_pending;
     logic [19:0] active_origin;
-    wire [10:0] new_vline = vline + 1'b1 >= vtotal ? 11'b0 : vline + 1'b1;
     wire video_enabled = subsystem_enable && palette_source && !sequencer[1][5] && &sequencer[0][1:0];
     wire display_disabled = hchar > hdisplay || vline > vdisplay;
     wire [19:0] start_address = {cfg.display_start_high, crtc[5'h0c], crtc[5'h0d]};
     wire char_tick = dot_phase + 48'(char_numerator) >= char_denominator;
-    wire retrace_begins = char_tick && hchar + 1'b1 >= htotal && new_vline == vretrace_start;
+    wire line_end = char_tick && hchar + 1'b1 >= htotal;
+    // The next line, a clock behind vline: lines last many clocks.
+    logic [10:0] new_vline;
+    logic retrace_line, has_retrace;
+    always_ff @(posedge clk) begin
+        new_vline <= vline + 1'b1 >= vtotal ? 11'b0 : vline + 1'b1;
+        retrace_line <= (vline + 1'b1 >= vtotal ? 11'b0 : vline + 1'b1) == vretrace_start;
+        has_retrace <= vretrace_start < vtotal;
+    end
+
+    // Retrace with HDMI's vertical blanking, or at the mode's own rate.
+    // faster: the mode got to its retrace line by itself within 1/66 s of
+    // the last retrace, between VGA's 60 Hz and 70 Hz modes. While it waits
+    // there for HDMI, only the first arrival counts.
+    localparam int FASTER_CLOCKS = CLK_HZ / 66;
+    logic [$clog2(FASTER_CLOCKS+1)-1:0] since_retrace;
+    logic arrived, faster, vblank_q, vblank_waiting;
+    wire retrace_late = 32'(since_retrace) == FASTER_CLOCKS;
+    wire locked = !(emulate_refresh && faster);
+    wire retrace_begins = line_end && has_retrace && (locked ? vblank_waiting : retrace_line);
+    always_ff @(posedge clk) begin
+        vblank_q <= hdmi_vblank;
+        if (reset) begin
+            since_retrace <= '0;
+            arrived <= 1'b0;
+            faster <= 1'b0;
+            vblank_waiting <= 1'b0;
+        end else begin
+            if (retrace_begins || !locked || !has_retrace) vblank_waiting <= 1'b0;
+            else if (hdmi_vblank && !vblank_q) vblank_waiting <= 1'b1;
+            if (retrace_begins) since_retrace <= '0;
+            else if (!retrace_late) since_retrace <= since_retrace + 1'b1;
+            // A retrace HDMI brought on early says nothing.
+            if (line_end && !arrived && (retrace_line || (retrace_begins && retrace_late)))
+                faster <= !retrace_late;
+            if (retrace_begins) arrived <= 1'b0;
+            else if (line_end && retrace_line) arrived <= 1'b1;
+        end
+    end
+
     always_ff @(posedge clk) begin
         vsync_event <= 1'b0;
         if (reset) begin
@@ -134,10 +184,13 @@ module virge_vga_regs #(
             active_origin <= '0;
         end else if (char_tick) begin
             dot_phase <= dot_phase + 48'(char_numerator) - char_denominator;
-            if (hchar + 1'b1 >= htotal) begin
+            if (line_end) begin
                 hchar <= '0;
-                vline <= new_vline;
-                if (new_vline == vretrace_start) begin
+                // Locked to HDMI, the line before the retrace lasts until
+                // HDMI's vertical blanking.
+                if (retrace_begins) vline <= vretrace_start;
+                else if (!(locked && retrace_line)) vline <= new_vline;
+                if (retrace_begins) begin
                     v_retrace <= 1'b1;
                     vsync_event <= 1'b1;
                     // The display start address takes effect at retrace.

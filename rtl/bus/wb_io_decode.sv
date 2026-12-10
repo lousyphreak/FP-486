@@ -1,5 +1,6 @@
-// With VIRGE the display is the S3 ViRGE: it takes the VGA ports only, and
-// the board's VESA (540h-54Fh, 550h) and VGA timing (528h) ports go away.
+// With VIRGE the display is the S3 ViRGE: it takes the VGA ports and the
+// board's frame timing port (528h), and the VESA ports (540h-54Fh, 550h) go
+// away.
 module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'b0) (
     // The port decode is registered. load, in a clock before the cycle's
     // strobe, presents its address and lanes; the decode holds until the
@@ -45,7 +46,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
         logic [15:0] port_addr;
         decode_t d;
         port_addr = {addr, 2'b00};
-        d.vga_timing = VGA_ENABLED && !VIRGE && port_addr == 16'h0528;
+        d.vga_timing = VGA_ENABLED && port_addr == 16'h0528;
         d.vesa = VGA_ENABLED && !VIRGE && (port_addr[15:4] == 12'h054 || port_addr == 16'h0550);
         d.vga = VGA_ENABLED && (port_addr[15:4] == 12'h03b || port_addr[15:4] == 12'h03c ||
                                 port_addr[15:4] == 12'h03d || d.vga_timing || d.vesa);

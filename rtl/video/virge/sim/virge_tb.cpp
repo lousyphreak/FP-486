@@ -1133,6 +1133,7 @@ void crtc_retrace(bool on) {
 void test_status() {
     enable_card();
     open_locks();
+    tb->top->emulate_refresh = 1;                   // the short frames' own rate
     uint32_t s = mmio_addr(0x8504);
     auto status = [&] { return mem_read_core(s, 4); };
     auto expect_irq = [&](bool want, const char *what) {
@@ -4237,6 +4238,72 @@ void test_replay() {
                 (unsigned long long) read_differs[CAP_CFG_R], (unsigned long long) reads[CAP_CFG_R]);
 }
 
+// The vertical retrace against HDMI's: in step with the start of HDMI's
+// vertical blanking whatever the mode's own rate, and with emulate_refresh,
+// modes faster than HDMI at their own rate.
+void test_retrace() {
+    enable_card();
+    open_locks();
+    tb->start_pixels();
+    const double hdmi = 1650.0 * 750 / 74.25e6 * 100e6;
+    auto retrace = [&](const char *what) {
+        uint64_t begin = tb->cycle;
+        int line = 0;                                // the CRTC's, just before the retrace
+        while (!tb->top->rootp->virge__DOT__vga_regs__DOT__vsync_event && tb->cycle - begin < 4 * hdmi) {
+            line = tb->top->rootp->virge__DOT__vga_regs__DOT__vline;
+            tb->tick();
+        }
+        CHECK(tb->cycle - begin < 4 * hdmi, "%s: no vertical retrace", what);
+        auto at = std::make_tuple(tb->cycle, int(tb->py), line);
+        CHECK(inb_core(0x3da) & 8, "%s: no retrace in 3DA", what);
+        return at;
+    };
+    // The mode has run at least once from a retrace to the next.
+    auto settle = [&](const char *what) { for (int i = 0; i < 2; i++) retrace(what); };
+    auto expect_hdmi = [&](const char *what, int line) {
+        settle(what);
+        auto [last, last_py, last_line] = retrace(what);
+        auto [next, next_py, next_line] = retrace(what);
+        // Within the line the CRTC is on when the blanking starts.
+        CHECK(next_py >= 720 && next_py <= 722, "%s: retrace at HDMI line %d", what, next_py);
+        CHECK(std::abs(next_line - line) <= 2, "%s: retrace after line %d, expected %d", what, next_line, line);
+        CHECK(std::fabs(double(next - last) - hdmi) < 4000, "%s: a frame of %.0f clocks, HDMI's is %.0f", what,
+              double(next - last), hdmi);
+    };
+    auto expect_own = [&](double want, const char *what) {
+        settle(what);
+        auto begin = std::get<0>(retrace(what));
+        double clocks = double(std::get<0>(retrace(what)) - begin);
+        CHECK(std::fabs(clocks - want) < want * 0.001, "%s: a frame of %.0f clocks, expected %.0f", what, clocks, want);
+    };
+    // 800 dots a line at 25.175 MHz.
+    auto own = [](int lines) { return lines * 800 / 25.175e6 * 100e6; };
+    auto slow_mode = [&] {                           // 640x480 with 735 lines: 43 Hz
+        load_mode(MODE_12);
+        set_cr(0x11, 0x00);
+        set_cr(0x06, 0xdd);
+    };
+    for (bool emulate : {false, true}) {
+        tb->top->emulate_refresh = emulate;
+        load_mode(MODE_12);
+        expect_hdmi(emulate ? "60 Hz mode, emulated" : "60 Hz mode", 489);
+        load_mode(MODE_13);
+        if (emulate) expect_own(own(449), "70 Hz mode, emulated");
+        else expect_hdmi("70 Hz mode", 411);
+        slow_mode();
+        expect_hdmi(emulate ? "43 Hz mode, emulated" : "43 Hz mode", 279);
+    }
+    // No retrace line in the frame, no retrace.
+    set_cr(0x11, 0x00);
+    set_cr(0x10, 0xff);
+    set_cr(0x07, 0x9f);
+    tb->run(1000);
+    for (int i = 0; i < int(2 * hdmi); i++) {
+        tb->tick();
+        CHECK(!tb->top->rootp->virge__DOT__vga_regs__DOT__vsync_event, "a retrace past the end of the frame");
+    }
+}
+
 // The expansion ROM through the PCI ROM BAR.
 void test_rom() {
     enable_card();
@@ -4289,6 +4356,7 @@ int main(int argc, char **argv) {
     else if (test == "rom") test_rom();
     else if (test == "vga") test_vga(20000);
     else if (test == "display") test_display();
+    else if (test == "retrace") test_retrace();
     else if (test == "replay") test_replay();
     else { std::fprintf(stderr, "unknown test %s\n", test.c_str()); return 2; }
 

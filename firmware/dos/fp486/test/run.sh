@@ -9,7 +9,7 @@ work=$2
 rm -rf "$work" && mkdir -p "$work"
 work=$(cd "$work" && pwd)
 cc -std=c99 -D_DEFAULT_SOURCE -DFP486_HOST -O1 -g -Wall -Wno-format-truncation -I"$src" -I"$fatfs" \
-    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c "$src"/ui.c "$src"/setup.c "$src"/dosdir.c \
+    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/video.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c "$src"/ui.c "$src"/setup.c "$src"/dosdir.c \
     "$here"/host.c "$fatfs"/ff.c "$fatfs"/ffunicode.c
 
 export FP486_CARD=$work/card.img FP486_STATE=$work/state FP486_CD_LOG=$work/cd.log MTOOLS_SKIP_CHECK=1
@@ -99,6 +99,13 @@ fp BOOT HDD
 fp CFG
 fp SB /T:4 /I:7
 fp SB
+fp VIDEO > "$work/out.txt"
+expect '60 Hz in every mode' "$work/out.txt"
+fp VIDEO /70 > "$work/out.txt"
+expect 'emulated at 70 Hz' "$work/out.txt"
+fp VIDEO /60 > "$work/out.txt"
+expect '60 Hz in every mode' "$work/out.txt"
+fails_with VIDEO /75
 # WLAN: scan, a wrong key, a short key, a join saved for the BIOS, leaving.
 fp WLAN /SCAN
 fp WLAN Home wrongkey1
@@ -135,8 +142,13 @@ ui "c:34,0 snap enter up enter esc"
 expect 'Sound Blaster at 220h' "$work/ui.txt"
 fp SB
 check '[ "$(od -An -tu4 -j 52 -N 4 "$FP486_STATE" | tr -d " ")" = $((0x5176)) ]'
+# Display: 70 Hz, from a list.
+ui "tab tab tab enter down enter snap esc"
+expect '70 Hz, emulated' "$work/ui.txt"
+fp VIDEO > "$work/out.txt"
+expect 'emulated at 70 Hz' "$work/out.txt"
 # Network: scan, the strongest network, its key, joined and saved.
-ui "tab tab tab enter enter t:secret123 enter snap esc"
+ui "tab tab tab tab enter enter t:secret123 enter snap esc"
 expect 'connected to "Home"' "$work/ui.txt"
 mcopy -o $img ::FP486.CFG "$work/cfg.txt"
 expect 'WLAN_SSID=Home' "$work/cfg.txt"

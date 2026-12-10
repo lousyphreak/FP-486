@@ -63,7 +63,10 @@ module virge #(
     input  wire [10:0] cx,
     input  wire [9:0] cy,
     output wire [23:0] rgb,
-    output wire underrun
+    output wire underrun,
+    // The vertical retrace follows HDMI's; with this set, modes faster than
+    // HDMI keep their own rate (VGA's 70 Hz).
+    input  wire emulate_refresh
 );
     import virge_pkg::*;
 
@@ -331,10 +334,14 @@ module virge #(
     wire [7:0] dac_index;
     wire [17:0] dac_color;
     vga_state_t vga_state;
-    wire vsync_event, vga_irq, double_clock;
+    wire vsync_event, vga_irq, double_clock, hdmi_vblank;
+    logic vblank_pixel;
+    always_ff @(posedge pixel_clk) vblank_pixel <= cy >= 10'd720;
+    virge_cdc_single vblank_crossing (.src_in(vblank_pixel), .dest_clk(clk), .dest_out(hdmi_vblank));
     virge_vga_regs #(.CLK_HZ(CLK_HZ)) vga_regs (
         .clk, .reset, .cfg, .io_write, .io_read, .io_port, .io_wdata,
         .io_hit(vga_io_hit), .io_rdata(vga_io_rdata), .latches, .aperture, .state(vga_state), .double_clock,
+        .hdmi_vblank, .emulate_refresh,
         .vsync_event, .vga_irq, .pixel_clk, .pixel_index(dac_index), .pixel_color(dac_color)
     );
 

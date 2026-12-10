@@ -38,7 +38,8 @@ TB_TESTS ?= regs mapping status s3d memory rom vga display blit perf tri perf3d
 .PHONY: test lint mutate synth reference ref-selftest s3d-xcheck capture replay clean
 
 test: $(TB)
-	{ for t in $(TB_TESTS); do for s in $(TB_SEEDS); do for l in $(TB_LATENCIES); do \
+	{ echo "retrace 1 typical"; \
+	  for t in $(TB_TESTS); do for s in $(TB_SEEDS); do for l in $(TB_LATENCIES); do \
 	  echo "$$t $$s $$l"; done; done; done; } | \
 	    VIRGE_BIOS_DIR=bios xargs -P $(TB_JOBS) -L 1 $(TB)
 

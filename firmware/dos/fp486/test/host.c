@@ -18,7 +18,7 @@ static FILE *card;
 static u32 card_sectors_;
 static struct {
     u32 base[3], count[3], read_only[3], locked[3], boot, sb_config;
-    u32 wlan_state;
+    u32 wlan_state, video_timing;
     u8 wlan_ssid[33];
 } state = { .sb_config = 0x5156 };
 static u32 reg_lba, reg_count, status;
@@ -142,6 +142,7 @@ unsigned in32(unsigned port)
     case SD_LAST: return card_sectors_ - 1;
     case SD_CLOCK: return 25000000;
     case SD_BOOT: return state.boot;
+    case VIDEO_TIMING: return state.video_timing;
     case CD_CONFIG: return CD_MAGIC;
     case SYNTH_ID: return 0;
     case 0xcfc:
@@ -163,6 +164,7 @@ void out32(unsigned port, unsigned value)
     case SD_LBA: reg_lba = value; break;
     case SD_COUNT: reg_count = value; break;
     case SD_BOOT: state.boot = value; break;
+    case VIDEO_TIMING: state.video_timing = value & 1; break;
     case 0xcf8: pci_address = value; break;
     case CD_CONFIG: if (cd_log) fprintf(cd_log, "cmd %u\n", value); break;
     case CD_DATA: if (cd_log) fprintf(cd_log, "  %u\n", value); break;
