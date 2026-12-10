@@ -84,10 +84,10 @@ module virge_display #(
     // ============================================== configuration (clk)
     display_config_t current;
     always_ff @(posedge clk) begin
-        display_config_t d;
-        logic [7:0] seq1, gr5, gr6, ar10, cr9, cr17;
-        logic [9:0] chars, offset;
-        logic graphics, streams;
+        automatic display_config_t d;
+        automatic logic [7:0] seq1, gr5, gr6, ar10, cr9, cr17;
+        automatic logic [9:0] chars, offset;
+        automatic logic graphics, streams;
         seq1 = vga.sequencer[1];
         gr5 = vga.graphics[5];
         gr6 = vga.graphics[6];
@@ -111,7 +111,11 @@ module virge_display #(
             endcase
         else if (!graphics)
             d.format = FMT_TEXT;
-        else if (gr5[6]) begin
+        // CR3A bit 4 (enhanced 256 colour) sets the attribute controller up
+        // for 8-bit pixels by itself: S3's BIOS leaves GR5 bit 6 clear in
+        // its 800x600 and wider modes. (86Box sets GR5 bit 6 when CR3A bit
+        // 4 is written instead.)
+        else if (gr5[6] || cfg.cr3a[4]) begin
             if (!cfg.cr3a[4])
                 d.format = FMT_VGA256;
             else case (cfg.cr67[7:4])
@@ -294,6 +298,18 @@ module virge_display #(
     wire [8:0] fetch_lines = fetch_lines_full > 11'd511 ? 9'd511 : fetch_lines_full[8:0];
     wire row_has_pixels = packed_format ? display.row_bytes != 0 : display.columns != 0;
 
+    // The next row is worked out in the clock where cx is 0, from next_row,
+    // display and cy, which change only on that clock, and acted on in the
+    // next one.
+    raster_row_t advanced;
+    logic [21:0] advanced_start;
+    logic [8:0] advanced_lines;
+    always_ff @(posedge pixel_clk) begin
+        advanced <= advancing;
+        advanced_start <= fetch_start;
+        advanced_lines <= fetch_lines;
+    end
+
     // Look ahead of the HDMI position for the buffer, font and DAC pipeline.
     wire wraps_line = cx >= 11'(HDMI_LINE - LOOKAHEAD);
     wire [10:0] render_x = wraps_line ? cx - 11'(HDMI_LINE - LOOKAHEAD) : cx + 11'(LOOKAHEAD);
@@ -347,20 +363,18 @@ module virge_display #(
             end
             if (cx == 11'(HDMI_LINE - LOOKAHEAD - 1))
                 row <= next_row;
-            if (cx == 0) begin
-                if (cy == 748) begin
-                    display <= received;
-                    valid_banks <= '0;
-                end
-                if (cy < 719 || cy == 749) begin
-                    next_row <= advancing;
-                    if (!line_ack && !line_send && display.enabled && row_has_pixels &&
-                        (!valid_banks[advancing.bank] || bank_start[advancing.bank] != fetch_start)) begin
-                        line_command <= {1'b0, advancing.bank, display.wrap256k, fetch_start[21:4], fetch_lines};
-                        bank_start[advancing.bank] <= fetch_start;
-                        valid_banks[advancing.bank] <= 1'b0;
-                        line_send <= 1'b1;
-                    end
+            if (cx == 0 && cy == 748) begin
+                display <= received;
+                valid_banks <= '0;
+            end
+            if (cx == 1 && (cy < 719 || cy == 749)) begin
+                next_row <= advanced;
+                if (!line_ack && !line_send && display.enabled && row_has_pixels &&
+                    (!valid_banks[advanced.bank] || bank_start[advanced.bank] != advanced_start)) begin
+                    line_command <= {1'b0, advanced.bank, display.wrap256k, advanced_start[21:4], advanced_lines};
+                    bank_start[advanced.bank] <= advanced_start;
+                    valid_banks[advanced.bank] <= 1'b0;
+                    line_send <= 1'b1;
                 end
             end
             if (pixel_start && render_y_visible && display.enabled && !row_ready)

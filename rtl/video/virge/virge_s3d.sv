@@ -220,10 +220,15 @@ module virge_s3d (
     // The scan line: the first pixel at or past edge 02, the one past the
     // last at or past the other edge, and the prestep from edge 02 to the
     // first pixel in 1/32 pixel.
-    wire [31:0] x1r = x1 + 32'h000F_FFFF, x2r = x2 + 32'h000F_FFFF;
+    // xa and xb are kept beside x1 and x2, so the clipping and the skip
+    // decision start from registers.
+    function automatic logic signed [12:0] edge_pixel(input logic [31:0] x, input logic left_to_right);
+        logic [31:0] r;
+        r = x + 32'h000F_FFFF;
+        return $signed({r[31], r[31:20]}) - (left_to_right ? 13'sd0 : 13'sd1);
+    endfunction
     wire [31:0] x1m = x1 - 32'd1;
-    wire signed [12:0] xa = $signed({x1r[31], x1r[31:20]}) - (ltr ? 13'sd0 : 13'sd1);
-    wire signed [12:0] xb = $signed({x2r[31], x2r[31:20]}) - (ltr ? 13'sd0 : 13'sd1);
+    logic signed [12:0] xa, xb;
     wire [5:0] prestep = ltr ? 6'd32 - {1'b0, x1m[19:15]} : {1'b0, x1m[19:15]};
     wire empty0 = ltr ? xa >= xb : xa <= xb;
     // Hardware clipping.
@@ -349,6 +354,8 @@ module virge_s3d (
                         yd <= setup_y;
                         x1 <= t[29];
                         x2 <= t[27];
+                        xa <= edge_pixel(t[29], ltr);
+                        xb <= edge_pixel(t[27], ltr);
                         base <= tri_base;
                         half <= 1'b0;
                         lines <= t[31][26:16];
@@ -366,6 +373,7 @@ module virge_s3d (
                             half <= 1'b1;
                             lines <= t[31][10:0];
                             x2 <= t[25];
+                            xb <= edge_pixel(t[25], ltr);
                         end else if (tri_flight == 4'd0 && !s1_valid)
                             walk <= W_DONE;
                     end else if (walk_go) begin
@@ -386,6 +394,8 @@ module virge_s3d (
                         s1_p <= scan_p;
                         x1 <= x1 + t[28];
                         x2 <= x2 + (half ? t[24] : t[26]);
+                        xa <= edge_pixel(x1 + t[28], ltr);
+                        xb <= edge_pixel(x2 + (half ? t[24] : t[26]), ltr);
                         base <= attr_add(base, tri_dy);
                         yd <= yd - 13'sd1;
                         row_d <= row_d - 22'(dest_stride);
@@ -639,8 +649,8 @@ module virge_s3d (
                 cs_valid <= 1'b0;
 
             for (int k = 0; k < NSLOT; k++) begin
-                logic taken;
-                logic [6:0] zn, dn;
+                automatic logic taken;
+                automatic logic [6:0] zn, dn;
                 taken = take_span && hd.slot == slot_t'(k);
                 zn = z_count[k] + 7'(taken) - 7'(z_retire && z_retire_slot == slot_t'(k));
                 dn = d_count[k] + 7'(taken) - 7'(c_retire && c_retire_slot == slot_t'(k));
@@ -968,9 +978,9 @@ module virge_s3d (
             p2_valid <= 1'b0;
         end else begin
             if (load_nx) begin
-                logic [13:0] start_d, start_z;
-                span_t h;
-                ctx_t hcx;
+                automatic logic [13:0] start_d, start_z;
+                automatic span_t h;
+                automatic ctx_t hcx;
                 h = flight_head.s;
                 hcx = ctx[h.slot];
                 start_d = h.dir ? 14'd0 : times_bpp(h.n - 13'd1, hcx.bpp);
@@ -1181,7 +1191,7 @@ module virge_s3d (
             b2_pb <= 16'(bx.b) * 16'(bx.a) + 16'(bx_db) * 16'(8'd255 - bx.a);
             // B2 -> B3
             begin
-                logic [7:0] r, g, b;
+                automatic logic [7:0] r, g, b;
                 r = b2_blend ? div255(b2_pr) : b2_r;
                 g = b2_blend ? div255(b2_pg) : b2_g;
                 b = b2_blend ? div255(b2_pb) : b2_b;

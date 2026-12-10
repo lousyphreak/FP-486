@@ -27,8 +27,7 @@
 // CR6A, misc, SR09) as they are when the access is decoded, so any access
 // waits until no register write is still queued ahead of it.
 //
-// Not built yet: the S3d 2D and 3D units and the big-endian upper half of
-// BAR0.
+// Not built: the big-endian upper half of BAR0, which decodes as unclaimed.
 module virge #(
     parameter int CLK_HZ = 100_000_000,
     parameter int IDLE_FLUSH = 16,
@@ -219,7 +218,7 @@ module virge #(
     typedef enum logic [2:0] {H_IDLE, H_WAIT, H_IO_READ, H_MEMORY_READ, H_ROM_READ, H_ROM_DATA, H_DONE} host_state_t;
     host_state_t state;
     target_t rd_target;
-    logic [31:2] rd_host_addr;
+    logic [9:2] rd_host_addr;      // the port of a held I/O read
     logic [15:2] rd_offset;
     logic [21:2] rd_vram;
     logic [5:0] rd_bank;
@@ -340,6 +339,12 @@ module virge #(
     );
 
     // ------------------------------------------------------------- S3d side
+    // The memory clients' ports, declared here for the S3d units.
+    mem_request_t miu_req [CLIENTS];
+    logic [CLIENTS-1:0] miu_req_valid;
+    wire [CLIENTS-1:0] miu_req_ready, miu_rsp_valid, miu_write_done;
+    wire [127:0] miu_rsp_data;
+    wire busy_2d, busy_3d, regs_busy_3d, done_2d, done_3d;
     s3d_regs_t s3d_regs;
     wire [31:0] pattern [48];
     wire launch, data_valid;
@@ -361,7 +366,6 @@ module virge #(
     // still draw; a 2D command launches only once both are idle, so they
     // share the S3d memory client: replies go to the 3D unit while it is
     // busy.
-    wire busy_2d, busy_3d, regs_busy_3d, done_2d, done_3d;
     wire s3d_ext_write;            // another client wrote memory (the 3D unit's caches)
     wire req_valid_2d, req_valid_3d;
     mem_request_t req_2d, req_3d;
@@ -402,10 +406,6 @@ module virge #(
     assign engine_reset = engine_hold || cfg.cr66[1];
 
     // ============================================================== memory
-    mem_request_t miu_req [CLIENTS];
-    logic [CLIENTS-1:0] miu_req_valid;
-    wire [CLIENTS-1:0] miu_req_ready, miu_rsp_valid, miu_write_done;
-    wire [127:0] miu_rsp_data;
     wire snoop_valid;
     client_t snoop_client;
     line_t snoop_line;
@@ -480,7 +480,7 @@ module virge #(
         end else case (state)
             H_IDLE: if (host_valid && host_ready && !host_we) begin
                 rd_target <= target;
-                rd_host_addr <= host_addr;
+                rd_host_addr <= host_addr[9:2];
                 rd_offset <= host_addr[15:2];
                 rd_vram <= vram_addr;
                 rd_bank <= vram_bank;

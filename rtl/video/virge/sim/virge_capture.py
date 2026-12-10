@@ -18,8 +18,17 @@ floppy, the game on a FAT16 disk. S3DRUN lets the game, written for the
 ViRGE 325, find the DX. Emulated time runs held, under the automation
 socket, so a capture is the same each time.
 
-Usage: virge_capture.py --build <build dir> [--seconds 20] [--every 6]
-Downloads go to <build>/capture/dl; nothing leaves the build directory.
+With --scenario bios the trace instead starts at the card's first bus
+access after power-on, with nothing restored: the video BIOS's POST, DOS
+booting, and MODES.COM (sim/virge_modes.asm) setting the text, planar,
+256-colour and VESA modes and drawing in each. --bios picks the video
+BIOS: S3's generic one or the Diamond Stealth 3D 2000 Pro's
+(bios/virgedxdiamond.vbi).
+
+Usage: virge_capture.py --build <build dir> [--scenario game|bios]
+                        [--bios s3|diamond] [--out <dir>] [--seconds 20] [--every 6]
+Downloads go to <build>/capture/dl; nothing leaves the build directory. The
+output goes to <build>/capture (game) or <build>/capture-bios-<bios>.
 """
 
 import argparse
@@ -72,7 +81,8 @@ def build_86box(cap):
     if not src.exists():
         run("git", "clone", "-q", "--filter=blob:none", "https://github.com/86Box/86Box.git", str(src))
         run("git", "-C", str(src), "checkout", "-q", REF_COMMIT)
-    run("git", "-C", str(src), "checkout", "-q", "--", "src/video/vid_s3_virge.c", "src/video/video.c")
+    run("git", "-C", str(src), "checkout", "-q", "--", "src/video/vid_s3_virge.c", "src/video/video.c",
+        "src/automation.c")
     run(sys.executable, str(HERE / "virge_capture_patch.py"), str(src))
     shutil.copy(HERE / "virge_capture.c", src / "src" / "video" / "virge_capture.c")
     if not (bld / "build.ninja").exists():
@@ -125,6 +135,9 @@ def make_disks(cap, dl):
     run("mmd", "-i", part, "::TV", "::S3DRUN")
     run("mcopy", "-i", part, "-s", *map(str, sorted((files / "TVDOS" / "TVINST").iterdir())), "::TV/")
     run("mcopy", "-i", part, *map(str, sorted(p for p in s3drun.iterdir() if p.is_file())), "::S3DRUN/")
+    modes = disk / "modes.com"
+    run("nasm", "-f", "bin", "-o", str(modes), str(HERE / "virge_modes.asm"))
+    run("mcopy", "-i", part, str(modes), "::MODES.COM")
     return disk
 
 
@@ -172,8 +185,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build", type=Path, required=True)
     ap.add_argument("--seconds", type=float, default=20, help="attract mode captured, in emulated seconds")
-    ap.add_argument("--every", type=int, default=6, help="save every n-th picture")
+    ap.add_argument("--every", type=int, default=None, help="save every n-th picture (game 6, bios 10)")
+    ap.add_argument("--scenario", choices=["game", "bios"], default="game")
+    ap.add_argument("--bios", choices=["s3", "diamond"], default="s3")
+    ap.add_argument("--out", type=Path, help="output directory")
     args = ap.parse_args()
+    if args.every is None:
+        args.every = 6 if args.scenario == "game" else 10
     cap = args.build.resolve() / "capture"
     dl = cap / "dl"
     dl.mkdir(parents=True, exist_ok=True)
@@ -183,6 +201,8 @@ def main():
     (roms / "video" / "s3virge").mkdir(parents=True, exist_ok=True)
     shutil.copy(fetch(dl, "0207_j2.bin"), roms / "machines" / "p55t2p4" / "0207_j2.bin")
     shutil.copy(ROOT / "bios" / "86c375_1.bin", roms / "video" / "s3virge" / "86c375_1.bin")
+    shutil.copy(ROOT / "bios" / "virgedxdiamond.vbi", roms / "video" / "s3virge" / "virgedxdiamond.vbi")
+    variant = "stealth3d_2000pro_pci" if args.bios == "diamond" else "virge375_pci"
     disk = make_disks(cap, dl)
 
     vm = cap / "vm"
@@ -207,6 +227,7 @@ gfxcard = virge_dx_pci
 
 [S3 ViRGE/DX PCI]
 dithering = 0
+bios = {variant}
 
 [Sound]
 sndcard = none
@@ -227,16 +248,26 @@ fdd_01_type = 35_2hd
 fdd_01_fn = {disk / 'boot.img'}
 fdd_02_type = none
 """)
-    out = cap
+    if args.out:
+        out = args.out.resolve()
+    elif args.scenario == "game":
+        out = cap
+    else:
+        out = args.build.resolve() / f"capture-bios-{args.bios}"
+    out.mkdir(parents=True, exist_ok=True)
     shots = out / "shots"
     shutil.rmtree(shots, ignore_errors=True)
     shots.mkdir()
     ctl = out / "capture.ctl"
-    ctl.write_text("0 0 0\n")
+    bios = args.scenario == "bios"
+    # From power-on, the trace runs until MODES.COM is done.
+    ctl.write_text(f"0 {args.every} {1 << 40}\n" if bios else "0 0 0\n")
     env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
                VIRGE_CAPTURE=str(out / "trace.bin"), VIRGE_CAPTURE_FRAMES=str(out / "frames.bin"),
                VIRGE_CAPTURE_VRAM=str(out / "vram.bin"),
                VIRGE_CAPTURE_CTL=str(ctl))
+    if bios:
+        env["VIRGE_CAPTURE_POWER_ON"] = "1"
     sock = vm / "auto.sock"
     proc = subprocess.Popen([str(emu), "-P", str(vm), "-R", str(roms), "--automation", f"unix:{sock}",
                              "--automation-hold", "--automation-seed", "1", "-N", "-L", str(vm / "86box.log")],
@@ -249,6 +280,15 @@ fdd_02_type = none
         m.keys(KEY_F1)
         m.wait_text("C:\\>")
         shot("dos")
+        if bios:
+            m.type("modes\n")
+            m.wait_text("MODES DONE", 600000)
+            shot("modes")
+            to = m.cmd("status")["frames"] + 2
+            ctl.write_text(f"0 {args.every} {to}\n")
+            m.cmd("step 1000")
+            m.cmd("quit")
+            return
         # The game's setup: no sound card, then save.
         m.type("cd \\tv\nsetup\n")
         m.wait_text("Main Menu", 20000)

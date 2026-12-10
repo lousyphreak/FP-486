@@ -484,25 +484,30 @@ menu "BIOS interfaces"
 endmenu
 
 menu "BIOS Tables"
-    depends on QEMU
+    depends on QEMU || QMTECH_486
     config PIRTABLE
         bool "PIR table"
         default y
         help
             Support generation of a PIR table in 0xf000 segment.
+            The QMTECH 486 board routes its PCI interrupts as QEMU's
+            i440FX does, which is the table's layout.
     config MPTABLE
         bool "MPTable"
+        depends on QEMU
         default y
         help
             Support generation of MPTable.
     config SMBIOS
         bool "SMBIOS"
+        depends on QEMU
         default y
         help
             Support generation of SM BIOS tables.  This is also
             sometimes called DMI.
     config ACPI
         bool "ACPI"
+        depends on QEMU
         default y
         help
             Support generation of ACPI tables.
@@ -519,6 +524,7 @@ menu "BIOS Tables"
             If unsure, say Y.
     config ACPI_PARSE
         bool "Include ACPI DSDT parser."
+        depends on QEMU
         default y
         help
             Support parsing ACPI DSDT for device probing.

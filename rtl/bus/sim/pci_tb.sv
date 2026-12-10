@@ -1,7 +1,9 @@
 // pci_config behind wb_io_decode as on the board, for pci_tb.cpp. A stand-in
 // for the bus master's block acknowledges with its port address, and one for
 // the CD-ROM drive does the same for the block's secondary half, and one for
-// the NIC for its BAR0 block.
+// the NIC for its BAR0 block. pci_config has the ViRGE (00:02.0), whose
+// configuration space here is a stand-in: 64 dwords, reset to 5333_00xxh
+// with xx the register, answered after 0-7 clocks.
 module pci_tb (
     input  wire         clk, reset, load, cyc, stb, we,
     input  wire [15:2]  addr,
@@ -12,7 +14,7 @@ module pci_tb (
     output wire         bm_selected, cd_selected, nic_selected, bm_io_enable, bm_master_enable, nic_io_enable,
     output wire [15:4]  bmiba,
     output wire [15:5]  nic_base,
-    output wire [7:0]   nic_irq_route
+    output wire [7:0]   nic_irq_route, video_irq_route
 );
     wire pci_cyc, pci_ack, bm_cyc;
     wire [31:0] pci_rdata;
@@ -53,8 +55,41 @@ module pci_tb (
         .vga_underrun(1'b0), .vga_frame_visible(1'b0), .vga_stall(1'b0),
         .ack, .stall(), .rdata
     );
-    pci_config chipset (
+    wire video_cfg_req, video_cfg_we;
+    wire [7:2] video_cfg_reg;
+    wire [3:0] video_cfg_sel;
+    wire [31:0] video_cfg_wdata;
+    logic video_cfg_ack = 1'b0, video_pending = 1'b0;
+    logic [31:0] video_cfg_rdata;
+    logic [31:0] video_space [64];
+    logic [2:0] video_wait;
+    logic [7:0] free = '0;
+    always_ff @(posedge clk) begin
+        free <= free + 8'd37;
+        video_cfg_ack <= 1'b0;
+        if (reset) begin
+            video_pending <= 1'b0;
+            for (int i = 0; i < 64; i++) video_space[i] <= 32'h5333_0000 | 32'(i);
+        end else if (video_cfg_req && !video_pending && !video_cfg_ack) begin
+            video_pending <= 1'b1;
+            video_wait <= free[4:2];
+        end else if (video_pending) begin
+            if (video_wait != 0) begin
+                video_wait <= video_wait - 3'd1;
+            end else begin
+                video_pending <= 1'b0;
+                video_cfg_ack <= 1'b1;
+                video_cfg_rdata <= video_space[video_cfg_reg];
+                if (video_cfg_we)
+                    for (int lane = 0; lane < 4; lane++)
+                        if (video_cfg_sel[lane]) video_space[video_cfg_reg][8*lane +: 8] <= video_cfg_wdata[8*lane +: 8];
+            end
+        end
+    end
+    pci_config #(.VIDEO(1'b1)) chipset (
         .clk, .reset, .cyc(pci_cyc), .stb, .we, .addr(addr[2]), .sel, .wdata, .ack(pci_ack), .rdata(pci_rdata),
-        .bmiba, .bm_io_enable, .bm_master_enable, .nic_base, .nic_io_enable, .nic_irq_route
+        .bmiba, .bm_io_enable, .bm_master_enable, .nic_base, .nic_io_enable, .nic_irq_route,
+        .video_cfg_req, .video_cfg_we, .video_cfg_reg, .video_cfg_sel, .video_cfg_wdata,
+        .video_cfg_ack, .video_cfg_rdata, .video_irq_route
     );
 endmodule

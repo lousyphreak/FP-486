@@ -1,8 +1,9 @@
 set project_dir [file normalize [file join [file dirname [info script]] ..]]
-set rtl [lassign $argv wb_mhz cpu_div allow_overclock uberddr3_dir ram_cache]
+set rtl [lassign $argv wb_mhz cpu_div allow_overclock uberddr3_dir ram_cache video]
 source [file join $project_dir tools clock_config.tcl]
 lassign [dict get {none {0 1 0} line {2 1 0} wt {1024 1 0} combine {1024 1 1} assoc {16384 2 1}} $ram_cache] cache_lines cache_ways combine_writes
 lappend clock_generics RAM_CACHE_LINES=$cache_lines RAM_CACHE_WAYS=$cache_ways RAM_COMBINE_WRITES=$combine_writes
+lappend clock_generics VIRGE=[expr {$video eq "virge"}]
 
 foreach file $rtl {
     if {[file extension $file] eq ".v"} {

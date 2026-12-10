@@ -3,7 +3,14 @@
 # and the cache data RAMs. A cache hit has one fabric clock from the tag
 # RAM to the bridge's reply registers. The pin side has two clocks.
 create_pblock cpu_path
-add_cells_to_pblock cpu_path [get_cells {bridge ram_access memory_bus}]
+# In the ViRGE build the memory decode keeps no register of its own and
+# synthesis merges it into its neighbours, so it may not exist as a cell.
+add_cells_to_pblock cpu_path [get_cells bridge]
+add_cells_to_pblock cpu_path [get_cells ram_access]
+set memory_bus [get_cells -quiet memory_bus]
+if {[llength $memory_bus] != 0} {
+    add_cells_to_pblock cpu_path $memory_bus
+}
 set cache_tags [get_cells -quiet -hier -filter {NAME =~ ram/generate_ram.cached.cache/ways[*].cache_tags_reg*}]
 if {[llength $cache_tags] != 0} {
     add_cells_to_pblock cpu_path $cache_tags

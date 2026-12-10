@@ -34,9 +34,11 @@ module virge_cpu_port #(
 
     function automatic logic [127:0] merge_line(input logic [127:0] old, input logic [127:0] data,
                                                 input logic [15:0] sel);
+        logic [127:0] merged;
+        merged = old;
         for (int lane = 0; lane < 16; lane++)
-            if (sel[lane]) old[lane*8 +: 8] = data[lane*8 +: 8];
-        return old;
+            if (sel[lane]) merged[lane*8 +: 8] = data[lane*8 +: 8];
+        return merged;
     endfunction
 
     // Write-combining line and the flushed line waiting for the MIU.

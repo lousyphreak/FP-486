@@ -84,6 +84,18 @@ VIDEO_EDITS = [
      "    virge_capture_frame(x, y, w, h, monitor_index);\n"),
 ]
 
+# The automation's screen reads (wait text) are not the guest's: the
+# capture leaves them out.
+AUTOMATION_EDITS = [
+    ("static uint8_t\npeek_phys(uint32_t addr)\n{\n    int     saved = cycles;\n"
+     "    uint8_t val   = mem_readb_phys(addr);\n",
+     MARK + "\nextern int virge_capture_paused;\n\n"
+     "static uint8_t\npeek_phys(uint32_t addr)\n{\n    int     saved = cycles;\n"
+     "    virge_capture_paused++;\n"
+     "    uint8_t val   = mem_readb_phys(addr);\n"
+     "    virge_capture_paused--;\n"),
+]
+
 
 def apply(path, edits, patterns=()):
     text = path.read_text()
@@ -107,7 +119,8 @@ def main():
     shutil.copy(HERE / "virge_capture.c", video / "virge_capture.c")
     a = apply(video / "vid_s3_virge.c", VIRGE_EDITS, VIRGE_PATTERNS)
     b = apply(video / "video.c", VIDEO_EDITS)
-    print("patched" if a or b else "already patched")
+    c = apply(video.parent / "automation.c", AUTOMATION_EDITS)
+    print("patched" if a or b or c else "already patched")
 
 
 if __name__ == "__main__":

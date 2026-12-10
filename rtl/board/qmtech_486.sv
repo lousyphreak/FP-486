@@ -14,7 +14,11 @@ module qmtech_486 #(
     parameter int RAM_CACHE_LINES = 16384,
     parameter int RAM_CACHE_WAYS = 2,
     parameter bit RAM_COMBINE_WRITES = 1'b1,
-    parameter bit HDMI_INVERT = 1'b0
+    parameter bit HDMI_INVERT = 1'b0,
+    // The display: the board's VGA with its VESA extension (0), or the S3
+    // ViRGE/DX with its 2D and 3D engine (1, rtl/video/virge). The video BIOS
+    // in the flash's firmware area must match: SeaVGABIOS or an S3 BIOS.
+    parameter bit VIRGE = 1'b0
 ) (
     input  wire        clk50,
     output wire [2:0]  hdmi_p, hdmi_n,
@@ -126,7 +130,8 @@ module qmtech_486 #(
             cpu_a20m_n <= a20_enabled;
 
     wire cpu_addr_in_memory = memory_address(pin_addr, DDR3_ENABLED);
-    wire cpu_addr_in_video = DDR3_ENABLED && (vga_address(pin_addr) || vesa_linear_address(pin_addr));
+    wire cpu_addr_in_video = DDR3_ENABLED && (VIRGE ? !cpu_addr_in_memory :
+                                              vga_address(pin_addr) || vesa_linear_address(pin_addr));
 
     wire dma_snoop_req, dma_snoop_grant;
     wire dma_we;
@@ -202,7 +207,7 @@ module qmtech_486 #(
     wire ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write;
     wire [1:0] ddr_id, ddr_ack_id;
     wire perf_hit, perf_fill, perf_read_drain, perf_write_drain;
-    wb_mem_decode #(.DDR3_ENABLED(DDR3_ENABLED)) memory_bus (
+    wb_mem_decode #(.DDR3_ENABLED(DDR3_ENABLED), .VIRGE(VIRGE)) memory_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(mem_cyc), .stb(mem_stb), .addr(mem_addr[31:16]),
         .ram_cyc, .ram_ack, .ram_stall, .ram_rdata,
         .vga_cyc(vga_mem_cyc), .vga_ack(vga_mem_ack), .vga_stall(vga_mem_stall), .vga_rdata(vga_mem_rdata),
@@ -341,7 +346,12 @@ module qmtech_486 #(
     wire nic_cyc, nic_ack, nic_irq, nic_io_enable;
     wire [31:0] nic_rdata;
     wire [15:5] nic_base;
-    wire [7:0] nic_irq_route;
+    wire [7:0] nic_irq_route, video_irq_route;
+    // PCI 00:02.0's configuration space, in the ViRGE.
+    wire video_cfg_req, video_cfg_we, video_cfg_ack, video_irq;
+    wire [7:2] video_cfg_reg;
+    wire [3:0] video_cfg_sel;
+    wire [31:0] video_cfg_wdata, video_cfg_rdata;
     wire isa_mem_req, isa_mem_we, isa_mem_ack, bm_mem_req, bm_mem_we, bm_mem_ack;
     wire [23:4] isa_mem_addr;
     wire [31:4] bm_mem_addr;
@@ -355,7 +365,7 @@ module qmtech_486 #(
     wire [7:0] fdc_dor;
     wire vga_io_cyc, vga_io_ack, vga_io_stall, vga_underrun, vga_frame_visible, vga_timing_port, vesa_port;
     wire [31:0] vga_io_rdata;
-    wb_io_decode #(.VGA_ENABLED(DDR3_ENABLED)) io_bus (
+    wb_io_decode #(.VGA_ENABLED(DDR3_ENABLED), .VIRGE(VIRGE)) io_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb),
         .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel), .bmiba, .bm_io_enable,
         .nic_base, .nic_io_enable, .nic_cyc, .nic_ack, .nic_rdata,
@@ -508,27 +518,47 @@ module qmtech_486 #(
             .cd_request, .cd_valid, .cd_pcm, .audio_clk, .samples(audio_samples)
         );
 
-        vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(RAM_COMBINE_WRITES),
-                      .HDMI_INVERT(HDMI_INVERT)) device (
-            .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
-            .audio_clk, .audio_samples,
-            .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
-            .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
-            .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
-            .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_lock, .mem_linear(vesa_linear_address(mem_addr)),
-            .mem_addr(mem_addr[22:2]), .mem_sel, .mem_wdata,
-            .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
-            .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
-            .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
-            .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun), .frame_visible(vga_frame_visible),
-            .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
-        );
+        if (VIRGE) begin : virge
+            video_virge #(.WB_HZ(WB_HZ), .HDMI_INVERT(HDMI_INVERT), .VRAM_BASE(VESA_VRAM_BASE[27:22])) device (
+                .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
+                .audio_clk, .audio_samples,
+                .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr, .io_sel, .io_wdata,
+                .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
+                .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_addr, .mem_sel, .mem_wdata,
+                .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
+                .cfg_req(video_cfg_req), .cfg_we(video_cfg_we), .cfg_reg(video_cfg_reg), .cfg_sel(video_cfg_sel),
+                .cfg_wdata(video_cfg_wdata), .cfg_ack(video_cfg_ack), .cfg_rdata(video_cfg_rdata), .irq(video_irq),
+                .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
+                .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
+                .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun),
+                .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
+            );
+            assign vga_frame_visible = 1'b1;
+        end else begin : vga
+            vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(RAM_COMBINE_WRITES),
+                          .HDMI_INVERT(HDMI_INVERT)) device (
+                .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
+                .audio_clk, .audio_samples,
+                .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
+                .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
+                .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
+                .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_lock, .mem_linear(vesa_linear_address(mem_addr)),
+                .mem_addr(mem_addr[22:2]), .mem_sel, .mem_wdata,
+                .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
+                .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
+                .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
+                .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun), .frame_visible(vga_frame_visible),
+                .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
+            );
+            assign {video_cfg_ack, video_cfg_rdata, video_irq} = '0;
+        end
     end else begin : no_video
         assign {dsp_ack, dsp_rdata, dsp_irq, dsp_irq8, dsp_irq16, dsp_dreq8, dsp_dreq16, dsp_dma8_wdata,
                 dsp_dma16_wdata, dsp_midi_valid, dsp_midi_data} = '0;
         assign {sc55_io_ack, sc55_io_rdata, sc55_cyc, sc55_stb, sc55_we, sc55_addr, sc55_sel, sc55_wdata} = '0;
         assign {opl_ack, opl_rdata, vga_io_ack, vga_io_stall, vga_io_rdata, vga_mem_ack, vga_mem_stall, vga_mem_rdata, vga_underrun, vga_frame_visible,
-                video_cyc, video_stb, video_we, video_addr, video_sel, video_wdata} = '0;
+                video_cyc, video_stb, video_we, video_addr, video_sel, video_wdata,
+                video_cfg_ack, video_cfg_rdata, video_irq} = '0;
         for (genvar lane = 0; lane < 3; lane++) begin : tmds_idle
             OBUFDS #(.IOSTANDARD("TMDS_33")) idle (.I(1'b0), .O(hdmi_p[lane]), .OB(hdmi_n[lane]));
         end
@@ -575,10 +605,12 @@ module qmtech_486 #(
     );
     // The PCI configuration space (i440FX + PIIX3) and the PIIX3 IDE
     // function's bus master at BMIBA.
-    pci_config chipset (
+    pci_config #(.VIDEO(VIRGE)) chipset (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pci_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[2]),
         .sel(io_sel), .wdata(io_wdata), .ack(pci_ack), .rdata(pci_rdata),
-        .bmiba, .bm_io_enable, .bm_master_enable, .nic_base, .nic_io_enable, .nic_irq_route
+        .bmiba, .bm_io_enable, .bm_master_enable, .nic_base, .nic_io_enable, .nic_irq_route,
+        .video_cfg_req, .video_cfg_we, .video_cfg_reg, .video_cfg_sel, .video_cfg_wdata,
+        .video_cfg_ack, .video_cfg_rdata, .video_irq_route
     );
     ide_busmaster ide_dma (
         .clk(wb_clk), .reset(cpu_reset), .cyc(bm_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[3:2]),
@@ -702,9 +734,11 @@ module qmtech_486 #(
     // The NIC's INTA takes the IRQ its PIIX3 PIRQ route names (bit 7 off).
     logic [15:0] irq_lines = '0;
     wire [15:0] nic_irq_line = nic_irq && !nic_irq_route[7] ? 16'(1) << nic_irq_route[3:0] : 16'h0;
+    // The ViRGE's INTA, through PIRQB.
+    wire [15:0] video_irq_line = video_irq && !video_irq_route[7] ? 16'(1) << video_irq_route[3:0] : 16'h0;
     always_ff @(posedge wb_clk)
         irq_lines <= {cd_irq, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], fdc_irq,
-                      sb_irq[5], com_irq, 2'b0, kbd_irq, pit_irq} | (nic_irq_line & 16'hdef8);
+                      sb_irq[5], com_irq, 2'b0, kbd_irq, pit_irq} | ((nic_irq_line | video_irq_line) & 16'hdef8);
     dual_pic interrupt_controller (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),

@@ -1,6 +1,6 @@
 # S3 ViRGE/DX (86C375) core
 
-This is the design for an S3 ViRGE/DX in synthesizable SystemVerilog: the S3 extended registers, the S3d engine's 2D and 3D units, the primary stream of the Streams Processor, the RAMDAC modes and the chip's interrupts. VGA compatibility comes from a copy of the board's VGA core (`rtl/video/vga_*`), adapted in this folder; the originals stay unchanged. The ViRGE is built and verified as a standalone core in this folder, like the SC-55 and MT-32, and joins the board later.
+This is the design for an S3 ViRGE/DX in synthesizable SystemVerilog: the S3 extended registers, the S3d engine's 2D and 3D units, the primary stream of the Streams Processor, the RAMDAC modes and the chip's interrupts. VGA compatibility comes from a copy of the board's VGA core (`rtl/video/vga_*`), adapted in this folder; the originals stay unchanged. The ViRGE is built and verified as a standalone core in this folder, like the SC-55 and MT-32. Since phase 5 the board builds it as its graphics by default (`VIDEO=virge`, see the [board README](../../../README.md#video)).
 
 The core follows the chip's documented internal organisation:
 - independent command and S3d FIFOs;
@@ -62,7 +62,7 @@ DB019-B misprints a few things that matter here:
 
 ### Video BIOS
 
-The core runs the original S3 86C375/86C385 BIOS, versions 1.01.03 and 2.01.16, with Diamond's Stealth 3D 2000 Pro BIOS 1.01 as a board variant. The images come from the [86Box ROM set](https://github.com/86Box/roms/tree/master/video/s3virge). They are copyrighted, so they stay in `bios/`, which this folder's `.gitignore` excludes. The `rom` test reads them through the ROM BAR. Running their POST and mode sets needs an x86 core, so that waits for board integration.
+The core runs the original S3 86C375/86C385 BIOS, versions 1.01.03 and 2.01.16, with Diamond's Stealth 3D 2000 Pro BIOS 1.01 as a board variant. The images come from the [86Box ROM set](https://github.com/86Box/roms/tree/master/video/s3virge). They are copyrighted, so they stay in `bios/`, which this folder's `.gitignore` excludes. The `rom` test reads them through the ROM BAR. On the board the BIOS comes from the configuration flash at C0000 rather than the ROM BAR. The `bios` capture runs the S3 and the Diamond BIOS on 86Box from power-on through their text, VGA and VESA modes, and the replay plays that into the core ([Real-program replay](#real-program-replay)).
 
 | Image | SHA-256 |
 |---|---|
@@ -264,7 +264,7 @@ Steep lines write one line per pixel, so the memory model's stalls show; a line 
 
 - The CRTC counts the programmed horizontal and vertical totals at the programmed dot clock (25.175 or 28.322 MHz, or the SR12/SR13 PLL). The status bits (3DAh display enable and retrace), the vertical retrace interrupt and the start address latch therefore follow the programmed mode.
 - The picture goes out at 1280×720 HDMI (74.25 MHz), as on the board: the source frame is scaled into a 960-pixel-wide view (the full 1280 for 1280-wide packed modes) by nearest-neighbour sampling. Every source format and resolution up to 1600×1200 fits.
-- Formats: text (8- or 9-dot, blink, line graphics, cursor), 16-colour planar, CGA 2 and 4 colour, VGA 256-colour, and the enhanced modes (GR5 bit 6 with CR3A bit 4) at 8, 15, 16, 24 and 32 bpp by CR67 bits 7–4. With CR67 bits 3–2 = 11b the primary stream shows instead: format MM8180, frame buffer MM81C0 or MM81C4 (MM81CC bit 0), stride MM81C8, width and height MM81F4.
+- Formats: text (8- or 9-dot, blink, line graphics, cursor), 16-colour planar, CGA 2 and 4 colour, VGA 256-colour, and the enhanced modes (CR3A bit 4, with or without GR5 bit 6) at 8, 15, 16, 24 and 32 bpp by CR67 bits 7–4. With CR67 bits 3–2 = 11b the primary stream shows instead: format MM8180, frame buffer MM81C0 or MM81C4 (MM81CC bit 0), stride MM81C8, width and height MM81F4.
 - Rows follow the CRTC: start address (CR0C/CR0D, CR31/CR51 or CR69), offset (CR13, CR51 bits 5–4 or CR43 bit 2), maximum scan line, double scan, line compare with the split screen starting unpanned, byte and pixel panning, and CR32 bit 6 wrapping rows inside 256 KiB.
 - Each source row is fetched whole, once, as one run of lines through the MIU's stream client into one of two row buffers, while the previous row is shown. Runs never cross a 2 KiB DDR3 row. A fetch still running after 1024 clocks raises the stream to high priority (databook 7.5). The databook's 24×65 stream FIFO becomes these row buffers, since the HDMI line rate differs from the CRTC's.
 - Text glyphs come from a 64 KiB mirror of plane 2, written from every line write the MIU issues, so the pixel pipeline never waits on DDR3 for a glyph.
@@ -315,7 +315,7 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 2. VGA hookup: existing VGA core with the S3 extended registers and banking, primary stream and RAMDAC modes. Compare text, planar and packed frames. (Running the S3 BIOS POST and mode sets needs an x86 core in the testbench and moves to board integration.)
 3. S3d 2D unit.
 4. S3d 3D unit: lines, Gouraud triangles, texture formats and filters, Z, MUX buffering, fog, alpha.
-5. Board integration: PCI configuration emulation for the 486, DDR3 window, HDMI output path, VGA BIOS, interrupt routing.
+5. Board integration: PCI configuration emulation for the 486, DDR3 window, HDMI output path, VGA BIOS, interrupt routing. Built: `rtl/video/video_virge.sv` adapts the board's I/O, memory and forwarded configuration cycles to the host port, the chipset forwards 00:02.0's configuration space, SeaBIOS places BAR0 at E0000000 and routes INTA to IRQ 10, and the video memory is DDR3 F800000–FBFFFFF.
 
 ## Status
 
@@ -517,6 +517,15 @@ What the first capture showed (2026-12-05, 100 pictures from 86Box frames 5706�
 - **The border:** the game writes a 1-pixel border into the back buffer with the CPU right after its last triangles, without waiting for the engine to idle. 86Box's 3D, which runs in its own thread, then paints over the top row and the left column; the core has finished by then.
 - **Stars:** they are Gouraud triangles with the fog bit set; 86Box fogs them.
 - **Speed:** a game frame is a 2D clear of the 638×480 back buffer (about 306,000 clocks) and then the triangles. The game feeds them faster than the engine draws, so the engine sets the pace. Top-down scenes draw about 305,000 textured pixels at 0.98–0.99 pixels per clock, 6.15 ms a frame at 100 MHz. Flying scenes draw 630 triangles and about 140,000 pixels at 0.79–0.86 pixels per clock, 4.75 ms a frame. With the wide 2D path the clear takes about 53,000 clocks: 3.62 ms a frame top-down, 2.22 ms flying.
+
+#### The video BIOS
+
+```
+make -C rtl/video/virge capture SCENARIO=bios BIOS=s3       # or BIOS=diamond
+make -C rtl/video/virge replay SCENARIO=bios BIOS=s3
+```
+
+The `bios` scenario boots the same machine with the trace armed from the card's first access at power-on, so it starts from an empty card and no snapshot: the motherboard BIOS's probing, the video BIOS's POST, and FreeDOS. At the prompt it runs `MODES.COM` (`sim/virge_modes.asm`), which shows mode 03h with every character and attribute, mode 12h with 16-colour squares written through the map mask, mode 13h with ramps, and then every VESA mode the BIOS lists of 101h, 103h, 105h, 110h, 111h, 112h, 114h, 115h and 117h, filled through window A with bank switching (4F05h). Each picture is held for a few BIOS ticks, waited for with `hlt`, so no polling loop fills the trace. 86Box's automation reads of the text screen are left out of the trace. Every tenth picture is saved. The S3 capture is 284 MiB of trace, the Diamond one 510 MiB; each replays in about 75–85 minutes.
 
 `capture` needs git, cmake, ninja and 86Box's build dependencies, plus 7z, mtools, sfdisk, nasm and network access. It downloads the Game Pak ISO (405 MiB), S3DRUN, the FreeDOS floppy and the board's BIOS into `build/capture/dl`. A 10-second capture is about 170 MiB of trace and 117 MiB of pictures.
 

@@ -453,10 +453,20 @@ vgarom_setup(void)
     int have_vga = 0;
 
     if (CONFIG_QMTECH_486 && CONFIG_BUILD_VGABIOS) {
-        // The board has a dedicated VGA ROM window at C000:0000.
+        // The board loads its video BIOS to C000:0000: SeaVGABIOS for the
+        // board's VGA, or the S3 ViRGE/DX's BIOS, which learns its device
+        // from AX as a PCI option ROM does.
         struct rom_header *rom = (void*)BUILD_ROM_START;
+        u16 bdf = 0;
+        struct pci_device *pci;
+        foreachpci(pci) {
+            if (pci->class == PCI_CLASS_DISPLAY_VGA) {
+                bdf = pci->bdf;
+                break;
+            }
+        }
         EnforceChecksum = 1;
-        if (!init_optionrom(rom, 0, 1)) {
+        if (!init_optionrom(rom, bdf, 1)) {
             VgaROM = rom;
             ScreenAndDebug = 1;
         }

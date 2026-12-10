@@ -12,7 +12,14 @@ CPU_DIV ?= $(if $(filter 100,$(WB_MHZ)),3,6)
 RAM_CACHE ?= assoc
 endif
 ALLOW_OVERCLOCK ?= 0
-BITSTREAM := build/wb-$(WB_MHZ)-div-$(CPU_DIV)$(if $(filter 1,$(ALLOW_OVERCLOCK)),-oc)-cache-$(RAM_CACHE)/qmtech_486.bit
+# The display: the S3 ViRGE/DX (virge, rtl/video/virge), or the board's VGA
+# with its VESA extension (vga). Each has its own bitstream directory and
+# firmware image (the VGA's with a -vga suffix), whose video BIOS must match.
+VIDEO ?= virge
+ifeq ($(filter vga virge,$(VIDEO)),)
+$(error VIDEO must be vga or virge)
+endif
+BITSTREAM := build/wb-$(WB_MHZ)-div-$(CPU_DIV)$(if $(filter 1,$(ALLOW_OVERCLOCK)),-oc)-cache-$(RAM_CACHE)$(if $(filter vga,$(VIDEO)),-vga)/qmtech_486.bit
 OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
 RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
@@ -34,17 +41,25 @@ MT32_RTL := $(addprefix rtl/audio/mt32/,mt32.sv mcs96.sv mcs96_cpu.sv mcs96_io.s
 RTL += $(MT32_RTL)
 RTL += $(wildcard rtl/video/hdmi/*.sv) rtl/video/vga_types.sv \
        rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_memory.sv rtl/video/vga_scanout.sv \
-       rtl/video/vga_display.sv
+       rtl/video/vga_display.sv rtl/video/video_output.sv rtl/video/video_virge.sv
+VIRGE_RTL := $(addprefix rtl/video/virge/,virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_miu.sv virge_cpu_port.sv \
+	virge_regs.sv virge_status.sv virge_s3d_regs.sv virge_s2d.sv virge_s3d_comb.sv virge_s3d_tags.sv \
+	virge_s3d_tex.sv virge_s3d.sv virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv)
+RTL += $(VIRGE_RTL)
 DDR3_RTL := $(addprefix $(UBERDDR3_DIR)/rtl/,ddr3_top.v ddr3_controller.v ddr3_phy.v)
 SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 # The firmware area of the configuration flash: the pieces flash_loader.sv
 # loads into RAM at every full reset (tools/flash_image.py).
-FIRMWARE_IMAGE := build/bios/firmware.bin
+FIRMWARE_IMAGE := build/bios/firmware$(if $(filter vga,$(VIDEO)),-vga).bin
+# The ViRGE's video BIOS: S3's generic 86C375 BIOS, kept locally (copyrighted,
+# not in the repository). Another, such as the Diamond Stealth 3D 2000 Pro's
+# (virgedxdiamond.vbi), can be packed in its place.
+VIRGE_BIOS ?= rtl/video/virge/bios/86c375_1.bin
 FIRMWARE_OFFSET := 0xc00000
 
 .PHONY: all bios bitstream pico dos fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
-.PHONY: pico-link program flash flash-firmware
+.PHONY: pico-link program flash flash-firmware FORCE
 
 all: bios
 
@@ -601,8 +616,21 @@ build/bios/boot.bin build/bios/vga.bin &: $(SEABIOS_OUT)/.config $(shell find $(
 	python3 -c 'from pathlib import Path; Path("build/bios/vga.bin").write_bytes(Path("$(SEABIOS_OUT)/vgabios.bin").read_bytes().ljust(65536, b"\xff"))'
 
 # The VGA BIOS fills C0000-CFFFF, so the option ROM scan finds nothing after it.
-$(FIRMWARE_IMAGE): build/bios/boot.bin build/bios/vga.bin tools/flash_image.py
+build/bios/firmware-vga.bin: build/bios/boot.bin build/bios/vga.bin tools/flash_image.py
 	python3 tools/flash_image.py $@ 0xf0000:build/bios/boot.bin 0xc0000:build/bios/vga.bin
+
+# The S3 BIOS (32 KiB) is padded to fill C0000-CFFFF as well. The rule
+# always runs and rewrites the file only when its contents change, so naming
+# another VIRGE_BIOS repacks the firmware even though the image is older.
+build/bios/virge.bin: FORCE
+	@test -f "$(VIRGE_BIOS)" || { echo "$(VIRGE_BIOS): the ViRGE BIOS image is missing (see rtl/video/virge/README.md)"; exit 1; }
+	@mkdir -p $(@D)
+	@python3 -c 'from pathlib import Path; d = Path("$(VIRGE_BIOS)").read_bytes().ljust(65536, b"\xff"); p = Path("$@"); p.exists() and p.read_bytes() == d or p.write_bytes(d)'
+
+FORCE:
+
+build/bios/firmware.bin: build/bios/boot.bin build/bios/virge.bin tools/flash_image.py
+	python3 tools/flash_image.py $@ 0xf0000:build/bios/boot.bin 0xc0000:build/bios/virge.bin
 
 OPENFPGALOADER ?= openFPGALoader
 JTAG_CABLE ?= dirtyJtag
@@ -636,4 +664,4 @@ $(BITSTREAM): $(ROUTED) tools/bitstream.tcl
 $(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/messages.tcl tools/clock_config.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
 	mkdir -p "$(@D)"
 	cp rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem "$(@D)/"
-	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" $(foreach file,$(RTL),"$(abspath $(file))")
+	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" "$(VIDEO)" $(foreach file,$(RTL),"$(abspath $(file))")

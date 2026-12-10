@@ -146,9 +146,11 @@ package virge_pkg;
     // Merge a 32-bit write into a register under byte enables.
     function automatic logic [31:0] merge32(input logic [31:0] old, input logic [31:0] data,
                                             input logic [3:0] sel);
+        logic [31:0] merged;
+        merged = old;
         for (int lane = 0; lane < 4; lane++)
-            if (sel[lane]) old[lane*8 +: 8] = data[lane*8 +: 8];
-        return old;
+            if (sel[lane]) merged[lane*8 +: 8] = data[lane*8 +: 8];
+        return merged;
     endfunction
 
     // The set of a line in the S3d 3D unit's caches (1024 sets): the line

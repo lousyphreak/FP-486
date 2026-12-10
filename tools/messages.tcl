@@ -51,6 +51,18 @@ foreach ram {(rom_reg) (sound/reverb/rom_reg) (fw_ram_reg) (buf_even_reg) (buf_o
 # are dropped.
 set_msg_config -id {Synth 8-6014} -string {rtl/audio/sc55/gp.sv:536]} -new_severity INFO
 set_msg_config -id {Synth 8-3332} -string {(delta_product_reg) is unused and will be removed from module sb_resampler} -new_severity INFO
+# The ViRGE's pipelines pass whole span, pass and command structs from stage
+# to stage, and its divider and multiplier stages share one width. Synthesis
+# drops the fields and the always-zero bits that no later stage reads.
+foreach id {{Synth 8-6014} {Synth 8-3936}} {
+    set_msg_config -id $id -string {rtl/video/virge/} -new_severity INFO
+}
+# After mapping the texture unit's U and V products into DSPs, synthesis
+# drops one bit of their delay line in two stages; the bit-exact texture
+# tests check the result.
+foreach reg {p_u_reg[1][8] p_u_reg[2][8] p_v_reg[1][8] p_v_reg[2][8]} {
+    set_msg_config -id {Synth 8-3332} -string [list "s3d_unit/tex/$reg)"] -new_severity INFO
+}
 # The 486 pin multicycle paths reach every register, the cache data RAMs
 # included, so physical optimization leaves those RAMs' registers alone.
 set_msg_config -id {Physopt 32-558} -string {ram/generate_ram.cached.cache/} -new_severity INFO

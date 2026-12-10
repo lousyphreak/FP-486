@@ -29,7 +29,15 @@
 //   3Ch  interrupt line (read/write), pin INTA.
 // INTA reaches the PIC through PIIX3 PIRQC (60h-63h of 00:01.0, as the
 // i440FX boards route slot 3): nic_irq_route is that register.
-module pci_config (
+//
+// With VIDEO, 00:02.0 is the S3 ViRGE/DX (video_virge), whose configuration
+// space lives in the chip: accesses to it are forwarded on the video_cfg
+// port, held until video_cfg_ack, and the reply waits for it. Its INTA
+// reaches the PIC through PIRQB (61h), as on the i440FX boards' slot 2:
+// video_irq_route.
+module pci_config #(
+    parameter bit VIDEO = 1'b0
+) (
     input  wire         clk, reset,
     input  wire         cyc, stb, we,
     input  wire         addr,
@@ -41,9 +49,17 @@ module pci_config (
     output wire         bm_io_enable, bm_master_enable,
     output wire [15:5]  nic_base,
     output wire         nic_io_enable,
-    output wire [7:0]   nic_irq_route
+    output wire [7:0]   nic_irq_route,
+    output logic        video_cfg_req = 1'b0,
+    output wire         video_cfg_we,
+    output wire [7:2]   video_cfg_reg,
+    output wire [3:0]   video_cfg_sel,
+    output wire [31:0]  video_cfg_wdata,
+    input  wire         video_cfg_ack,
+    input  wire [31:0]  video_cfg_rdata,
+    output wire [7:0]   video_irq_route
 );
-    localparam logic [2:0] HOST = 0, ISA = 1, IDE = 2, NIC = 3, NONE = 4;
+    localparam logic [2:0] HOST = 0, ISA = 1, IDE = 2, NIC = 3, NONE = 4, VGA = 5;
 
     logic config_enable = 1'b0;
     logic [23:2] config_addr = '0;
@@ -57,7 +73,7 @@ module pci_config (
     // write fills the lanes it leaves with that value.
     logic [31:0] scratch [64];
     logic [63:0] written = '0;
-    logic [7:0] pirqc = 8'h80;
+    logic [7:0] pirqc = 8'h80, pirqb = 8'h80;
 
     assign bmiba = bar4;
     assign bm_io_enable = ide_command[0];
@@ -65,6 +81,7 @@ module pci_config (
     assign nic_base = bar0;
     assign nic_io_enable = nic_command[0];
     assign nic_irq_route = pirqc;
+    assign video_irq_route = pirqb;
 
     // Reset values of 40h-7Fh, per function and dword.
     function automatic logic [31:0] scratch_default(input logic [2:0] f, input logic [3:0] r);
@@ -99,7 +116,8 @@ module pci_config (
                         device == 0 && func == 0 ? HOST :
                         device == 1 && func == 0 ? ISA :
                         device == 1 && func == 1 ? IDE :
-                        device == 3 && func == 0 ? NIC : NONE;
+                        device == 3 && func == 0 ? NIC :
+                        VIDEO && device == 2 && func == 0 ? VGA : NONE;
 
     function automatic logic [31:0] header(input logic [2:0] t, input logic [5:0] r);
         case (t)
@@ -135,12 +153,20 @@ module pci_config (
         endcase
     endfunction
 
-    wire in_scratch = register[5:4] == 2'b01;
+    wire in_scratch = register[5:4] == 2'b01 && target != VGA;
     wire [5:0] scratch_index = {target[1:0], register[3:0]};
     wire [31:0] scratch_reset = scratch_default(target, register[3:0]);
     wire [31:0] scratch_word = written[scratch_index] ? scratch[scratch_index] : scratch_reset;
     wire [31:0] current = target == NONE ? '1 : in_scratch ? scratch_word : header(target, register);
     wire scratch_write = cyc && stb && !ack && !reset && addr && we && target != NONE && in_scratch;
+
+    // The forwarded access: the CPU's write data and lanes hold until the
+    // I/O cycle ends, after the reply.
+    wire forward = cyc && stb && !ack && addr && target == VGA;
+    assign video_cfg_we = we;
+    assign video_cfg_reg = register;
+    assign video_cfg_sel = sel;
+    assign video_cfg_wdata = wdata;
 
     always_ff @(posedge clk)
         for (int lane = 0; lane < 4; lane++)
@@ -159,6 +185,16 @@ module pci_config (
             nic_line <= '0;
             written <= '0;
             pirqc <= 8'h80;
+            pirqb <= 8'h80;
+            video_cfg_req <= 1'b0;
+        end else if (video_cfg_req) begin
+            if (video_cfg_ack) begin
+                video_cfg_req <= 1'b0;
+                ack <= 1'b1;
+                rdata <= video_cfg_rdata;
+            end
+        end else if (forward) begin
+            video_cfg_req <= 1'b1;
         end else if (cyc && stb && !ack) begin
             ack <= 1'b1;
             if (!addr) begin
@@ -172,6 +208,8 @@ module pci_config (
                         written[scratch_index] <= 1'b1;
                         if (target == ISA && register[3:0] == 4'h8 && sel[2])
                             pirqc <= wdata[23:16];
+                        if (target == ISA && register[3:0] == 4'h8 && sel[1])
+                            pirqb <= wdata[15:8];
                     end else if (target == IDE) begin
                         if (register == 6'h01 && sel[0])
                             ide_command <= {5'b0, wdata[2], 1'b0, wdata[0]};

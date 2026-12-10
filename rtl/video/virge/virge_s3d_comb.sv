@@ -178,17 +178,17 @@ module virge_s3d_comb (
                     end
                 end
             for (int k = 0; k < 2; k++) begin
-                line_t l;
+                automatic line_t l;
                 l = k[0] == l0[0] ? l0 : l1;
                 if (l[0] == k[0]) begin
-                    logic [15:0] sel;
-                    logic [127:0] bytes;
-                    logic keep;
+                    automatic logic [15:0] sel;
+                    automatic logic [127:0] bytes;
+                    automatic logic keep;
                     keep = acc_used[k] && acc_line[k] == l;
                     sel = keep ? acc_sel[k] : '0;
                     bytes = keep ? acc_data[k] : '0;
                     for (int b = 0; b < 3; b++) begin
-                        logic [4:0] o;
+                        automatic logic [4:0] o;
                         o = {1'b0, in_byte} + 5'(b);
                         if (b < 32'(in_bytes) && (o[4] ? l1 : l0) == l && in_write) begin
                             sel[o[3:0]] = 1'b1;
@@ -205,7 +205,7 @@ module virge_s3d_comb (
         end else if (go && (conflict || (dry && acc_used != 2'b00))) begin
             // One line leaves: the first of two that must (the pixel waits),
             // or what is left once the stream runs dry.
-            logic k;
+            automatic logic k;
             k = !acc_used[0];
             acc_used[k] <= 1'b0;
             if (acc_sel[k] != '0) begin

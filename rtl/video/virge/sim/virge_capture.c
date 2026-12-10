@@ -31,6 +31,10 @@
 //                        pictures from there to to-1 that are a multiple of
 //                        every past it are saved, and the trace closes at
 //                        frame to.
+//   VIRGE_CAPTURE_POWER_ON  when set, the trace starts at the card's first
+//                        bus access after power-on instead, with no
+//                        snapshot writes: the card is in its reset state,
+//                        as the core is after reset (from is ignored).
 //
 // Trace records are 12 bytes, little endian: type (memory, I/O,
 // configuration or MMIO, write or read; or frame), size (1, 2 or 4),
@@ -88,9 +92,18 @@ vcap_close(void)
     vcap_done   = 1;
 }
 
+static void vcap_power_on(void);
+
+// Set while 86Box's automation reads the screen for itself (wait text).
+int virge_capture_paused;
+
 static void
 vcap(int type, int size, uint32_t addr, uint32_t data)
 {
+    if (virge_capture_paused)
+        return;
+    if (!vcap_file)
+        vcap_power_on();
     if (!vcap_file)
         return;
     if (vcap_last.count && vcap_last.type == type && vcap_last.size == size && vcap_last.addr == addr &&
@@ -225,6 +238,31 @@ vcap_snapshot(void)
     vcap_out(0x3ce, svga->gdcaddr);
     vcap_armed      = 1;
     vcap_snap_frame = vcap_frame;
+}
+
+// The power-on start: video memory as it is, and no register writes.
+static void
+vcap_power_on(void)
+{
+    const char *fn;
+
+    if (vcap_armed || vcap_done || !vcap_virge || !getenv("VIRGE_CAPTURE_POWER_ON") || !getenv("VIRGE_CAPTURE"))
+        return;
+    vcap_armed      = 1;
+    vcap_snap_frame = vcap_frame;
+    if ((fn = getenv("VIRGE_CAPTURE_VRAM"))) {
+        FILE *f = fopen(fn, "wb");
+        if (f) {
+            fwrite(vcap_virge->svga.vram, 1, (size_t) vcap_virge->memory_size << 20, f);
+            fclose(f);
+        }
+    }
+    vcap_file = fopen(getenv("VIRGE_CAPTURE"), "wb");
+    if (!vcap_file)
+        return;
+    setvbuf(vcap_file, NULL, _IOFBF, 1 << 22);
+    if ((fn = getenv("VIRGE_CAPTURE_FRAMES")))
+        vcap_frames = fopen(fn, "wb");
 }
 
 // A picture 86Box finished, from video_blit_memtoscreen_monitor().

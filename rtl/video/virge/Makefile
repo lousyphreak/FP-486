@@ -44,14 +44,19 @@ test: $(TB)
 
 # A real S3D program captured on a patched 86Box (sim/virge_capture.py),
 # then replayed into the core with its pictures compared (VIRGE_REPLAY_*
-# variables in the replay test narrow it down).
+# variables in the replay test narrow it down). SCENARIO=bios captures the
+# video BIOS from power-on through its text, VGA and VESA modes instead,
+# with BIOS=s3 or BIOS=diamond.
+SCENARIO ?= game
+BIOS ?= s3
+CAPTURE := $(BUILD)/$(if $(filter bios,$(SCENARIO)),capture-bios-$(BIOS),capture)
 capture:
-	python3 sim/virge_capture.py --build $(BUILD)
+	python3 sim/virge_capture.py --build $(BUILD) --scenario $(SCENARIO) --bios $(BIOS)
 
 replay: $(TB)
-	mkdir -p $(BUILD)/capture/replay
-	VIRGE_BIOS_DIR=bios VIRGE_REPLAY=$(BUILD)/capture $(TB) replay 1 typical
-	python3 sim/virge_replay_pictures.py $(BUILD)/capture
+	mkdir -p $(CAPTURE)/replay
+	VIRGE_BIOS_DIR=bios VIRGE_REPLAY=$(CAPTURE) $(TB) replay 1 typical
+	python3 sim/virge_replay_pictures.py $(CAPTURE)
 
 lint:
 	$(VERILATOR) --lint-only -Wall -Wno-PINCONNECTEMPTY -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM --top-module virge $(RTL)

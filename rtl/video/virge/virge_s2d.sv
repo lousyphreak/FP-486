@@ -166,11 +166,17 @@ module virge_s2d (
     wire signed [12:0] clamped_x = first_scan && (line_dir ? acc_x > end0 : acc_x < end0) ? end0 : acc_x;
     wire signed [12:0] end1_past = line_dir ? end1 + 13'sd1 : end1 - 13'sd1;
     wire signed [12:0] new_x = rows == 12'd1 ? end1_past : next_acc_x;
-    wire signed [12:0] line_span = lnew - lx;
-    wire [12:0] line_n = lnew == lx ? 13'd1 : line_span < 0 ? 13'(-line_span) : 13'(line_span);
+    // The scan line's length and direction are registered with lx and lnew,
+    // so the span's address starts from them.
+    function automatic logic [13:0] line_extent(input logic signed [12:0] from, input logic signed [12:0] to);
+        logic signed [12:0] d;
+        d = to - from;
+        return {to >= from, to == from ? 13'd1 : d < 0 ? 13'(-d) : 13'(d)};
+    endfunction
+    logic [12:0] line_n;
+    logic line_up;
     // A scan line can reach 4096 pixels (X is 12 bits signed); it goes out
     // in spans of at most 2048.
-    wire line_up = lnew >= lx;
     // The scan line after: never the first, so never clamped.
     wire [31:0] line_nx2 = line_nx + regs.ldx;
     wire signed [12:0] nx_acc_x = 13'($signed(line_nx[31:20]));
@@ -309,6 +315,7 @@ module virge_s2d (
             W_LINE_A: begin
                 lx <= clamped_x;
                 lnew <= new_x;
+                {line_up, line_n} <= line_extent(clamped_x, new_x);
                 lskip <= line_dir ? clamped_x > new_x : clamped_x < new_x;
                 lcont <= 1'b0;
                 line_nx <= next_line_x;
@@ -317,12 +324,14 @@ module virge_s2d (
             W_LINE_B:
                 if (!lskip && walk_go && line_chunk) begin
                     lx <= line_up ? lx + 13'sd2048 : lx - 13'sd2048;
+                    {line_up, line_n} <= line_extent(line_up ? lx + 13'sd2048 : lx - 13'sd2048, lnew);
                     lcont <= 1'b1;
                 end else if (lskip || walk_go) begin
                     // On to the next scan line, set up in the same clock.
                     if (!lskip) any_span <= 1'b1;
                     lx <= nx_acc_x;
                     lnew <= nx_new_x;
+                    {line_up, line_n} <= line_extent(nx_acc_x, nx_new_x);
                     lskip <= line_dir ? nx_acc_x > nx_new_x : nx_acc_x < nx_new_x;
                     lcont <= 1'b0;
                     line_nx <= line_nx2;
@@ -574,6 +583,7 @@ module virge_s2d (
     // each row the rest of the current doubleword is dropped down to the ITA
     // boundary (byte, word or doubleword), along with a pixel's bits carried
     // over from an earlier doubleword.
+    logic running;                 // a command is being carried out
     logic img_active;              // the running command takes image data
     logic img_first;               // the next write is the command's first
     logic [31:0] img_word;         // colour: LSB first; mono: MSB first
@@ -856,8 +866,8 @@ module virge_s2d (
             acc_used <= '0;
         end else begin
             if (load_nx) begin
-                logic [12:0] start;
-                span_t h;
+                automatic logic [12:0] start;
+                automatic span_t h;
                 h = flight_head.s;
                 start = h.dir ? 13'd0 : h.bytes - 13'(bpp);
                 nx_s <= h;
@@ -991,17 +1001,17 @@ module virge_s2d (
                 // Each accumulator holds lines of its parity; a pixel
                 // touches one line, or two neighbours.
                 for (int k = 0; k < 2; k++) begin
-                    line_t l;
+                    automatic line_t l;
                     l = k[0] == d_l0[0] ? d_l0 : d_l1;
                     if (l[0] == k[0]) begin
-                        logic [15:0] sel;
-                        logic [127:0] bytes;
-                        logic keep;
+                        automatic logic [15:0] sel;
+                        automatic logic [127:0] bytes;
+                        automatic logic keep;
                         keep = acc_used[k] && acc_line[k] == l;
                         sel = keep ? acc_sel[k] : '0;
                         bytes = keep ? acc_data[k] : '0;
                         for (int b = 0; b < 3; b++) begin
-                            logic [4:0] o;
+                            automatic logic [4:0] o;
                             o = {1'b0, d_dbyte} + 5'(b);
                             if (b < 32'(bpp) && (o[4] ? d_l1 : d_l0) == l && !d_mask) begin
                                 sel[o[3:0]] = 1'b1;
@@ -1017,7 +1027,7 @@ module virge_s2d (
             end else if (flush_room && (conflict || (dry && acc_used != 2'b00))) begin
                 // One line leaves: the first of two that must (stage D
                 // waits), or what is left once the unit runs dry.
-                logic k;
+                automatic logic k;
                 k = !acc_used[0];
                 acc_used[k] <= 1'b0;
                 if (acc_sel[k] != '0) begin
@@ -1047,7 +1057,7 @@ module virge_s2d (
                 img_bits <= 6'd32 - skip_bits;
                 img_word <= ms ? data_mono << skip_bits : data >> skip_bits;
             end else if (issue && need_data) begin
-                logic [5:0] left;
+                automatic logic [5:0] left;
                 if (ms) begin
                     left = img_bits - 6'd1;
                     img_word <= img_word << 1;
@@ -1061,7 +1071,7 @@ module virge_s2d (
                 if (ps.row_end && last_pixel) begin
                     // Drop to the ITA boundary; the next row starts with
                     // what is left, even if it is less than a pixel.
-                    logic [5:0] kept;
+                    automatic logic [5:0] kept;
                     kept = ita == 2'd0 ? {left[5:3], 3'b000} : ita == 2'd1 ? {left[5:4], 4'b0000} :
                            {left[5], 5'b00000};
                     img_bits <= kept;
@@ -1105,7 +1115,7 @@ module virge_s2d (
     // ============================================================= status
     // Busy from launch until every span is drawn and its writes have reached
     // memory.
-    logic running, walked;
+    logic walked;
     wire drained = walked && span_empty && !issuing && quiet && writes_out == '0 &&
                    !walk_push && !push_q;
     wire finish = running && drained && !launch;

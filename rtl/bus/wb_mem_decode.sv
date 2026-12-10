@@ -1,5 +1,9 @@
+// With VIRGE, every address outside RAM goes to the S3 ViRGE (video_virge),
+// which claims its windows wherever software has placed them and answers
+// the rest as unmapped.
 module wb_mem_decode #(
-    parameter bit DDR3_ENABLED = 1'b1
+    parameter bit DDR3_ENABLED = 1'b1,
+    parameter bit VIRGE = 1'b0
 ) (
     input  wire         clk, reset, cyc, stb,
     // The memory map decodes in 64 KB blocks.
@@ -14,7 +18,7 @@ module wb_mem_decode #(
     // The BIOS and VGA BIOS live in DDR3 with the rest of memory.
     wire [31:2] block = {addr, 14'b0};
     wire ram_selected = memory_address(block, DDR3_ENABLED);
-    wire vga_selected = DDR3_ENABLED && (vga_address(block) || vesa_linear_address(block));
+    wire vga_selected = DDR3_ENABLED && (VIRGE ? !ram_selected : vga_address(block) || vesa_linear_address(block));
     assign vga_cyc = cyc && vga_selected;
     assign ram_cyc = cyc && ram_selected;
 

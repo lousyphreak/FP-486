@@ -3646,8 +3646,12 @@ void set_offset(int offset) {
 }
 
 // An enhanced mode: chain 4, GR5 bit 6 and CR3A bit 4, CR67 colour mode.
-void enhanced_mode(int hchars, int lines, int offset, uint8_t cr67) {
+// With gr5_clear, GR5 bit 6 is cleared first, as S3's BIOS leaves it in its
+// 800x600 and wider modes: CR3A bit 4 alone selects the 8-bit pixels (86Box
+// sets GR5 bit 6 when CR3A bit 4 is written).
+void enhanced_mode(int hchars, int lines, int offset, uint8_t cr67, bool gr5_clear = false) {
     load_mode(MODE_13);
+    if (gr5_clear) { outb(0x3ce, 0x05); outb(0x3cf, 0x00); }
     set_timing(hchars, lines, 0x00);
     set_cr(0x14, 0x00);
     set_cr(0x17, 0xe3);
@@ -3942,6 +3946,12 @@ void test_display() {
     enhanced_mode(160, 480, 160, 0x30);
     hw_cursor(640, 480);
     compare_frame("640x480x15", 640, 480, 1, true);
+    enhanced_mode(100, 600, 100, 0x00, true);
+    hw_cursor(800, 600);
+    compare_frame("800x600x8, GR5 bit 6 clear", 800, 600, 1, true);
+    enhanced_mode(200, 600, 200, 0x50, true);
+    hw_cursor(800, 600);
+    compare_frame("800x600x16, GR5 bit 6 clear", 800, 600, 1, true);
     enhanced_mode(80, 480, 240, 0x70);
     hw_cursor(640, 480);
     compare_frame("640x480x24", 640, 480, 1, true);

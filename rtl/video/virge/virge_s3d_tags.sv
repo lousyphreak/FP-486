@@ -63,7 +63,9 @@ module virge_s3d_tags #(
         logic [15:0] seq;
     } entry_t;
     localparam int SETS = 1 << SET_BITS;
-    (* ram_style = "block" *) entry_t tags [SETS];
+    // One word per set, so the entry is one block RAM rather than one per
+    // field.
+    (* ram_style = "block" *) logic [$bits(entry_t)-1:0] tags [SETS];
     logic [SETS-1:0] valid;
     function automatic logic [SET_BITS-1:0] set_of(input line_t l);
         logic [9:0] s;

@@ -123,15 +123,15 @@ module virge_s3d_tex #(
     wire in_zero = $signed(in_w) <= 0;
     always_ff @(posedge clk)
         for (int j = 0; j < DS; j++) begin
-            logic [30:0] r, w, q;
-            logic z;
+            automatic logic [30:0] r, w, q;
+            automatic logic z;
             r = j == 0 ? 31'h8000 : dv_r[j == 0 ? 0 : j - 1];
             w = j == 0 ? in_w[30:0] : dv_w[j == 0 ? 0 : j - 1];
             q = j == 0 ? 31'd0 : dv_q[j == 0 ? 0 : j - 1];
             z = j == 0 ? in_zero : dv_zero[j == 0 ? 0 : j - 1];
             for (int k = 0; k < 2; k++)
                 if (2 * j + k < 31) begin
-                    logic [31:0] r2;
+                    automatic logic [31:0] r2;
                     r2 = {r, 1'b0};
                     if (r2 >= {1'b0, w}) begin
                         r = 31'(r2 - {1'b0, w});
@@ -189,7 +189,7 @@ module virge_s3d_tex #(
     logic [31:0] s_u, s_v;
     wire tctx_t sc = ctx[side2.slot];
     always_ff @(posedge clk) begin
-        logic [63:0] pu, pv;
+        automatic logic [63:0] pu, pv;
         pu = p_u[MS-2];
         pv = p_v[MS-2];
         s_side <= side2;
@@ -213,10 +213,10 @@ module virge_s3d_tex #(
     tq_t l_out;
     wire tctx_t lc = ctx[s_side.slot];
     always_ff @(posedge clk) begin
-        logic [4:0] diff;
-        logic [3:0] lvl;
-        logic [7:0] frac;
-        logic flat, border, sampled;
+        automatic logic [4:0] diff;
+        automatic logic [3:0] lvl;
+        automatic logic [7:0] frac;
+        automatic logic flat, border, sampled;
         flat = lc.filter[2];
         lvl = lc.s;
         frac = 8'd0;
@@ -280,17 +280,17 @@ module virge_s3d_tex #(
     logic [14:0] g1_ui, g1_vi, g1_m;
     logic [3:0] g1_lv;
     logic [1:0] g1_taps;
-    logic [30:0] g1_lbo;
+    logic [21:0] g1_lbo;
     logic g1_fetch;
     pinfo_t g1_i;
     wire tctx_t gc = ctx[th.slot];
     always_ff @(posedge clk) begin
-        logic [3:0] lv;
-        logic [4:0] sh;
-        logic [31:0] us, vs;
-        logic [15:0] m;
-        logic [1:0] taps;
-        logic [31:0] hi, lo;
+        automatic logic [3:0] lv;
+        automatic logic [4:0] sh;
+        automatic logic [31:0] us, vs;
+        automatic logic [15:0] m;
+        automatic logic [1:0] taps;
+        automatic logic [31:0] hi, lo;
         lv = th.lvl - 4'(pg_p);
         sh = 5'd19 - 5'(lv);
         us = $signed(th.u) >>> sh;
@@ -306,7 +306,7 @@ module virge_s3d_tex #(
         g1_m <= m[14:0];
         g1_lv <= lv;
         g1_taps <= taps;
-        g1_lbo <= 31'(32'h55555555 & hi & lo);
+        g1_lbo <= 22'(32'h55555555 & hi & lo);
         g1_fetch <= th.fetch;
         g1_i <= '{hold: th.two && !pg_p, second: th.two && pg_p, last: !th.two || pg_p, bdr: th.bdr,
                   du: taps == 2'd2 ? us[7:0] : 8'd0, dv: taps != 2'd0 ? vs[7:0] : 8'd0, frac: th.frac,
@@ -320,18 +320,18 @@ module virge_s3d_tex #(
 
     // P1: row offset, columns, the level's base.
     logic g2_valid, g2_flat, g2_vwrap, g2_vi0, g2_fetch;
-    logic [26:0] g2_prod;
+    logic [21:0] g2_prod;
     logic [21:0] g2_mrow, g2_pitch, g2_lbase;
     logic [16:0] g2_col0, g2_col1;
     logic [1:0] g2_taps;
     pinfo_t g2_i;
     wire tctx_t g1c = ctx[g1_i.slot];
     always_ff @(posedge clk) begin
-        logic [4:0] rs;
+        automatic logic [4:0] rs;
         rs = 5'(g1_lv) + 5'(g1c.lb);
         g2_valid <= g1_valid && !clear;
         g2_flat <= g1c.filter[2];
-        g2_prod <= 27'(g1_vi) * 27'(g1c.fstride);
+        g2_prod <= 22'(27'(g1_vi) * 27'(g1c.fstride));
         g2_mrow <= 22'({17'd0, g1_vi} << rs);
         g2_pitch <= g1c.filter[2] ? 22'(g1c.fstride) : 22'(32'd1 << rs);
         g2_lbase <= g1c.base + 22'({1'b0, g1_lbo} << g1c.lb);
@@ -350,7 +350,7 @@ module virge_s3d_tex #(
     logic [1:0] g3_taps;
     pinfo_t g3_i;
     always_ff @(posedge clk) begin
-        logic [21:0] row0, row1;
+        automatic logic [21:0] row0, row1;
         row0 = g2_flat ? g2_prod[21:0] : g2_mrow;
         row1 = g2_vwrap ? 22'd0 : row0 + g2_pitch;
         g3_valid <= g2_valid && !clear;
@@ -370,10 +370,10 @@ module virge_s3d_tex #(
     logic g4_valid;
     pass_t g4;
     always_ff @(posedge clk) begin
-        line_t la [2], lb [2];
-        logic used [2], two [2], split [2], bank [2];
-        logic [9:0] sa [2], sb [2];
-        pass_t np;
+        automatic line_t la [2], lb [2];
+        automatic logic used [2], two [2], split [2], bank [2];
+        automatic logic [9:0] sa [2], sb [2];
+        automatic pass_t np;
         for (int r = 0; r < 2; r++) begin
             la[r] = g3_a[2 * r][21:4];
             lb[r] = g3_a[2 * r + 1][21:4];
@@ -393,7 +393,7 @@ module virge_s3d_tex #(
                     np.c[{bank[r], lb[r][0]}] = '{n: 2'd1, l0: lb[r], l1: lb[r], a0: sb[r][9:1], a1: sb[r][9:1]};
             end
         for (int t = 0; t < 4; t++) begin
-            int r, c;
+            automatic int r, c;
             r = t / 2;
             c = t % 2;
             np.tap[t] = '{c: {bank[r], c == 1 ? lb[r][0] : la[r][0]}, step: c == 1 && split[r], off: g3_a[t][3:0]};
@@ -473,9 +473,19 @@ module virge_s3d_tex #(
 
     // Fill runs (a line each) take turns; a bank's even and odd caches
     // missing neighbouring lines in one 2 KiB row read them as one run.
+    // Picked runs wait in a two-entry queue, so the memory request starts
+    // from registers and its acceptance does not reach back into the pick.
+    typedef struct packed {
+        logic bank;
+        line_t line;
+        logic pair;
+    } run_t;
     logic [1:0] rr;
     logic [1:0] pick;
     logic pair;
+    wire run_full, run_empty;
+    run_t run_head;
+    wire pick_go = |run_v && !run_full;
     always_comb begin
         line_t mine, other;
         pick = rr;
@@ -485,18 +495,24 @@ module virge_s3d_tex #(
         other = run_l[pick ^ 2'd1];
         pair = run_v[pick ^ 2'd1] && (other == mine + 1'b1 ? mine[6:0] != 7'h7f : mine == other + 1'b1 && other[6:0] != 7'h7f);
         run_p = '0;
-        if (run_pop) begin
+        if (pick_go) begin
             run_p[pick] = 1'b1;
             if (pair) run_p[pick ^ 2'd1] = 1'b1;
         end
     end
-    assign run_valid = |run_v;
-    assign run_bank = pick[1];
-    assign run_line = pair && run_l[pick ^ 2'd1] < run_l[pick] ? run_l[pick ^ 2'd1] : run_l[pick];
-    assign run_count = pair ? 5'd2 : 5'd1;
+    wire run_t run_in = '{bank: pick[1], pair: pair,
+                          line: pair && run_l[pick ^ 2'd1] < run_l[pick] ? run_l[pick ^ 2'd1] : run_l[pick]};
+    virge_fifo #(.WIDTH($bits(run_t)), .DEPTH(2)) picked (
+        .clk, .reset(clear), .push(pick_go), .push_data(run_in), .full(run_full),
+        .pop(run_pop), .pop_data(run_head), .empty(run_empty), .count()
+    );
+    assign run_valid = !run_empty;
+    assign run_bank = run_head.bank;
+    assign run_line = run_head.line;
+    assign run_count = run_head.pair ? 5'd2 : 5'd1;
     always_ff @(posedge clk)
         if (clear) rr <= '0;
-        else if (run_pop) rr <= pick + 2'd1;
+        else if (pick_go) rr <= pick + 2'd1;
 
     // The caches drop their lines when the unit drains and when another
     // client writes memory.
@@ -691,7 +707,7 @@ module virge_s3d_tex #(
     wire tctx_t f1c = ctx[f_s[1].slot];
     always_ff @(posedge clk)
         for (int t = 0; t < 4; t++) begin
-            yuv_t y;
+            automatic yuv_t y;
             f1_d[t] <= decode(f0_t[t], f0c.fmt);
             f1_y[t] <= yuv_prod(f0_t[t].val, f0_t[t].odd);
             y = f1_y[t];
@@ -705,7 +721,7 @@ module virge_s3d_tex #(
         for (int ch = 0; ch < 4; ch++) begin
             // (Two's complement differences: the results fit, so the low
             // bits are exact.)
-            logic [17:0] e0, e1;
+            automatic logic [17:0] e0, e1;
             e0 = 18'(f2_c[1][ch]) - 18'(f2_c[0][ch]);
             e1 = 18'(f2_c[3][ch]) - 18'(f2_c[2][ch]);
             f3_h0[ch] <= 16'({2'd0, f2_c[0][ch], 8'd0} + 18'(f_s[2].du) * e0);
@@ -715,7 +731,7 @@ module virge_s3d_tex #(
     rgba_t f4_o;
     always_ff @(posedge clk)
         for (int ch = 0; ch < 4; ch++) begin
-            logic [23:0] e, s;
+            automatic logic [23:0] e, s;
             e = 24'(f3_h1[ch]) - 24'(f3_h0[ch]);
             s = {f3_h0[ch], 8'd0} + 24'(f_s[3].dv) * e;
             f4_o[ch] <= s[23:16];
@@ -726,7 +742,7 @@ module virge_s3d_tex #(
         if (f_v[4] && f_s[4].hold) f5_hold <= f4_o;
         for (int ch = 0; ch < 4; ch++) begin
             // (Two's complement: the low bits of the product are exact.)
-            logic [17:0] p;
+            automatic logic [17:0] p;
             p = (18'(f4_o[ch]) - 18'(f5_hold[ch])) * 18'(f_s[4].frac);
             f5_o[ch] <= f_s[4].second ? f5_hold[ch] + p[15:8] : f4_o[ch];
         end
@@ -747,7 +763,7 @@ module virge_s3d_tex #(
         f7_o <= f6_o;
         if (f6c.fmt >= 3'd3 && f6c.fmt <= 3'd5)
             for (int ch = 0; ch < 3; ch++) begin
-                logic [7:0] q;
+                automatic logic [7:0] q;
                 q = div255(f6_p[ch][16] ? 16'(-f6_p[ch]) : f6_p[ch][15:0]);
                 f7_o[ch + 1] <= f6c.c0[ch*8 +: 8] + (f6_p[ch][16] ? -q : q);
             end

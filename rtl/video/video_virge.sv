@@ -1,0 +1,142 @@
+// The S3 ViRGE/DX (rtl/video/virge) as the board's display, in place of
+// vga_display when the build selects it (qmtech_486 VIRGE).
+//
+// The board's buses reach the core's host port, one access at a time, as
+// the 486 issues them:
+//   - I/O: ports 3B0h-3DFh (wb_io_decode);
+//   - memory: every address outside RAM (wb_mem_decode). The core claims
+//     the VGA aperture, the linear window and the MMIO windows as its
+//     registers place them, wherever software moves BAR0; anything it does
+//     not claim reads all ones and drops writes, as an unmapped address;
+//   - configuration: PCI 00:02.0, forwarded by pci_config.
+// Writes are acknowledged once the core has taken them (posted, as on PCI);
+// reads when the core answers.
+//
+// The core's 4 MiB of video memory sit in DDR3 at VRAM_BASE, the board's
+// device memory. Its video BIOS ROM is not connected: the BIOS is loaded
+// from flash to C0000 like the board's other firmware, so the expansion ROM
+// BAR finds no image.
+module video_virge #(
+    parameter int WB_HZ = 100_000_000,
+    parameter bit HDMI_INVERT = 1'b1,
+    parameter logic [27:22] VRAM_BASE = 6'h3e
+) (
+    input  wire clk, clock_ready, ref_clk, cpu_reset,
+    output wire pixel_clk, pixel_reset, opl_clk,
+    // The 48 kHz mix from hdmi_audio, on pixel_clk, for the HDMI audio packets.
+    input  wire audio_clk,
+    input  wire [15:0] audio_samples [1:0],
+    input  wire io_cyc, io_stb, io_we,
+    input  wire [15:2] io_addr,
+    input  wire [3:0] io_sel,
+    input  wire [31:0] io_wdata,
+    output logic io_ack,
+    output wire io_stall,
+    output wire [31:0] io_rdata,
+    input  wire mem_cyc, mem_stb, mem_we,
+    input  wire [31:2] mem_addr,
+    input  wire [3:0] mem_sel,
+    input  wire [31:0] mem_wdata,
+    output wire mem_stall,
+    output logic mem_ack,
+    output wire [31:0] mem_rdata,
+    // A configuration access, held until cfg_ack.
+    input  wire cfg_req, cfg_we,
+    input  wire [7:2] cfg_reg,
+    input  wire [3:0] cfg_sel,
+    input  wire [31:0] cfg_wdata,
+    output logic cfg_ack,
+    output wire [31:0] cfg_rdata,
+    output wire irq,
+    output wire ddr_cyc, ddr_stb, ddr_we,
+    output wire [27:4] ddr_addr,
+    output wire [15:0] ddr_sel,
+    output wire [127:0] ddr_wdata,
+    input  wire ddr_stall, ddr_ack,
+    input  wire [127:0] ddr_rdata,
+    output wire underrun,
+    output wire [2:0] hdmi_p, hdmi_n,
+    output wire hdmi_clk_p, hdmi_clk_n
+);
+    import virge_pkg::*;
+    wire [10:0] cx;
+    wire [9:0] cy;
+    wire [23:0] rgb;
+    video_output #(.HDMI_INVERT(HDMI_INVERT)) output_stage (
+        .clock_ready, .ref_clk, .pixel_clk, .pixel_reset, .opl_clk, .audio_clk, .audio_samples,
+        .rgb, .cx, .cy, .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
+    );
+
+    // ============================================================ host port
+    typedef enum logic [1:0] {IDLE, ISSUE, READ, ACK} state_t;
+    typedef enum logic [1:0] {FROM_IO, FROM_MEMORY, FROM_CONFIG} source_t;
+    state_t state;
+    source_t source;
+    space_t space;
+    logic we;
+    logic [31:2] addr;
+    logic [3:0] sel;
+    logic [31:0] wdata, rdata;
+    wire host_ready, host_rvalid;
+    wire [31:0] host_rdata;
+
+    wire take_config = cfg_req;
+    wire take_io = !take_config && io_cyc && io_stb;
+    wire take_memory = !take_config && !take_io && mem_cyc && mem_stb;
+    assign io_stall = state != IDLE || take_config;
+    assign mem_stall = state != IDLE || take_config || take_io;
+    assign io_rdata = rdata;
+    assign mem_rdata = rdata;
+    assign cfg_rdata = rdata;
+
+    always_ff @(posedge clk) begin
+        io_ack <= 1'b0;
+        mem_ack <= 1'b0;
+        cfg_ack <= 1'b0;
+        if (cpu_reset) begin
+            state <= IDLE;
+        end else case (state)
+            IDLE: begin
+                if (take_config) begin
+                    source <= FROM_CONFIG;
+                    space <= SPACE_CONFIG;
+                    {we, addr, sel, wdata} <= {cfg_we, 24'h0, cfg_reg, cfg_sel, cfg_wdata};
+                end else if (take_io) begin
+                    source <= FROM_IO;
+                    space <= SPACE_IO;
+                    {we, addr, sel, wdata} <= {io_we, 16'h0, io_addr, io_sel, io_wdata};
+                end else begin
+                    source <= FROM_MEMORY;
+                    space <= SPACE_MEMORY;
+                    {we, addr, sel, wdata} <= {mem_we, mem_addr, mem_sel, mem_wdata};
+                end
+                if (take_config || take_io || take_memory) state <= ISSUE;
+            end
+            ISSUE: if (host_ready) state <= we ? ACK : READ;
+            READ: if (host_rvalid) begin
+                rdata <= host_rdata;
+                state <= ACK;
+            end
+            default: begin
+                io_ack <= source == FROM_IO;
+                mem_ack <= source == FROM_MEMORY;
+                cfg_ack <= source == FROM_CONFIG;
+                state <= IDLE;
+            end
+        endcase
+    end
+
+    // ================================================================= core
+    virge_pkg::line_t line;
+    assign ddr_addr = {VRAM_BASE, line};
+    virge #(.CLK_HZ(WB_HZ)) core (
+        .clk, .reset(cpu_reset),
+        .host_valid(state == ISSUE), .host_ready, .host_space(space), .host_we(we), .host_addr(addr),
+        .host_sel(sel), .host_wdata(wdata), .host_rvalid, .host_rdata, .host_hit(),
+        .rom_read(), .rom_addr(), .rom_data(32'hffff_ffff),
+        .mem_cyc(ddr_cyc), .mem_stb(ddr_stb), .mem_we(ddr_we), .mem_addr(line), .mem_sel(ddr_sel),
+        .mem_wdata(ddr_wdata), .mem_stall(ddr_stall), .mem_ack(ddr_ack), .mem_rdata(ddr_rdata),
+        .irq, .config_out(),
+        .pixel_clk, .pixel_reset, .cx, .cy, .rgb, .underrun
+    );
+endmodule

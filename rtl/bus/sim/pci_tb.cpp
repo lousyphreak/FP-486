@@ -7,7 +7,9 @@
 // interrupt line. Ports in the 16-byte block BAR4 names must reach the bus
 // master while command bit 0 is set, ahead of the PCI ports and everything
 // else; with the bit clear or BAR4 zero they must not. The same holds for
-// the NIC's 32-byte block at BAR0, below the bus master's.
+// the NIC's 32-byte block at BAR0, below the bus master's. Accesses to the
+// ViRGE (00:02.0) go to the testbench's stand-in for its configuration
+// space, whose replies come late; PIRQB (61h) must reach video_irq_route.
 #include "Vpci_tb.h"
 #include <cinttypes>
 #include <cstdint>
@@ -24,7 +26,7 @@ static unsigned rnd(unsigned n) { return rng() % n; }
 static bool chance(int percent) { return (int)rnd(100) < percent; }
 
 // The model.
-enum { HOST, ISA, IDE, NIC, NONE };
+enum { HOST, ISA, IDE, NIC, NONE, VGA };
 static bool enable;
 static uint32_t caddr;  // bits 23:2 of the address register, in place
 static uint8_t ide_command;
@@ -32,6 +34,7 @@ static uint16_t bar;    // bits 15:4, in place
 static uint8_t nic_command, nic_line;
 static uint16_t nic_bar;  // bits 15:5, in place
 static uint32_t scratch[4][16];
+static uint32_t video_space[64];
 
 static uint32_t scratch_default(int f, int r) {
     if (f == HOST) return r == 5 ? 0x01000000 : r == 8 || r == 9 ? 0x02020202 : 0;
@@ -49,6 +52,7 @@ static void model_reset() {
     nic_bar = 0;
     for (int f = 0; f < 4; f++)
         for (int r = 0; r < 16; r++) scratch[f][r] = scratch_default(f, r);
+    for (int r = 0; r < 64; r++) video_space[r] = 0x53330000u | r;
 }
 
 static int target() {
@@ -58,6 +62,7 @@ static int target() {
     if (dev == 1 && fn == 0) return ISA;
     if (dev == 1 && fn == 1) return IDE;
     if (dev == 3 && fn == 0) return NIC;
+    if (dev == 2 && fn == 0) return VGA;
     return NONE;
 }
 
@@ -65,6 +70,7 @@ static uint32_t config_read() {
     int f = target();
     unsigned r = caddr >> 2 & 63;
     if (f == NONE) return ~0u;
+    if (f == VGA) return video_space[r];
     if (r >= 0x10 && r < 0x20) return scratch[f][r & 15];
     static const uint32_t host[] = {0x12378086, 0x02800006, 0x06000002, 0};
     static const uint32_t isa[] = {0x70008086, 0x02800007, 0x06010000, 0x00800000};
@@ -89,7 +95,13 @@ static void config_write(unsigned sel, uint32_t value) {
     int f = target();
     unsigned r = caddr >> 2 & 63;
     if (f == NONE) return;
-    if (r >= 0x10 && r < 0x20) {
+    if (f == VGA) {
+        for (int lane = 0; lane < 4; lane++)
+            if (sel >> lane & 1) {
+                video_space[r] &= ~(0xffu << 8 * lane);
+                video_space[r] |= value & 0xffu << 8 * lane;
+            }
+    } else if (r >= 0x10 && r < 0x20) {
         for (int lane = 0; lane < 4; lane++)
             if (sel >> lane & 1) {
                 scratch[f][r & 15] &= ~(0xffu << 8 * lane);
@@ -189,7 +201,7 @@ static void access(uint16_t port, unsigned sel, bool we, uint32_t value) {
           "outputs: BMIBA %03x io %d master %d, model %03x %d %d", t.bmiba, t.bm_io_enable, t.bm_master_enable,
           bar >> 4, ide_command & 1, ide_command >> 2 & 1);
     CHECK(t.nic_base == nic_bar >> 5 && t.nic_io_enable == (nic_command & 1) &&
-          t.nic_irq_route == (scratch[ISA][8] >> 16 & 0xff),
+          t.nic_irq_route == (scratch[ISA][8] >> 16 & 0xff) && t.video_irq_route == (scratch[ISA][8] >> 8 & 0xff),
           "NIC outputs: base %03x io %d route %02x, model %03x %d %02x", t.nic_base, t.nic_io_enable,
           t.nic_irq_route, nic_bar >> 5, nic_command & 1, scratch[ISA][8] >> 16 & 0xff);
 }
@@ -201,7 +213,7 @@ static unsigned random_lanes() {
 
 static uint32_t random_address() {
     uint32_t bus = chance(90) ? 0 : rnd(256);
-    uint32_t dev = chance(80) ? (chance(75) ? rnd(2) : 3) : rnd(32);
+    uint32_t dev = chance(80) ? (chance(70) ? rnd(2) : 2 + rnd(2)) : rnd(32);
     uint32_t fn = chance(80) ? rnd(2) : rnd(8);
     uint32_t reg = chance(30) ? rnd(4) : chance(30) ? 8 : chance(60) ? 0x10 + rnd(16) : rnd(64);
     return (chance(90) ? 0x80000000u : 0) | (uint32_t)rnd(128) << 24 * chance(10) | bus << 16 | dev << 11 | fn << 8 |
@@ -221,12 +233,14 @@ int main(int argc, char **argv) {
     long steps = argc > 2 ? std::atol(argv[2]) : 200000;
     rng.seed(seed);
     do_reset();
-    // Directed: the IDs of the four functions, then BAR4 and the block,
+    // Directed: the IDs of the four functions and the ViRGE, then BAR4 and the block,
     // then BAR0 and the NIC's.
     for (int f = 0; f < 4; f++) {
         access(0xcf8, 0xf, true, 0x80000000u | (f == 3 ? 3u << 11 : f ? 1u << 11 | (f - 1u) << 8 : 0));
         access(0xcfc, 0xf, false, 0);
     }
+    access(0xcf8, 0xf, true, 0x80001000);
+    access(0xcfc, 0xf, false, 0);
     access(0xcf8, 0xf, true, 0x80000920);
     access(0xcfc, 0xf, true, 0xc001);
     access(0xcf8, 0xf, true, 0x80000904);
