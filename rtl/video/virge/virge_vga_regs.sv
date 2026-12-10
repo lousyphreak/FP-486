@@ -33,6 +33,7 @@ module virge_vga_regs #(
     input  wire [31:0] latches,
     output virge_pkg::vga_aperture_t aperture,
     output virge_pkg::vga_state_t state,
+    input  wire double_clock,           // a 15/16 bpp display
     output logic vsync_event,
     output logic vga_irq,
     // DAC lookup for the display, in its clock domain.
@@ -83,10 +84,13 @@ module virge_vga_regs #(
     // passes when the sum reaches CLK_HZ times the denominator.
     //   fixed:  f = 25.175 or 28.322 MHz
     //   PLL:    f = 14.31818 MHz * (M + 2) / ((N + 2) * 2^R)   (databook 9-1)
+    // At 15 and 16 bpp a character is 8 bytes, 4 pixels of one dot clock each:
+    // S3's BIOS and drivers program twice the horizontal counts at the same
+    // dot clock, so the characters pass twice as fast.
     // The products change only with the registers, so they are computed in
     // three registered steps, one multiply each.
     localparam longint FREF = 14_318_180;
-    logic [39:0] dot_numerator;
+    logic [39:0] dot_numerator, char_numerator;
     logic [47:0] char_denominator;
     logic [7:0] pll_m;
     logic [5:0] dots_per_char;
@@ -106,6 +110,7 @@ module virge_vga_regs #(
         dot_numerator <= pll_clock ? 40'(FREF) * 40'(pll_m) : high_clock ? 40'd28_322_000 : 40'd25_175_000;
 
         char_denominator <= 48'(CLK_HZ) * 48'(char_divider);
+        char_numerator <= double_clock ? dot_numerator << 1 : dot_numerator;
     end
 
     logic [47:0] dot_phase;
@@ -117,7 +122,7 @@ module virge_vga_regs #(
     wire video_enabled = subsystem_enable && palette_source && !sequencer[1][5] && &sequencer[0][1:0];
     wire display_disabled = hchar > hdisplay || vline > vdisplay;
     wire [19:0] start_address = {cfg.display_start_high, crtc[5'h0c], crtc[5'h0d]};
-    wire char_tick = dot_phase + 48'(dot_numerator) >= char_denominator;
+    wire char_tick = dot_phase + 48'(char_numerator) >= char_denominator;
     wire retrace_begins = char_tick && hchar + 1'b1 >= htotal && new_vline == vretrace_start;
     always_ff @(posedge clk) begin
         vsync_event <= 1'b0;
@@ -128,7 +133,7 @@ module virge_vga_regs #(
             v_retrace <= 1'b0;
             active_origin <= '0;
         end else if (char_tick) begin
-            dot_phase <= dot_phase + 48'(dot_numerator) - char_denominator;
+            dot_phase <= dot_phase + 48'(char_numerator) - char_denominator;
             if (hchar + 1'b1 >= htotal) begin
                 hchar <= '0;
                 vline <= new_vline;
@@ -142,7 +147,7 @@ module virge_vga_regs #(
             end else
                 hchar <= hchar + 1'b1;
         end else
-            dot_phase <= dot_phase + 48'(dot_numerator);
+            dot_phase <= dot_phase + 48'(char_numerator);
     end
 
     // Vertical retrace interrupt: CR11 bit 4 clear holds it cleared, bit 5

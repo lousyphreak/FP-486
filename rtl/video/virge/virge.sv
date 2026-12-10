@@ -331,10 +331,10 @@ module virge #(
     wire [7:0] dac_index;
     wire [17:0] dac_color;
     vga_state_t vga_state;
-    wire vsync_event, vga_irq;
+    wire vsync_event, vga_irq, double_clock;
     virge_vga_regs #(.CLK_HZ(CLK_HZ)) vga_regs (
         .clk, .reset, .cfg, .io_write, .io_read, .io_port, .io_wdata,
-        .io_hit(vga_io_hit), .io_rdata(vga_io_rdata), .latches, .aperture, .state(vga_state),
+        .io_hit(vga_io_hit), .io_rdata(vga_io_rdata), .latches, .aperture, .state(vga_state), .double_clock,
         .vsync_event, .vga_irq, .pixel_clk, .pixel_index(dac_index), .pixel_color(dac_color)
     );
 
@@ -458,7 +458,8 @@ module virge #(
         .req_valid(miu_req_valid[CLIENT_STREAM]), .req_ready(miu_req_ready[CLIENT_STREAM]),
         .req(miu_req[CLIENT_STREAM]), .rsp_valid(miu_rsp_valid[CLIENT_STREAM]), .rsp_data(miu_rsp_data),
         .urgent(stream_urgent),
-        .pixel_clk, .pixel_reset, .cx, .cy, .pixel_index(dac_index), .pixel_color(dac_color), .rgb, .underrun
+        .pixel_clk, .pixel_reset, .cx, .cy, .pixel_index(dac_index), .pixel_color(dac_color), .rgb, .underrun,
+        .double_clock
     );
 
     virge_miu #(.OUTSTANDING(OUTSTANDING)) miu (

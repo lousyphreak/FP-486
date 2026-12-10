@@ -66,7 +66,9 @@ module virge_display #(
     output wire [7:0] pixel_index,
     input  wire [17:0] pixel_color,
     output wire [23:0] rgb,
-    output wire underrun
+    output wire underrun,
+    // A 15 or 16 bpp picture, for the CRTC timing.
+    output wire double_clock
 );
     import virge_pkg::*;
     localparam int VIEW_HEIGHT = 720, HDMI_WIDTH = 1280, HDMI_LINE = 1650;
@@ -83,6 +85,7 @@ module virge_display #(
 
     // ============================================== configuration (clk)
     display_config_t current;
+    assign double_clock = current.format == FMT_P15 || current.format == FMT_P16;
     always_ff @(posedge clk) begin
         automatic display_config_t d;
         automatic logic [7:0] seq1, gr5, gr6, ar10, cr9, cr17;
@@ -141,7 +144,7 @@ module virge_display #(
         d.reset_split_pan = ar10[5];
         d.select_palette_high = ar10[7];
         d.columns = chars;
-        // The enhanced 15/16 bpp modes take two dot clocks per pixel on the
+        // A character is 4 pixels in the enhanced 15/16 bpp modes of the
         // ViRGE and DX; CR43 bit 7 doubles the horizontal counter.
         case (d.format)
             FMT_TEXT: d.width = 12'({chars, 3'b000}) + (seq1[0] ? 12'd0 : 12'(chars));

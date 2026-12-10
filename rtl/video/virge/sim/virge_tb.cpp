@@ -1228,6 +1228,50 @@ void test_status() {
     CHECK(!(inb_core(0x3c2) & 0x80), "3C2 bit 7 after clearing");
     mem_write(s, 4, 0x7f, false);
 
+    // The CRTC's speed: the short frame has 18 lines of 5 characters of 8
+    // dots at 25.175 MHz, 2860 clocks at 100 MHz. At 15 and 16 bpp, as at
+    // S3's BIOS modes, a character takes 4 dots.
+    auto frame_clocks = [&] {
+        auto vsync = [&] {
+            mem_write(s, 4, 0x01, false);
+            for (int n = 0; n < 2000 && !(status() & 1); n++) {}
+            return tb->cycle;
+        };
+        auto begin = vsync();
+        for (int i = 0; i < 20; i++) vsync();
+        return double(tb->cycle - begin) / 20;
+    };
+    auto expect_frame = [&](double want, const char *what) {
+        double clocks = frame_clocks();
+        CHECK(std::fabs(clocks - want) < want * 0.02, "%s: a frame of %.0f clocks, expected %.0f", what, clocks, want);
+    };
+    set_misc(0x23);
+    outb(0x3c4, 0x01); outb(0x3c5, 0x01);
+    crtc_retrace(true);
+    const double frame = 18 * 5 * 8 / 25.175e6 * 100e6;
+    expect_frame(frame, "VGA");
+    outb(0x3ce, 0x06); outb(0x3cf, 0x05);            // graphics
+    set_cr(0x3a, 0x10);                              // enhanced
+    expect_frame(frame, "8 bpp");
+    for (int v : {0x30, 0x50}) {
+        set_cr(0x67, v);
+        expect_frame(frame / 2, v == 0x30 ? "15 bpp" : "16 bpp");
+    }
+    set_cr(0x67, 0x70);
+    expect_frame(frame, "24 bpp");
+    set_cr(0x67, 0xd0);
+    expect_frame(frame, "32 bpp");
+    for (int format : {0, 3, 5, 6, 7}) {             // the primary stream
+        mem_write(mmio_addr(0x8180), 4, uint32_t(format) << 24, false);
+        set_cr(0x67, 0x0c);
+        expect_frame(format == 3 || format == 5 ? frame / 2 : frame, "primary stream");
+    }
+    set_cr(0x67, 0x00);
+    set_cr(0x3a, 0x00);
+    outb(0x3ce, 0x06); outb(0x3cf, 0x00);
+    crtc_retrace(false);
+    mem_write(s, 4, 0x7f, false);
+
     // MM850C: bits 4 and 1-0 kept, 9-6 the free command slots.
     for (int i = 0; i < 16; i++) {
         uint32_t v = rng() & ~0x20u;

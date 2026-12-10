@@ -501,6 +501,8 @@ MUTATIONS = [
      "dac_entry <= dac[dac_addr];"),
     ("3DAh read keeps the flip-flop", "virge_vga_regs.sv", "if (port == 10'h3DA)\n                    attr_data <= 1'b0;",
      "if (1'b0)\n                    attr_data <= 1'b0;"),
+    ("15/16 bpp at half the refresh rate", "virge_vga_regs.sv", "double_clock ? dot_numerator << 1 : dot_numerator;",
+     "dot_numerator;"),
     ("retrace interrupt ignores CR11 bit 5", "virge_vga_regs.sv", "irq_pending && !crtc[5'h11][5];", "irq_pending;"),
     ("3C3h ignored", "virge_vga_regs.sv", "assign aperture.ram_enable = misc[1] && subsystem_enable;",
      "assign aperture.ram_enable = misc[1];"),
