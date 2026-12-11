@@ -28,6 +28,10 @@ const char *slot_name(int slot, const struct slot *s);
 enum { KIND_OTHER, KIND_FLOPPY, KIND_HDD, KIND_CD };
 int image_kind(const char *name, u32 bytes);
 const char *extension(const char *path);
+/* Whether no drive holds a file on the card; says which does. */
+int not_mounted(const char *path);
+/* A directory and a name as one path. */
+void join_path(char *out, size_t size, const char *dir, const char *name);
 /* FP486.CFG's BOOT= as a boot code (BOOT_HDD, BOOT_FDD, BOOT_CD). */
 int boot_first(void);
 
@@ -67,6 +71,8 @@ int wlan_query(struct wlan_info *w, u32 ticks);
 /* Networks in range, strongest first: the count, or -1. */
 int wlan_scan(struct wlan_network *networks, int max);
 const char *wlan_state_name(unsigned state);
+/* The network card's I/O base (0: none) and IRQ. */
+unsigned wlan_nic(unsigned *irq);
 
 int cmd_dir(int argc, char **argv);
 int cmd_fdd(int argc, char **argv);
@@ -79,6 +85,7 @@ int cmd_ren(int argc, char **argv);
 int cmd_md(int argc, char **argv);
 int cmd_put(int argc, char **argv);
 int cmd_get(int argc, char **argv);
+int cmd_fetch(int argc, char **argv);
 int cmd_cfg(int argc, char **argv);
 int cmd_sb(int argc, char **argv);
 int cmd_synth(int argc, char **argv);

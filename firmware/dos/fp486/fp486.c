@@ -12,6 +12,7 @@
  *   FP486 NEW path size        a new image (not formatted)
  *   FP486 PUT dosfile [cardpath]                copy to the card
  *   FP486 GET cardpath [dosfile]                copy from the card
+ *   FP486 FETCH name [cardpath] [/NET | /USB]   a file from the PC (tools/sdput.py)
  *   FP486 DEL / REN / MD       files on the card
  *   FP486 CFG [KEY=value]      show or change FP486.CFG
  *   FP486 SB [/T:n] [/I:n] [/D:n] [/H:n]        Sound Blaster type and resources
@@ -51,6 +52,8 @@ static const struct command {
     { "NEW", cmd_new, "NEW path size              a new image: 720K, 1.44M, 2.88M or e.g. 500M, 2G" },
     { "PUT", cmd_put, "PUT dosfile [cardpath]     copy a file to the card (contiguous)" },
     { "GET", cmd_get, "GET cardpath [dosfile]     copy a file from the card" },
+    { "FETCH", cmd_fetch, "FETCH name [cardpath] [/NET|/USB] [/Y] [/M] [/V]  a file from sdput.py on the PC\n"
+                          "                           (/Y: replace, /M: mount, /V: verify)" },
     { "DEL", cmd_del, "DEL path                   delete a file or empty directory on the card" },
     { "REN", cmd_ren, "REN path newpath           rename or move on the card (FP486.CFG follows)" },
     { "MD", cmd_md, "MD dir                     make a directory on the card" },

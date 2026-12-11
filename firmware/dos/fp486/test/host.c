@@ -7,10 +7,22 @@
  * configuration register keeps its value in the state file too, as does the
  * WLAN the Pico (modelled at 55Dh/55Eh) has joined. Configuration space
  * shows the RTL8029 at 00:03.0.
+ *
+ * For FETCH, COM1 is the terminal FP486_COM1 names, and the RTL8029's wire
+ * the packet socket FP486_NET names, a message a frame (see fetch_test.py).
+ * With FP486_NIC_OWNED a driver had the card running before; the model
+ * then checks that it is left so.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <termios.h>
+#include <unistd.h>
 
 #include "../hw.h"
 
@@ -171,9 +183,14 @@ void out32(unsigned port, unsigned value)
     }
 }
 
+static void nic_block(void *data, unsigned count, int in);
+
 void in_block(unsigned port, void *data, unsigned count)
 {
-    (void)port;
+    if (port != SD_DATA) {
+        nic_block(data, count, 1);
+        return;
+    }
     if (command != SD_READ_CARD || count * 4 > pending - pointer) {
         fprintf(stderr, "host: bad data read\n");
         exit(98);
@@ -186,7 +203,10 @@ void in_block(unsigned port, void *data, unsigned count)
 
 void out_block(unsigned port, const void *data, unsigned count)
 {
-    (void)port;
+    if (port != SD_DATA) {
+        nic_block((void *)data, count, 0);
+        return;
+    }
     if (command != SD_WRITE_CARD || count * 4 > pending - pointer) {
         fprintf(stderr, "host: bad data write\n");
         exit(98);
@@ -269,9 +289,246 @@ static void wlan_run(void)
     wlan_reply[3] = (u8)(n >> 8);
 }
 
+/* COM1: enough of a 16550 for polled bytes, with port 520h's fast rate. */
+static int com = -1;
+static u8 com_in[4096], com_out[1024], com_lcr, com_ier, com_mcr, com_rate, com_divisor[2];
+static unsigned com_at, com_count, com_sent;
+
+static void com_flush(void)
+{
+    unsigned n = 0;
+    while (n < com_sent) {
+        ssize_t r = write(com, com_out + n, com_sent - n);
+        if (r < 0)
+            break;
+        n += (unsigned)r;
+    }
+    com_sent = 0;
+}
+
+static unsigned com_read(unsigned port)
+{
+    struct pollfd p = { com, POLLIN, 0 };
+    ssize_t n;
+    switch (port) {
+    case 0x3f8:
+        if (com_lcr & 0x80)
+            return com_divisor[0];
+        return com_at < com_count ? com_in[com_at++] : 0;
+    case 0x3f9: return com_lcr & 0x80 ? com_divisor[1] : com_ier;
+    case 0x3fb: return com_lcr;
+    case 0x3fc: return com_mcr;
+    case 0x3fd:
+        com_flush();
+        if (com_at == com_count && poll(&p, 1, 0) == 1) {
+            n = read(com, com_in, sizeof(com_in));
+            com_at = 0;
+            com_count = n > 0 ? (unsigned)n : 0;
+        }
+        return 0x60 | (com_at < com_count);
+    case 0x520: return com_rate;
+    }
+    return 0;
+}
+
+static void com_write(unsigned port, unsigned value)
+{
+    switch (port) {
+    case 0x3f8:
+        if (com_lcr & 0x80) {
+            com_divisor[0] = (u8)value;
+            com_rate = 0;
+        } else if (com_sent < sizeof(com_out))
+            com_out[com_sent++] = (u8)value;
+        break;
+    case 0x3f9:
+        if (com_lcr & 0x80) {
+            com_divisor[1] = (u8)value;
+            com_rate = 0;
+        } else
+            com_ier = (u8)value;
+        break;
+    case 0x3fb: com_lcr = (u8)value; break;
+    case 0x3fc: com_mcr = (u8)value; break;
+    case 0x520: com_rate = value & 3; break;
+    }
+}
+
+/* The RTL8029 at C100h: its 8390, buffer RAM and PROM, as
+   rtl/io/rtl8029.sv; no interrupts, and frames for anyone. */
+enum { NIC = 0xc100 };
+static int net = -1, nic_owned;
+static struct nic {
+    u8 cr, reg[16], par[6], mar[8], curr, isr, ram[0x8000];
+    u16 rsar, rbcr;
+} nic, nic_before;
+static const u8 nic_mac[6] = { 0x28, 0xcd, 0xc1, 0x00, 0x11, 0x22 };
+
+static void nic_receive(void)
+{
+    u8 frame[1600] = { 0 }, head[4];
+    u8 start = nic.reg[1], stop = nic.reg[2], page;
+    ssize_t n;
+    unsigned total, i;
+    if ((nic.cr & 3) != 2 || start < 0x40 || stop > 0xc0 || start >= stop)
+        return;
+    for (;;) {
+        int space = nic.reg[3] - nic.curr;
+        if (space <= 0)
+            space += stop - start;
+        if (space < 13 || (n = recv(net, frame, 1514, MSG_DONTWAIT)) <= 0)
+            return;
+        total = (n < 60 ? 60 : (unsigned)n) + 4;
+        page = (u8)(nic.curr + (total + 259) / 256);
+        if (page >= stop)
+            page = (u8)(page - stop + start);
+        head[0] = 1;
+        head[1] = page;
+        head[2] = (u8)total;
+        head[3] = (u8)(total >> 8);
+        for (i = 0; i < total; i++) {
+            unsigned at = nic.curr * 256 + i;
+            if (at >= stop * 256u)
+                at -= (stop - start) * 256u;
+            nic.ram[at - 0x4000] = i < 4 ? head[i] : frame[i - 4];
+        }
+        nic.curr = page;
+        nic.isr |= 1;
+    }
+}
+
+static u8 *nic_data(void)
+{
+    static u8 other;
+    u16 at = nic.rsar++;
+    if (nic.rsar == nic.reg[2] * 256)
+        nic.rsar = (u16)(nic.reg[1] * 256);
+    other = at < 12 ? nic_mac[at / 2] : 0xff;
+    return at >= 0x4000 && at < 0xc000 ? &nic.ram[at - 0x4000] : &other;
+}
+
+static void nic_block(void *data, unsigned count, int in)
+{
+    u8 *p = data;
+    if (count * 4 != nic.rbcr) {
+        fprintf(stderr, "host: %u bytes of a remote DMA of %u\n", count * 4, nic.rbcr);
+        exit(95);
+    }
+    for (count *= 4; count; count--, p++)
+        if (in)
+            *p = *nic_data();
+        else
+            *nic_data() = *p;
+}
+
+static unsigned nic_read(unsigned r)
+{
+    nic_receive();
+    if (r == 0)
+        return nic.cr;
+    if (r > 15)
+        return 0;
+    switch (nic.cr >> 6) {
+    case 0: return r == 3 ? nic.reg[3] : r == 7 ? nic.isr : 0;
+    case 1: return r < 7 ? nic.par[r - 1] : r == 7 ? nic.curr : nic.mar[r - 8];
+    case 2: return nic.reg[r];
+    }
+    return 0;
+}
+
+static void nic_write(unsigned r, unsigned value)
+{
+    u8 v = (u8)value;
+    if (r == 0) {
+        nic.cr = v & ~4;
+        if (v & 4) {
+            unsigned n = nic.reg[5] | nic.reg[6] << 8;
+            if ((nic.cr & 3) != 2 || n < 60 || n > 1514) {
+                fprintf(stderr, "host: bad transmit of %u bytes\n", n);
+                exit(97);
+            }
+            send(net, nic.ram + nic.reg[4] * 256 - 0x4000, n, MSG_NOSIGNAL);
+            nic.isr |= 2;
+        }
+        if ((v & 0x38) == 8 || (v & 0x38) == 0x10)
+            nic.rbcr = (u16)(nic.reg[10] | nic.reg[11] << 8);
+    } else if (nic.cr >> 6 == 1) {
+        if (r < 7)
+            nic.par[r - 1] = v;
+        else if (r == 7)
+            nic.curr = v;
+        else
+            nic.mar[r - 8] = v;
+    } else if (nic.cr >> 6 == 0) {
+        if (r == 7)
+            nic.isr &= ~v;
+        else if (r < 16)
+            nic.reg[r] = v;
+        if (r == 8 || r == 9)
+            nic.rsar = (u16)(nic.reg[8] | nic.reg[9] << 8);
+    }
+}
+
+static void nic_check(void)
+{
+    static const u8 kept[] = { 1, 2, 4, 12, 13, 14, 15 };
+    unsigned i, bad = 0;
+    if (!nic_owned)
+        return;
+    for (i = 0; i < sizeof(kept); i++)
+        bad |= nic.reg[kept[i]] != nic_before.reg[kept[i]];
+    if (bad || nic.cr != nic_before.cr || nic.curr != nic_before.curr || memcmp(nic.par, nic_before.par, 6) ||
+        memcmp(nic.mar, nic_before.mar, 8) || nic.reg[3] != nic_before.reg[3])
+        printf("host: the network card was not left as it was\n");
+}
+
+static void links_init(void)
+{
+    static int done;
+    const char *path;
+    if (done)
+        return;
+    done = 1;
+    path = getenv("FP486_COM1");
+    if (path && (com = open(path, O_RDWR | O_NOCTTY)) >= 0) {
+        struct termios t;
+        tcgetattr(com, &t);
+        cfmakeraw(&t);
+        tcsetattr(com, TCSANOW, &t);
+    }
+    path = getenv("FP486_NET");
+    if (path) {
+        struct sockaddr_un a = { .sun_family = AF_UNIX };
+        snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+        net = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+        if (connect(net, (struct sockaddr *)&a, sizeof(a))) {
+            perror("host: FP486_NET");
+            exit(96);
+        }
+        nic.cr = 0x21;
+        nic_owned = getenv("FP486_NIC_OWNED") != NULL;
+        if (nic_owned) {
+            static const u8 regs[16] = { 0, 0x4c, 0x80, 0x5f, 0x40, 60, 0, 0, 0, 0, 0, 0, 0x0c, 0, 0x49, 0x0b };
+            memcpy(nic.reg, regs, 16);
+            memcpy(nic.par, nic_mac, 6);
+            memset(nic.mar, 0xa5, 8);
+            nic.curr = 0x60;
+            nic.cr = 0x22;
+            nic_before = nic;
+            atexit(nic_check);
+        }
+    }
+}
+
+
 unsigned inp(unsigned port)
 {
     host_init();
+    links_init();
+    if (com >= 0 && ((port >= 0x3f8 && port < 0x400) || port == 0x520))
+        return com_read(port);
+    if (net >= 0 && port >= NIC && port < NIC + 32)
+        return nic_read(port - NIC);
     if (port == PICO_STATUS)
         return 0x11;
     if (port == WLAN_CONTROL)
@@ -288,6 +545,11 @@ unsigned inp(unsigned port)
 void outp(unsigned port, unsigned value)
 {
     host_init();
+    links_init();
+    if (com >= 0 && ((port >= 0x3f8 && port < 0x400) || port == 0x520))
+        com_write(port, value);
+    if (net >= 0 && port >= NIC && port < NIC + 32)
+        nic_write(port - NIC, value);
     if (port == WLAN_DATA && wlan_count < sizeof(wlan_command))
         wlan_command[wlan_count++] = (u8)value;
     if (port == WLAN_CONTROL && value & 1)
@@ -318,6 +580,11 @@ void outpw(unsigned port, unsigned value)
 unsigned host_ticks(void)
 {
     static unsigned ticks;
+    if (getenv("FP486_COM1") || getenv("FP486_NET")) {
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        return (unsigned)(t.tv_sec * 182 / 10 + t.tv_nsec / 54925000);
+    }
     return ticks += 5;
 }
 

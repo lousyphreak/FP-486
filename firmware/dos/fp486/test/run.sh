@@ -9,7 +9,7 @@ work=$2
 rm -rf "$work" && mkdir -p "$work"
 work=$(cd "$work" && pwd)
 cc -std=c99 -D_DEFAULT_SOURCE -DFP486_HOST -O1 -g -Wall -Wno-format-truncation -I"$src" -I"$fatfs" \
-    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/video.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c "$src"/ui.c "$src"/setup.c "$src"/dosdir.c \
+    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/video.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c "$src"/fetch.c "$src"/netlink.c "$src"/usblink.c "$src"/ui.c "$src"/setup.c "$src"/dosdir.c \
     "$here"/host.c "$fatfs"/ff.c "$fatfs"/ffunicode.c
 
 export FP486_CARD=$work/card.img FP486_STATE=$work/state FP486_CD_LOG=$work/cd.log MTOOLS_SKIP_CHECK=1
@@ -168,6 +168,10 @@ fp BOOT /R
 fails_with BOGUS
 fails_with FDD /X
 fp /?
+# FETCH from tools/sdput.py's server, over a modelled network and COM1.
+fp WLAN Home secret123
+step "FETCH (fetch_test.py)"
+python3 "$here/fetch_test.py" "$work" || { echo "FAIL: fetch_test.py"; fails=$((fails + 1)); }
 
 printf '\n'
 check 'fsck.fat -n "$FP486_CARD" | tee "$work/fsck.txt"; ! grep -qi "wrong\|corrupt\|bad\|differ" "$work/fsck.txt"' 

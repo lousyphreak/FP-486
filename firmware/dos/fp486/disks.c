@@ -102,7 +102,7 @@ static const char *need_fs(void)
 }
 
 /* Joins a directory and a name. */
-static void join(char *out, size_t size, const char *dir, const char *name)
+void join_path(char *out, size_t size, const char *dir, const char *name)
 {
     size_t n = strlen(dir);
     if (!n)
@@ -122,7 +122,7 @@ static int find_at(const char *dir, u32 sector, char *out, size_t size, int dept
     if (f_opendir(&d, dir) != FR_OK)
         return 0;
     while (!found && f_readdir(&d, &info) == FR_OK && info.fname[0]) {
-        join(path, sizeof(path), dir, info.fname);
+        join_path(path, sizeof(path), dir, info.fname);
         if (info.fattrib & AM_DIR) {
             /* info is shared with the deeper levels; d keeps this one's place. */
             if (depth < 3 && info.fname[0] != '.')
@@ -352,7 +352,7 @@ static const char *cd_insert(const char *path)
     for (i = 0; i < sheet.files; i++) {
         struct cue_file *f = &sheet.file[i];
         struct extent e;
-        join(file, sizeof(file), dir, f->name);
+        join_path(file, sizeof(file), dir, f->name);
         error = file_extent(file, &e);
         if (!error && !e.contiguous)
             error = "not contiguous (copy it to the card again with FP486 PUT)";
@@ -376,7 +376,7 @@ static const char *cd_insert(const char *path)
         dot = strrchr(name, '.');
         if (dot) {
             strcpy(dot, ".SUB");
-            join(file, sizeof(file), dir, name);
+            join_path(file, sizeof(file), dir, name);
             if (!file_extent(file, &e) && e.contiguous) {
                 sub = e.sector;
                 sub_bytes = e.bytes;
@@ -636,7 +636,7 @@ int cmd_dir(int argc, char **argv)
             int kind = image_kind(info.fname, (u32)info.fsize), slot;
             const char *what = kind == KIND_FLOPPY ? "floppy" : kind == KIND_HDD ? "hard disk" :
                                kind == KIND_CD ? (stricmp(extension(info.fname), ".CUE") ? "CD image" : "cue sheet") : "";
-            join(path, sizeof(path), dir, info.fname);
+            join_path(path, sizeof(path), dir, info.fname);
             out("  %-12s  %10u  %-9s", info.altname[0] ? info.altname : info.fname, (u32)info.fsize, what);
             if (kind != KIND_OTHER && stricmp(extension(info.fname), ".CUE") && !file_extent(path, &e)) {
                 if (!e.contiguous)
@@ -738,7 +738,7 @@ int cmd_new(int argc, char **argv)
 }
 
 /* A file on the card that no drive holds. */
-static int not_mounted(const char *path)
+int not_mounted(const char *path)
 {
     struct extent e;
     int slot;
@@ -840,7 +840,7 @@ int cmd_put(int argc, char **argv)
         if (n && (argv[1][n - 1] == '\\' || argv[1][n - 1] == '/'))
             snprintf(target, sizeof(target), "%s%s", argv[1], leaf);
         else if (f_stat(argv[1], &info) == FR_OK && (info.fattrib & AM_DIR))
-            join(target, sizeof(target), argv[1], leaf);
+            join_path(target, sizeof(target), argv[1], leaf);
         else
             snprintf(target, sizeof(target), "%s", argv[1]);
     }

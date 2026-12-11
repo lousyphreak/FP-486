@@ -1,0 +1,530 @@
+/* FP486 FETCH: a file from the PC onto the card, contiguous, over the
+ * network or COM1's USB port. tools/sdput.py on the PC serves the file and
+ * can type the command. The requests, and their answers with bit 7 set:
+ *
+ *   OPEN  name                     status (0 found, else a message follows),
+ *                                  the file's handle and size
+ *   READ  handle, offset, blocks   DATA handle, offset, up to 1 KB, for each
+ *                                  bit of blocks; or ZERO handle, offset,
+ *                                  length where at least a window is zeros
+ *   SUM   handle                   handle, 0 and the CRC-32, or 1: not yet
+ *   DONE  handle, status, message  handle: noted
+ *
+ * The PC keeps no state but the handles, which name the same file on both
+ * ways, so a transfer goes on where it was when one of them fails.
+ */
+#ifndef FP486_HOST
+#include <conio.h>
+#endif
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "card.h"
+#include "cfg.h"
+#include "fp486.h"
+#include "link.h"
+
+enum { OPEN = 1, READ = 2, SUM = 3, DONE = 4, OPENED = 0x81, DATA = 0x82, SUMMED = 0x83, NOTED = 0x84, ZERO = 0x85,
+       UNKNOWN = 0x86 };
+enum { BLOCK = 1024, WINDOW = 32 * BLOCK };
+enum { R_OK, R_SILENT, R_ABORT };
+#define TEMP_NAME "FETCH.$$$"
+
+u32 crc32(u32 crc, const u8 *p, unsigned n)
+{
+    static u32 table[256];
+    if (!table[1]) {
+        u32 i, j, c;
+        for (i = 0; i < 256; i++) {
+            for (c = i, j = 0; j < 8; j++)
+                c = c & 1 ? c >> 1 ^ 0xedb88320u : c >> 1;
+            table[i] = c;
+        }
+    }
+    crc = ~crc;
+    while (n--)
+        crc = crc >> 8 ^ table[(crc ^ *p++) & 0xff];
+    return ~crc;
+}
+
+u32 le32(const u8 *p)
+{
+    return p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+}
+
+void put_le32(u8 *p, u32 v)
+{
+    p[0] = (u8)v;
+    p[1] = (u8)(v >> 8);
+    p[2] = (u8)(v >> 16);
+    p[3] = (u8)(v >> 24);
+}
+
+unsigned frame_check(const u8 *f, unsigned n)
+{
+    unsigned length;
+    if (n < FRAME_HEAD + FRAME_TAIL || f[0] != 'F' || f[1] != '4')
+        return 0;
+    length = f[4] | f[5] << 8;
+    if (length > PAYLOAD_MAX || n < FRAME_HEAD + length + FRAME_TAIL)
+        return 0;
+    if (crc32(0, f + 2, FRAME_HEAD - 2 + length) != le32(f + FRAME_HEAD + length))
+        return 0;
+    return FRAME_HEAD + length + FRAME_TAIL;
+}
+
+/* ---- The exchange with the PC ------------------------------------------------ */
+
+static const struct link *way;      /* the one open, or NULL */
+static u8 outgoing[FRAME_MAX], incoming[FRAME_MAX];
+static u32 handle, size;
+static volatile sig_atomic_t broken;
+
+static void on_break(int sig)
+{
+    broken = 1;
+    signal(sig, on_break);
+}
+
+#ifdef FP486_HOST
+static int stop_asked(void)
+{
+    return broken;
+}
+#else
+static int stop_asked(void)
+{
+    while (kbhit())
+        if (getch() == 27)
+            broken = 1;
+    return broken;
+}
+#endif
+
+/* Sends the payload at outgoing + FRAME_HEAD. */
+static void send(unsigned type, unsigned length)
+{
+    outgoing[0] = 'F';
+    outgoing[1] = '4';
+    outgoing[2] = (u8)type;
+    outgoing[3] = 0;
+    outgoing[4] = (u8)length;
+    outgoing[5] = (u8)(length >> 8);
+    put_le32(outgoing + FRAME_HEAD + length, crc32(0, outgoing + 2, FRAME_HEAD - 2 + length));
+    way->send(outgoing, FRAME_HEAD + length + FRAME_TAIL);
+}
+
+static unsigned payload_length(void)
+{
+    return incoming[4] | incoming[5] << 8;
+}
+
+/* Sends a request until its answer comes: 1, or 0 after tries of a second. */
+static int exchange(unsigned type, unsigned length, unsigned answer, int tries)
+{
+    while (tries-- > 0 && !stop_asked()) {
+        u32 start = BIOS_TICKS;
+        send(type, length);
+        while (BIOS_TICKS - start < 18)
+            if (way->poll(incoming) && incoming[2] == answer)
+                return 1;
+    }
+    return 0;
+}
+
+static void leave(void)
+{
+    if (way)
+        way->close();
+    way = NULL;
+}
+
+/* Opens a way and the file on it; NULL or why not. */
+static const char *enter(const struct link *l, const char *name)
+{
+    static char message[128];
+    const char *error = l->open();
+    unsigned n = (unsigned)strlen(name);
+    if (error)
+        return error;
+    way = l;
+    memcpy(outgoing + FRAME_HEAD, name, n);
+    if (!exchange(OPEN, n, OPENED, 4))
+        error = "no PC running sdput.py answers";
+    else if (incoming[FRAME_HEAD] || payload_length() < 9) {
+        n = payload_length() - 1;
+        if (n >= sizeof(message))
+            n = sizeof(message) - 1;
+        memcpy(message, incoming + FRAME_HEAD + 1, n);
+        message[n] = 0;
+        error = message;
+    } else if (handle && le32(incoming + FRAME_HEAD + 1) != handle)
+        error = "the file on the PC has changed";
+    else {
+        handle = le32(incoming + FRAME_HEAD + 1);
+        size = le32(incoming + FRAME_HEAD + 5);
+        return NULL;
+    }
+    leave();
+    return error;
+}
+
+static const struct link *ways[2];
+static int way_count;
+
+/* Opens the first way that works, from ways[from] on; 0 when none does. */
+static int enter_any(const char *name, int from)
+{
+    int i;
+    for (i = 0; i < way_count && !broken; i++) {
+        const struct link *l = ways[(from + i) % way_count];
+        const char *error = enter(l, name);
+        if (!error) {
+            out("Over %s.\n", l->name);
+            return 1;
+        }
+        out("Not over %s: %s.\n", l->name, error);
+    }
+    return 0;
+}
+
+/* The blocks of the window at offset that the file has, as bits. */
+static u32 window_blocks(u32 offset)
+{
+    u32 blocks = size - offset > WINDOW ? 32 : (size - offset + BLOCK - 1) / BLOCK;
+    return blocks >= 32 ? 0xffffffffu : (1u << blocks) - 1;
+}
+
+static void ask(u32 offset, u32 blocks)
+{
+    put_le32(outgoing + FRAME_HEAD, handle);
+    put_le32(outgoing + FRAME_HEAD + 4, offset);
+    put_le32(outgoing + FRAME_HEAD + 8, blocks);
+    send(READ, 12);
+}
+
+/* The window at offset, asked for already: into buffer, or *zeros is how
+   many bytes from offset on are zeros. */
+static int receive(u32 offset, u8 *buffer, u32 *zeros)
+{
+    u32 missing = window_blocks(offset), asked = BIOS_TICKS, heard = asked;
+    const u8 *p = incoming + FRAME_HEAD;
+    *zeros = 0;
+    while (missing) {
+        if (way->poll(incoming)) {
+            unsigned length = payload_length();
+            u32 at = le32(p + 4), block = (at - offset) / BLOCK;
+            if (incoming[2] == UNKNOWN)
+                return R_SILENT;
+            if (length < 9 || le32(p) != handle)
+                continue;
+            if (incoming[2] == ZERO && at == offset && length == 12) {
+                u32 run = le32(p + 8);
+                if (run && run <= size - offset) {
+                    *zeros = run;
+                    return R_OK;
+                }
+            } else if (incoming[2] == DATA && at >= offset && at % BLOCK == 0 && block < 32 &&
+                       (missing & 1u << block) &&
+                       length - 8 == (size - at < BLOCK ? size - at : BLOCK)) {
+                memcpy(buffer + block * BLOCK, p + 8, length - 8);
+                missing &= ~(1u << block);
+                asked = heard = BIOS_TICKS;
+            }
+            continue;
+        }
+        if (stop_asked())
+            return R_ABORT;
+        if (BIOS_TICKS - heard > 91)
+            return R_SILENT;
+        if (BIOS_TICKS - asked > way->patience) {
+            ask(offset, missing);
+            asked = BIOS_TICKS;
+        }
+    }
+    return R_OK;
+}
+
+/* Tells the PC how it went. */
+static void report(int status, const char *message)
+{
+    unsigned n = (unsigned)strlen(message);
+    if (!way)
+        return;
+    broken = 0;
+    put_le32(outgoing + FRAME_HEAD, handle);
+    outgoing[FRAME_HEAD + 4] = (u8)status;
+    memcpy(outgoing + FRAME_HEAD + 5, message, n);
+    exchange(DONE, 5 + n, NOTED, 2);
+}
+
+/* ---- The card ------------------------------------------------------------------- */
+
+static u8 buffer[WINDOW];
+static u32 started, shown_at;
+
+static void progress(const char *what, u32 done)
+{
+    u32 now = BIOS_TICKS, ticks = now - started;
+    char a[24], b[24];
+    if (done != size && now - shown_at < 18)
+        return;
+    shown_at = now;
+    format_size(a, sizeof(a), done);
+    format_size(b, sizeof(b), size);
+    out("\r%s %3u%%  %s of %s, %u KB/s   ", what, (u32)((unsigned long long)done * 100 / size), a, b,
+        ticks ? (u32)((unsigned long long)done * 182 / 10 / ticks / 1024) : 0);
+    fflush(stdout);
+}
+
+/* Makes the directories a path names. */
+static FRESULT make_dirs(const char *path)
+{
+    char dir[260];
+    size_t i;
+    for (i = 0; path[i] && i + 1 < sizeof(dir); i++) {
+        dir[i] = path[i];
+        if (i && (path[i] == '\\' || path[i] == '/')) {
+            FRESULT r;
+            dir[i] = 0;
+            r = f_mkdir(dir);
+            if (r != FR_OK && r != FR_EXIST)
+                return r;
+            dir[i] = path[i];
+        }
+    }
+    return FR_OK;
+}
+
+static const char *put(FIL *f, const u8 *from, u32 n)
+{
+    UINT wrote;
+    FRESULT r = f_write(f, from, n, &wrote);
+    return r != FR_OK ? fs_error(r) : wrote != n ? "the card is full" : NULL;
+}
+
+/* The file's data into f; NULL or an error. */
+static const char *transfer(FIL *f, const char *name)
+{
+    static u8 nothing[WINDOW];
+    const char *error = NULL;
+    u32 done = 0, n, zeros;
+    int lost = 0;
+    started = BIOS_TICKS;
+    ask(0, window_blocks(0));
+    while (done < size) {
+        int r = receive(done, buffer, &zeros);
+        if (r == R_ABORT || stop_asked())
+            return "stopped";
+        if (r == R_SILENT) {
+            int from = way_count > 1 && way == ways[0];
+            out("\nThe PC stopped answering.\n");
+            leave();
+            if (++lost > 3 || !enter_any(name, from))
+                return "lost the PC";
+            ask(done, window_blocks(done));
+            continue;
+        }
+        n = zeros ? zeros : size - done < WINDOW ? size - done : WINDOW;
+        /* The next window is on its way while this one is written. */
+        if (done + n < size)
+            ask(done + n, window_blocks(done + n));
+        if (!zeros) {
+            error = put(f, buffer, n);
+            done += n;
+        } else
+            while (n && !error) {
+                u32 part = n < WINDOW ? n : WINDOW;
+                error = put(f, nothing, part);
+                done += part;
+                n -= part;
+                progress("Copying", done);
+                if (stop_asked())
+                    return "stopped";
+            }
+        if (error)
+            return error;
+        progress("Copying", done);
+    }
+    out("\n");
+    return NULL;
+}
+
+/* Reads the file back and compares its CRC with the PC's. */
+static const char *verify(FIL *f)
+{
+    u32 crc = 0, done = 0;
+    UINT got;
+    int i;
+    FRESULT r = f_lseek(f, 0);
+    started = BIOS_TICKS;
+    while (r == FR_OK && done < size) {
+        r = f_read(f, buffer, WINDOW, &got);
+        if (r == FR_OK && !got)
+            return "the card's file is short";
+        crc = crc32(crc, buffer, got);
+        done += got;
+        progress("Verifying", done);
+        if (stop_asked())
+            return "stopped";
+    }
+    out("\n");
+    if (r != FR_OK)
+        return fs_error(r);
+    for (i = 0; i < 60; i++) {
+        put_le32(outgoing + FRAME_HEAD, handle);
+        if (!exchange(SUM, 4, SUMMED, 4))
+            return "the PC sent no checksum";
+        if (payload_length() == 9 && le32(incoming + FRAME_HEAD) == handle && !incoming[FRAME_HEAD + 4])
+            return le32(incoming + FRAME_HEAD + 5) == crc ? NULL : "the file on the card differs from the PC's";
+        wait_ticks(18);
+    }
+    return "the PC sent no checksum";
+}
+
+static int mount(const char *path)
+{
+    char *args[2];
+    char save[] = "/S";
+    args[0] = (char *)path;
+    args[1] = save;
+    switch (image_kind(path, size)) {
+    case KIND_CD: return cmd_cd(2, args);
+    case KIND_FLOPPY: return cmd_fdd(2, args);
+    case KIND_HDD: return cmd_hdd(1, args);
+    }
+    out("%s is not an image: nothing to mount.\n", path);
+    return 1;
+}
+
+static int fetch(const char *name, const char *target, int replace, int check, int insert)
+{
+    static FIL f;
+    char temp[260];
+    const char *error = NULL, *leaf = target, *p;
+    FILINFO info;
+    FRESULT r;
+    int exists, made = 0;
+    for (p = target; *p; p++)
+        if (*p == '\\' || *p == '/')
+            leaf = p + 1;
+    r = make_dirs(target);
+    if (r != FR_OK) {
+        out("%s: %s\n", target, fs_error(r));
+        return 1;
+    }
+    exists = f_stat(target, &info) == FR_OK;
+    if (exists && (info.fattrib & AM_DIR)) {
+        out("%s is a directory.\n", target);
+        return 1;
+    }
+    if (exists && !replace) {
+        out("%s is on the card already (/Y replaces it).\n", target);
+        return 1;
+    }
+    if (exists && !not_mounted(target))
+        return 1;
+    if (!enter_any(name, 0))
+        return 1;
+    /* Under another name until it is whole: a file it replaces stays. */
+    snprintf(temp, sizeof(temp), "%.*s" TEMP_NAME, (int)(leaf - target), target);
+    r = size ? f_open(&f, temp, FA_READ | FA_WRITE | FA_CREATE_ALWAYS) : FR_OK;
+    if (!size)
+        error = "the file on the PC is empty";
+    else if (r != FR_OK)
+        error = fs_error(r);
+    else {
+        made = 1;
+        r = f_expand(&f, size, 1);
+        if (r != FR_OK)
+            error = r == FR_DENIED ? "no contiguous free space of that size" : fs_error(r);
+        else {
+            error = transfer(&f, name);
+            if (!error && check)
+                error = f_sync(&f) == FR_OK ? verify(&f) : "card write failed";
+        }
+        r = f_close(&f);
+        if (!error && r != FR_OK)
+            error = fs_error(r);
+    }
+    if (!error && exists && (r = f_unlink(target)) != FR_OK)
+        error = fs_error(r);
+    if (!error && (r = f_rename(temp, target)) != FR_OK)
+        error = fs_error(r);
+    if (error) {
+        out("\n%s: %s.\n", target, error);
+        if (made)
+            f_unlink(temp);
+    } else {
+        out("%s: ", target);
+        print_size(size);
+        out(check ? " copied and verified.\n" : " copied.\n");
+    }
+    if (!error && insert && mount(target))
+        error = "copied, but not mounted";
+    report(error != NULL, error ? error : "");
+    return error != NULL;
+}
+
+int cmd_fetch(int argc, char **argv)
+{
+    static char target[260];
+    const char *name = NULL, *to = NULL, *leaf, *p;
+    int i, replace = 0, check = 0, insert = 0, net = 1, usb = 1, failed;
+    void (*old_break)(int);
+    for (i = 0; i < argc; i++)
+        if (!stricmp(argv[i], "/NET"))
+            usb = 0;
+        else if (!stricmp(argv[i], "/USB"))
+            net = 0;
+        else if (!stricmp(argv[i], "/Y"))
+            replace = 1;
+        else if (!stricmp(argv[i], "/M"))
+            insert = 1;
+        else if (!stricmp(argv[i], "/V"))
+            check = 1;
+        else if (!strnicmp(argv[i], "/S:", 3)) {
+            if (!net_server(argv[i] + 3))
+                return usage_error(argv[i]);
+        } else if (argv[i][0] == '/' || to)
+            return usage_error(argv[i]);
+        else if (name)
+            to = argv[i];
+        else
+            name = argv[i];
+    if (!name || !*name || strlen(name) > 200 || (!net && !usb))
+        return usage_error(name ? "FETCH" : "FETCH without a name");
+    p = fs_open();
+    if (p || cfg_load()) {
+        out("SD card: %s\n", p ? p : CFG_NAME " is unreadable");
+        return 1;
+    }
+    for (leaf = p = name; *p; p++)
+        if (*p == '\\' || *p == '/')
+            leaf = p + 1;
+    if (!to)
+        snprintf(target, sizeof(target), "%s", leaf);
+    else {
+        FILINFO info;
+        size_t n = strlen(to);
+        int dir = n && (to[n - 1] == '\\' || to[n - 1] == '/');
+        if (dir || (f_stat(to, &info) == FR_OK && (info.fattrib & AM_DIR)))
+            join_path(target, sizeof(target), to, leaf);
+        else
+            snprintf(target, sizeof(target), "%s", to);
+    }
+    way_count = 0;
+    handle = 0;
+    broken = 0;
+    if (net)
+        ways[way_count++] = &net_link;
+    if (usb)
+        ways[way_count++] = &usb_link;
+    old_break = signal(SIGINT, on_break);
+    failed = fetch(name, target, replace, check, insert);
+    leave();
+    signal(SIGINT, old_break);
+    return failed;
+}

@@ -68,11 +68,25 @@ The SD engine at 500h–51Fh ([rtl/storage/sd_disk.sv](rtl/storage/sd_disk.sv)) 
 - `HDD path` sets the hard disk for the next boot; `BOOT HDD|FDD|CD` sets the boot device, `/ONCE` only for the next boot, and `/R` restarts the PC.
 - `NEW path size` makes a contiguous, unformatted image: a floppy size (720K, 1.44M, 2.88M and the other sizes the controller knows) or a hard disk size rounded up to whole cylinders. Format it with DOS once it is mounted.
 - `PUT` copies a DOS file to the card as a contiguous file, `GET` copies one back, and `DEL`, `REN` and `MD` manage files; `DEL` refuses a mounted image and `REN` updates `FP486.CFG`.
+- `FETCH name [cardpath]` copies a file from the PC onto the card, as below. `/Y` replaces a file, `/M` mounts it and saves that in `FP486.CFG` (a hard disk at the next boot), and `/V` reads it back and compares.
 - `CFG [KEY=value ...]` shows or changes `FP486.CFG`.
 - `SB` sets the Sound Blaster's card type and resources and `SYNTH` loads a Roland synth image (see below).
 - `WLAN` shows the network card's WLAN, `WLAN /SCAN` lists the networks in range, `WLAN ssid [key]` joins one and saves it in `FP486.CFG` (`/NS` does not), and `WLAN /OFF` leaves it and removes it from the file.
 
-`make fp486-test` builds FP486's sources for Linux against a model of the board's ports and runs its commands on a FAT32 card image, then checks the volume with `fsck.fat`.
+#### Files from a PC
+
+[tools/sdput.py](tools/sdput.py) puts files on the card from a PC, disc and disk images included:
+
+```sh
+tools/sdput.py WIN95.ISO ISO/WIN95.ISO --mount   # a file, to a path on the card
+tools/sdput.py -d IMAGES WIN95.IMG WIN98.IMG     # files, into a directory on the card
+```
+
+It types `FP486 FETCH` on the BIOS console, so the board has to be at a DOS prompt with `FP486` in its path, and serves the files while the board pulls them. `--serve DIR` only serves, for `FETCH` typed on the board. The files go over the network, at about 1.3 MB/s, or over COM1's USB port at 250 KB/s, and zeros at 3 MB/s either way. `FETCH` tries the network first and goes on over USB from the same place when that fails; `--net` and `--usb` (`/NET` and `/USB`) choose one. It needs no driver: it runs the RTL8029 itself ([netlink.c](firmware/dos/fp486/netlink.c), with DHCP) and switches COM1 to 3 Mbaud through port 520h ([usblink.c](firmware/dos/fp486/usblink.c)), and leaves both as they were. A network without a route between the board's WLAN and the PC, or a PC firewall that blocks UDP port 4860, leaves USB.
+
+Each block has a CRC, and the file has a temporary name until it is whole, so a transfer that fails leaves nothing behind and the file it was to replace in place. Esc stops it. A mounted image is not replaced; eject it first.
+
+`make fp486-test` builds FP486's sources for Linux against a model of the board's ports and runs its commands on a FAT32 card image, `FETCH` against `sdput.py`'s server included, then checks the volume with `fsck.fat`.
 
 The board's LEDs are driven by the FPGA: LED 0 lights on SD card activity, LED 1 while drive A's motor runs.
 

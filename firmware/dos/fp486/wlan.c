@@ -83,7 +83,7 @@ int wlan_present(void)
 
 /* The network card in PCI slot 3 (00:03.0), as configuration mechanism 1
    reads it: its I/O base, or 0. */
-static unsigned nic_base(unsigned *irq)
+unsigned wlan_nic(unsigned *irq)
 {
     u32 id, bar;
     out32(0xcf8, 0x80001800u);
@@ -102,7 +102,7 @@ int wlan_query(struct wlan_info *w, u32 ticks)
     static const u8 status[] = { OP_STATUS };
     const u8 *p = reply + 6;
     memset(w, 0, sizeof(*w));
-    w->nic_base = nic_base(&w->nic_irq);
+    w->nic_base = wlan_nic(&w->nic_irq);
     if (wlan_command(status, sizeof(status), ticks) < 0 || reply_body < 57)
         return -1;
     w->state = p[0];

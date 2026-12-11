@@ -79,7 +79,7 @@ dos: build/dos/FP486.EXE
 FATFS_URL := http://elm-chan.org/fsw/ff/arc/ff15a.zip
 FATFS_SHA256 := 74737b1cafa1a67a3f722dd0d1a44767c5b54d37b6300ad3825a904cbe88fc3c
 FATFS_DIR := build/fatfs
-FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c video.c card.c cfg.c wlan.c ui.c setup.c dosdir.c)
+FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c video.c card.c cfg.c wlan.c fetch.c netlink.c usblink.c ui.c setup.c dosdir.c)
 FP486_HDR := $(wildcard firmware/dos/fp486/*.h) firmware/seabios/src/hw/qmtech_cue.h
 
 $(FATFS_DIR)/fetched:

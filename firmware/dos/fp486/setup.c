@@ -126,15 +126,6 @@ static int entry_order(const void *a, const void *b)
     return stricmp(x->name, y->name);
 }
 
-static void join_path(char *out, size_t size, const char *dir, const char *name)
-{
-    size_t n = strlen(dir);
-    if (!n)
-        snprintf(out, size, "%s", name);
-    else
-        snprintf(out, size, "%s%s%s", dir, dir[n - 1] == '\\' || dir[n - 1] == '/' ? "" : "\\", name);
-}
-
 /* A DOS path: \ separated, / on Linux. */
 static void join_dos(char *out, size_t size, const char *dir, const char *name)
 {
