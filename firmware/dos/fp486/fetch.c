@@ -13,7 +13,7 @@
  * The PC keeps no state but the handles, which name the same file on both
  * ways, so a transfer goes on where it was when one of them fails.
  */
-#ifndef FP486_HOST
+#if !defined(FP486_HOST) && !defined(FP486_WIN)
 #include <conio.h>
 #endif
 #include <signal.h>
@@ -88,7 +88,14 @@ static void on_break(int sig)
     signal(sig, on_break);
 }
 
-#ifdef FP486_HOST
+#ifdef FP486_WIN
+static int stop_asked(void)
+{
+    if (copy_stopped())
+        broken = 1;
+    return broken;
+}
+#elif defined(FP486_HOST)
 static int stop_asked(void)
 {
     return broken;

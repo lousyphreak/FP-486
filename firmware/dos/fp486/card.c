@@ -4,6 +4,7 @@
 #include <time.h>
 
 #include "card.h"
+#include "cfg.h"
 #include "diskio.h"
 
 FATFS card_fs;
@@ -13,7 +14,7 @@ void wait_ticks(u32 n)
 {
     u32 start = BIOS_TICKS;
     while (BIOS_TICKS - start < n)
-        ;
+        poll_pause();
 }
 
 /* The status once the engine is idle. No engine (the port floats) reads as
@@ -205,6 +206,12 @@ const char *fs_open(void)
         return "the SD card is not FAT32 (the BIOS reads only FAT32)";
     fs_mounted = 1;
     return NULL;
+}
+
+void fs_forget(void)
+{
+    fs_mounted = 0;
+    cfg_forget();
 }
 
 const char *fs_error(FRESULT r)

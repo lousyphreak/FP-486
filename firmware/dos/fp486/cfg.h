@@ -20,6 +20,8 @@
 
 /* Reads the file (a missing file is an empty one). NULL or an error. */
 const char *cfg_load(void);
+/* Makes the next cfg_load read the file again. */
+void cfg_forget(void);
 /* A key's value, or NULL when the file does not set it. */
 const char *cfg_get(const char *key);
 /* Sets a key (value NULL removes it), in memory. */

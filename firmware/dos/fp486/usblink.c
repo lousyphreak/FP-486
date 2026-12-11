@@ -12,6 +12,21 @@ enum { COM = 0x3f8, RBR = COM, IER = COM + 1, FCR = COM + 2, LCR = COM + 3, MCR 
 static u8 frame_in[FRAME_MAX];
 static unsigned have;
 
+#ifdef FP486_WIN
+/* Windows' COM1 (firmware/win/fp486w/links.c). */
+const char *com_open(void);
+void com_close(void);
+void com_send(const u8 *frame, unsigned length);
+unsigned com_burst(u8 *buffer, unsigned max);
+#define usb_close com_close
+#define usb_send com_send
+
+static const char *usb_open(void)
+{
+    have = 0;
+    return com_open();
+}
+#else
 static u8 old_ier, old_lcr, old_mcr, old_dll, old_dlm;
 
 /* Bytes from COM1 until max, or none for about a millisecond. */
@@ -102,6 +117,7 @@ static void usb_send(const u8 *frame, unsigned length)
         outp(RBR, *frame++);
     }
 }
+#endif
 
 /* Drops bytes up to the next frame's start. */
 static void resync(unsigned from)

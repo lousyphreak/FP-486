@@ -17,12 +17,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 #include "../hw.h"
 
@@ -143,6 +145,9 @@ static void run(u32 control)
 }
 
 static u32 pci_address;
+/* With FP486_SYNTH, a synth host that only starts and stops. */
+static u32 synth_control, synth_at;
+static u8 synth_window[0x400000];
 
 unsigned in32(unsigned port)
 {
@@ -156,7 +161,8 @@ unsigned in32(unsigned port)
     case SD_BOOT: return state.boot;
     case VIDEO_TIMING: return state.video_timing;
     case CD_CONFIG: return CD_MAGIC;
-    case SYNTH_ID: return 0;
+    case SYNTH_ID: return getenv("FP486_SYNTH") ? 0x544e5953u : 0;
+    case SYNTH_CONTROL: return synth_control & 0xe | (synth_control & 1 ? 0x10 : 0);
     case 0xcfc:
         switch (pci_address) {
         case 0x80001800u: return 0x802910ecu;
@@ -176,6 +182,8 @@ void out32(unsigned port, unsigned value)
     case SD_LBA: reg_lba = value; break;
     case SD_COUNT: reg_count = value; break;
     case SD_BOOT: state.boot = value; break;
+    case SYNTH_CONTROL: synth_control = value; break;
+    case SYNTH_ADDRESS: synth_at = value; break;
     case VIDEO_TIMING: state.video_timing = value & 1; break;
     case 0xcf8: pci_address = value; break;
     case CD_CONFIG: if (cd_log) fprintf(cd_log, "cmd %u\n", value); break;
@@ -187,6 +195,11 @@ static void nic_block(void *data, unsigned count, int in);
 
 void in_block(unsigned port, void *data, unsigned count)
 {
+    if (port == SYNTH_DATA) {
+        memcpy(data, synth_window + (synth_at & 0x3fffff), count * 4);
+        synth_at += count * 4;
+        return;
+    }
     if (port != SD_DATA) {
         nic_block(data, count, 1);
         return;
@@ -203,10 +216,20 @@ void in_block(unsigned port, void *data, unsigned count)
 
 void out_block(unsigned port, const void *data, unsigned count)
 {
+    if (port == SYNTH_DATA) {
+        memcpy(synth_window + (synth_at & 0x3fffff), data, count * 4);
+        synth_at += count * 4;
+        return;
+    }
     if (port != SD_DATA) {
         nic_block((void *)data, count, 0);
         return;
     }
+#ifdef FP486_WIN
+    /* At a real card's pace, to see copies go on. */
+    if (getenv("FP486_SLOW"))
+        poll_pause();
+#endif
     if (command != SD_WRITE_CARD || count * 4 > pending - pointer) {
         fprintf(stderr, "host: bad data write\n");
         exit(98);
@@ -289,6 +312,7 @@ static void wlan_run(void)
     wlan_reply[3] = (u8)(n >> 8);
 }
 
+#ifndef _WIN32
 /* COM1: enough of a 16550 for polled bytes, with port 520h's fast rate. */
 static int com = -1;
 static u8 com_in[4096], com_out[1024], com_lcr, com_ier, com_mcr, com_rate, com_divisor[2];
@@ -520,6 +544,21 @@ static void links_init(void)
     }
 }
 
+#else
+/* The Windows program's model has neither: it leaves both to Windows. */
+enum { NIC = 0xc100 };
+static int com = -1, net = -1;
+#define com_read(port) 0
+#define com_write(port, value) ((void)0)
+#define nic_read(r) 0
+#define nic_write(r, value) ((void)0)
+#define links_init() ((void)0)
+
+static void nic_block(void *data, unsigned count, int in)
+{
+    (void)data, (void)count, (void)in;
+}
+#endif
 
 unsigned inp(unsigned port)
 {
@@ -577,6 +616,7 @@ void outpw(unsigned port, unsigned value)
         state.sb_config = value;
 }
 
+#ifndef _WIN32
 unsigned host_ticks(void)
 {
     static unsigned ticks;
@@ -596,3 +636,4 @@ char *strupr(char *s)
             *p -= 32;
     return s;
 }
+#endif

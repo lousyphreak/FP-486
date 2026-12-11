@@ -73,6 +73,14 @@ The SD engine at 500h–51Fh ([rtl/storage/sd_disk.sv](rtl/storage/sd_disk.sv)) 
 - `SB` sets the Sound Blaster's card type and resources and `SYNTH` loads a Roland synth image (see below).
 - `WLAN` shows the network card's WLAN, `WLAN /SCAN` lists the networks in range, `WLAN ssid [key]` joins one and saves it in `FP486.CFG` (`/NS` does not), and `WLAN /OFF` leaves it and removes it from the file.
 
+#### FP-486 Control, for Windows 95 and 98
+
+`FP486W.EXE` ([firmware/win/fp486w](firmware/win/fp486w)) does the same from a window with Drives, SD Card, Network, Sound and System pages, and from an icon next to the clock. `make win` builds it with Open Watcom, along with `FP486W.IMG`, a floppy image that holds it. Put that image on the card, insert it as drive A and run `A:\FP486W.EXE`: it offers to set itself up on the hard disk and to start with Windows. It shares the sources of `FP486.EXE` and drives the board's ports directly, so it does not run on Windows NT. The two programs keep out of each other's way with a lock file in the Windows directory.
+
+It asks before it changes a floppy with files open. A hard disk is changed at the next restart, and so is the Sound Blaster, whose Windows driver has to match. **From PC...** copies a file served by `tools/sdput.py --serve DIR`, at about 770 KB/s over the network and 280 KB/s over USB.
+
+`make win-sim` builds it against the model of the board's ports that `make fp486-test` uses, to run in Wine.
+
 #### Files from a PC
 
 [tools/sdput.py](tools/sdput.py) puts files on the card from a PC, disc and disk images included:

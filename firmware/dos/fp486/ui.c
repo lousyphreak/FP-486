@@ -97,6 +97,11 @@ int outc(int c)
     return c;
 }
 
+int copy_stopped(void)
+{
+    return 0;
+}
+
 const char *ui_status(int *failed)
 {
     if (failed)

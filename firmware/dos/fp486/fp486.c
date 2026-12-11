@@ -28,7 +28,11 @@
 #ifdef FP486_HOST
 #include <unistd.h>
 #else
+#include <errno.h>
+#include <fcntl.h>
 #include <io.h>
+#include <share.h>
+#include <sys/stat.h>
 #endif
 
 #include "cfg.h"
@@ -166,6 +170,30 @@ static int on_console(void)
 #endif
 }
 
+/* In a DOS window, the Windows program (firmware/win/fp486w) may be at the
+   card too: whichever holds this file has the ports and the volume. Windows
+   keeps sharing across its windows and programs. 0 when it is taken. */
+static int claim(void)
+{
+#ifndef FP486_HOST
+    const char *windows = getenv("windir");
+    char path[100];
+    u32 start = BIOS_TICKS;
+    if (!windows || strlen(windows) > 80)
+        return 1;
+    snprintf(path, sizeof(path), "%s\\" CLAIM_NAME, windows);
+    /* Left open: the exit closes it. */
+    while (sopen(path, O_RDWR | O_CREAT | O_BINARY, SH_DENYRW, S_IREAD | S_IWRITE) < 0)
+        if (errno != EACCES || access(path, 0))
+            break;
+        else if (BIOS_TICKS - start > 91) {
+            outs("FP-486 Control, the Windows program, is using the SD card. Try again when it is done.");
+            return 0;
+        }
+#endif
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     int i;
@@ -178,7 +206,7 @@ int main(int argc, char **argv)
             overview();
             return 0;
         }
-        return ui_setup();
+        return claim() ? ui_setup() : 1;
     }
     if (!strcmp(argv[1], "/?") || !stricmp(argv[1], "HELP") || !stricmp(argv[1], "/H")) {
         help();
@@ -191,7 +219,7 @@ int main(int argc, char **argv)
                 usage_error(argv[2]);
                 return 0;
             }
-            return commands[i].run(argc - 2, argv + 2);
+            return claim() ? commands[i].run(argc - 2, argv + 2) : 1;
         }
     out("Unknown command %s.\n", argv[1]);
     help();

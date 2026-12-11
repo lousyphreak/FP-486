@@ -1,8 +1,11 @@
-/* FP-486 board ports and port I/O for FP486.EXE (32-bit, DOS/32A). */
+/* FP-486 board ports and port I/O, for FP486.EXE (32-bit, DOS/32A) and the
+ * Windows program built on the same sources (FP486_WIN, firmware/win/fp486w):
+ * Windows 95 and 98 let programs reach ports no driver claims. FP486_HOST
+ * replaces the ports with a model of them. */
 #ifndef FP486_HW_H
 #define FP486_HW_H
 
-#ifdef FP486_HOST
+#if defined(FP486_HOST) || defined(FP486_SIM)
 #include "test/host.h"
 #else
 #include <conio.h>
@@ -50,7 +53,20 @@ enum { BOOT_DEFAULT = 0, BOOT_HDD = 1, BOOT_FDD = 2, BOOT_CD = 3 };
 #define CD_MAGIC 0x31304443UL
 enum { CD_BEGIN = 1, CD_TRACK = 2, CD_INSERT = 3, CD_SUB = 4 };
 
+/* The BIOS timer, 18.2 ticks a second, and what to do while polling. */
+#ifdef FP486_WIN
+u32 win_ticks(void);
+void win_pause(void);
+#define BIOS_TICKS win_ticks()
+#define poll_pause() win_pause()
+#else
 #ifndef FP486_HOST
+#define BIOS_TICKS (*(volatile u32 *)0x46c)
+#endif
+#define poll_pause() ((void)0)
+#endif
+
+#if !defined(FP486_HOST) && !defined(FP486_SIM)
 #define in32(port) ((u32)inpd(port))
 #define out32(port, value) outpd((port), (u32)(value))
 
@@ -59,9 +75,6 @@ void in_block(u16 port, void *buffer, u32 count);
 #pragma aux in_block = "rep insd" parm [dx] [edi] [ecx] modify exact [edi ecx];
 void out_block(u16 port, const void *buffer, u32 count);
 #pragma aux out_block = "rep outsd" parm [dx] [esi] [ecx] modify exact [esi ecx];
-
-/* The BIOS timer, 18.2 ticks a second. */
-#define BIOS_TICKS (*(volatile u32 *)0x46c)
 #endif
 void wait_ticks(u32 n);
 

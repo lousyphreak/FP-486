@@ -235,6 +235,10 @@ static int synth_upload(struct source *src, u8 *buffer, u8 *check, int verify)
     u32 offset;
     out32(SYNTH_ADDRESS, 0);
     for (offset = 0; offset < WINDOW; offset += CHUNK) {
+        if (copy_stopped()) {
+            outs("\nStopped.");
+            return 0;
+        }
         if (!source_read(src, offset, buffer, CHUNK)) {
             outs("\nRead error.");
             return 0;
@@ -320,9 +324,14 @@ int cmd_synth(int argc, char **argv)
     if (!ok)
         return 1;
 
-    /* Line volume, left and right in the CT1345 register format. */
+    /* Line volume, left and right in the CT1345 register format; in Windows
+       the mixer is its sound driver's. */
+#ifdef FP486_WIN
+    (void)line;
+#else
     outp(MIXER_INDEX, 0x2e);
     outp(MIXER_DATA, line << 5 | line << 1);
+#endif
 
     out32(SYNTH_CONTROL, ST_RUN | model << 1);
     for (spins = 0; !(synth_status() & ST_RUNNING); ++spins) {

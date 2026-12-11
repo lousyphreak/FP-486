@@ -30,6 +30,8 @@ const char *card_error(int code);
 /* The FAT32 volume. fs_open mounts it once; 0 on success. */
 extern FATFS card_fs;
 const char *fs_open(void);
+/* Forgets the volume and FP486.CFG, which another program may have changed. */
+void fs_forget(void);
 const char *fs_error(FRESULT result);
 
 /* A file's place on the card: its first sector and its size. Images must be

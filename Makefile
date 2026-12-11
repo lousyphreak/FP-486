@@ -58,7 +58,7 @@ FIRMWARE_IMAGE := build/bios/firmware$(if $(filter vga,$(VIDEO)),-vga).bin
 VIRGE_BIOS ?= rtl/video/virge/bios/86c375_1.bin
 FIRMWARE_OFFSET := 0xc00000
 
-.PHONY: all bios bitstream pico dos fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: all bios bitstream pico dos win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash flash-firmware FORCE
 
 all: bios
@@ -107,6 +107,36 @@ build/dos/FP486.EXE: $(FP486_SRC) $(FP486_HDR) $(FATFS_DIR)/fetched
 	# DOS/32A's banner off: bit 3 of its second misc byte in the bound ID32 header.
 	python3 -c "import sys; p = sys.argv[1]; d = bytearray(open(p, 'rb').read()); \
 	    assert d[0x80:0x84] == b'ID32'; d[0x95] &= ~8; open(p, 'wb').write(d)" $@
+
+# FP486W.EXE, FP486.EXE's counterpart for Windows 95 and 98, and a floppy
+# image with it. FP486W-SIM.EXE runs on the model of the board's ports that
+# the tests use, for a look at it in Wine.
+WIN_DIR := firmware/win/fp486w
+WIN_SRC := $(addprefix $(WIN_DIR)/,main.c pages.c files.c work.c links.c mixer.c ansi.c) \
+	$(addprefix firmware/dos/fp486/,disks.c sound.c video.c card.c cfg.c wlan.c fetch.c usblink.c)
+WIN_ENV := WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h:$(WATCOM)/h/nt PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$(WATCOM)/binw:$$PATH
+WIN_FLAGS := -q -bt=nt -bm -3r -os -za99 -dFP486_WIN -dWINVER=0x0400 -d_WIN32_WINDOWS=0x0400 -d_WIN32_IE=0x0200 \
+	-dWIN32_LEAN_AND_MEAN -i=$(abspath $(WIN_DIR)) -i=$(abspath firmware/dos/fp486) -i=$(abspath $(FATFS_DIR))
+win: build/win/FP486W.EXE build/win/FP486W.IMG
+win-sim: build/win/sim/FP486W.EXE
+
+build/win/sim/FP486W.EXE: WIN_FLAGS += -dFP486_SIM
+build/win/sim/FP486W.EXE: WIN_SRC += firmware/dos/fp486/test/host.c
+build/win/FP486W.EXE build/win/sim/FP486W.EXE: $(WIN_SRC) $(wildcard $(WIN_DIR)/*.h) $(WIN_DIR)/fp486w.rc \
+    $(WIN_DIR)/icons.py $(FP486_HDR) firmware/dos/fp486/test/host.c firmware/dos/fp486/test/host.h $(FATFS_DIR)/fetched
+	rm -rf $(@D)/obj && mkdir -p $(@D)/obj
+	python3 $(WIN_DIR)/icons.py $(@D)/obj
+	cd $(@D)/obj && export $(WIN_ENV) && \
+	    wcc386 $(WIN_FLAGS) -w0 $(abspath $(FATFS_DIR)/ff.c) && \
+	    wcc386 $(WIN_FLAGS) -w0 -dff_uni2oem=dos_uni2oem -dff_oem2uni=dos_oem2uni $(abspath $(FATFS_DIR)/ffunicode.c) && \
+	    for source in $(abspath $(WIN_SRC)); do wcc386 $(WIN_FLAGS) -w3 -we $$source || exit 1; done && \
+	    wlink option quiet, map, stack=64k system nt_win name ../FP486W.EXE library winmm $(addprefix file ,$(notdir $(WIN_SRC:.c=.o)) ff.o ffunicode.o) && \
+	    wrc -q -bt=nt -i=. -i=$(abspath $(WIN_DIR)) -fo=fp486w.res $(abspath $(WIN_DIR)/fp486w.rc) ../FP486W.EXE
+
+build/win/FP486W.IMG: build/win/FP486W.EXE
+	mkfs.fat -C $@.new 1440 -n FP486W > /dev/null
+	mcopy -i $@.new $< ::FP486W.EXE
+	mv $@.new $@
 
 pico:
 	cmake -S firmware/pico -B build/pico

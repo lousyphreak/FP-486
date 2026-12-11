@@ -40,6 +40,8 @@ static int wlan_command(const u8 *command, unsigned length, u32 ticks)
     while (!(inp(WLAN_CONTROL) & ST_REPLY))
         if (BIOS_TICKS - start > ticks)
             return -1;
+        else
+            poll_pause();
     for (i = 0; i < 6; ++i)
         reply[i] = (u8)inp(WLAN_DATA);
     total = reply[2] | reply[3] << 8;
@@ -85,6 +87,10 @@ int wlan_present(void)
    reads it: its I/O base, or 0. */
 unsigned wlan_nic(unsigned *irq)
 {
+#ifdef FP486_WIN
+    /* The card and configuration space are Windows'. */
+    return *irq = 0;
+#else
     u32 id, bar;
     out32(0xcf8, 0x80001800u);
     id = in32(0xcfc);
@@ -95,6 +101,7 @@ unsigned wlan_nic(unsigned *irq)
     out32(0xcf8, 0x8000183cu);
     *irq = in32(0xcfc) & 0xff;
     return bar & 1 ? bar & 0xffe0 : 0;
+#endif
 }
 
 int wlan_query(struct wlan_info *w, u32 ticks)

@@ -1,7 +1,7 @@
 /* The drives' images on the SD card: listing, inserting and ejecting,
  * the boot list, and managing files on the card. */
 #include <ctype.h>
-#ifndef FP486_HOST
+#if !defined(FP486_HOST) && !defined(FP486_WIN)
 #include <dos.h>
 #include <i86.h>
 #endif
@@ -14,6 +14,12 @@
 #include "fp486.h"
 
 #include "../../seabios/src/hw/qmtech_cue.h"
+
+#ifdef FP486_WIN
+#define WITH_PUT ""
+#else
+#define WITH_PUT " with FP486 PUT"
+#endif
 
 /* ---- Helpers ------------------------------------------------------------ */
 
@@ -213,7 +219,7 @@ static const char *fdd_insert(const char *path, int read_only)
     if (f < 0)
         return "not a floppy image size the controller knows (720 KB, 1.44 MB, 2.88 MB, ...)";
     if (!e.contiguous)
-        return "the file is not contiguous (copy it to the card again with FP486 PUT)";
+        return "the file is not contiguous (copy it to the card again" WITH_PUT ")";
     if (!floppies[f].bios)
         out("Note: the BIOS reads only 720 KB, 1.44 MB and 2.88 MB disks; programs that drive the\n"
                "controller themselves read this %s one.\n", floppies[f].name);
@@ -355,7 +361,7 @@ static const char *cd_insert(const char *path)
         join_path(file, sizeof(file), dir, f->name);
         error = file_extent(file, &e);
         if (!error && !e.contiguous)
-            error = "not contiguous (copy it to the card again with FP486 PUT)";
+            error = "not contiguous (copy it to the card again" WITH_PUT ")";
         if (error) {
             static char message[CUE_NAME_LEN + 80];
             snprintf(message, sizeof(message), "%s: %s", f->name, error);
@@ -419,6 +425,9 @@ static int cd_no_wait;
 
 static void cd_settle(void)
 {
+#ifdef FP486_WIN
+    cd_no_wait = 1;     /* Windows looks for a new disc itself */
+#endif
     if (cd_no_wait)
         return;
     /* The note goes once the wait is over. */
@@ -512,7 +521,7 @@ int cmd_hdd(int argc, char **argv)
     else {
         error = file_extent(argv[0], &e);
         if (!error && !e.contiguous)
-            error = "the file is not contiguous (copy it to the card again with FP486 PUT)";
+            error = "the file is not contiguous (copy it to the card again" WITH_PUT ")";
         if (!error && (e.bytes % 512 || e.bytes < 1008u * 512))
             error = "too small for the IDE drive (at least one cylinder, 516,096 bytes)";
         if (error) {
@@ -559,6 +568,7 @@ void show_boot(void)
     out("\n");
 }
 
+#ifndef FP486_WIN
 /* Restart the PC: DOS's buffers and disk caches first. */
 void reboot(void)
 {
@@ -574,6 +584,7 @@ void reboot(void)
     for (;;)
         ;
 }
+#endif
 
 int cmd_boot(int argc, char **argv)
 {
@@ -851,6 +862,11 @@ int cmd_put(int argc, char **argv)
     }
     fseek(in, 0, SEEK_END);
     size = ftell(in);
+    if (size < 0) {
+        out("%s is larger than 2 GB.\n", argv[0]);
+        fclose(in);
+        return 1;
+    }
     fseek(in, 0, SEEK_SET);
     buffer = malloc(COPY_CHUNK);
     r = buffer ? f_open(&f, target, FA_WRITE | FA_CREATE_NEW) : FR_NOT_ENOUGH_CORE;
@@ -860,10 +876,12 @@ int cmd_put(int argc, char **argv)
     while (r == FR_OK && done < (u32)size) {
         u32 n = (u32)size - done < COPY_CHUNK ? (u32)size - done : COPY_CHUNK;
         UINT put;
-        if (fread(buffer, 1, n, in) != n) {
+        if (copy_stopped())
+            r = FR_TIMEOUT;
+        else if (fread(buffer, 1, n, in) != n)
             r = FR_INT_ERR;
+        if (r != FR_OK)
             break;
-        }
         r = f_write(&f, buffer, n, &put);
         done += n;
         out("\r%s: %3u%%", target, (u32)((unsigned long long)done * 100 / (u32)size));
@@ -877,7 +895,7 @@ int cmd_put(int argc, char **argv)
         f_unlink(target);
     }
     if (r != FR_OK) {
-        out("\r%s: %s\n", target, r == FR_INT_ERR ? "DOS read error" :
+        out("\r%s: %s\n", target, r == FR_INT_ERR ? "read error" : r == FR_TIMEOUT ? "stopped" :
                r == FR_DENIED ? "no contiguous free space of that size" : fs_error(r));
         return 1;
     }
@@ -923,6 +941,10 @@ int cmd_get(int argc, char **argv)
     }
     while (r == FR_OK && done < size) {
         UINT got;
+        if (copy_stopped()) {
+            r = FR_TIMEOUT;
+            break;
+        }
         r = f_read(&f, buffer, COPY_CHUNK, &got);
         if (r == FR_OK && fwrite(buffer, 1, got, dst) != got)
             r = FR_INT_ERR;
@@ -934,7 +956,9 @@ int cmd_get(int argc, char **argv)
     f_close(&f);
     free(buffer);
     if (fclose(dst) || r != FR_OK) {
-        out("\r%s: %s\n", target, r == FR_OK || r == FR_INT_ERR ? "DOS write error (disk full?)" : fs_error(r));
+        out("\r%s: %s\n", target, r == FR_TIMEOUT ? "stopped" :
+               r == FR_OK || r == FR_INT_ERR ? "write error (disk full?)" : fs_error(r));
+        remove(target);
         return 1;
     }
     out("\r%s: ", target);

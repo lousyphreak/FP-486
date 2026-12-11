@@ -4,6 +4,9 @@
 
 #include "card.h"
 
+/* In Windows' directory: open, unshared, while a program uses the card. */
+#define CLAIM_NAME "FP486.LCK"
+
 /* Output: the console, or while the UI runs an action, its messages. */
 int out(const char *format, ...);
 int outs(const char *text);
@@ -23,6 +26,9 @@ void show_synth(void);
 void show_video(void);
 void show_wlan(void);
 const char *slot_name(int slot, const struct slot *s);
+
+/* Whether the user has stopped a copy: the Windows program's Cancel. */
+int copy_stopped(void);
 
 /* Image kinds of files on the card, by name and size. */
 enum { KIND_OTHER, KIND_FLOPPY, KIND_HDD, KIND_CD };

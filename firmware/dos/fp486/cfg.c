@@ -81,6 +81,11 @@ const char *cfg_load(void)
     return NULL;
 }
 
+void cfg_forget(void)
+{
+    loaded = changed = 0;
+}
+
 const char *cfg_get(const char *key)
 {
     static char value[LINE_LEN];
