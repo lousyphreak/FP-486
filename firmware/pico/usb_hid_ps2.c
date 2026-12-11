@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "hardware/structs/powman.h"
 #include "pico/error.h"
 #include "pico/time.h"
 #include "tusb.h"
@@ -272,6 +273,35 @@ static void mouse_defaults(void)
     mouse_reported();
 }
 
+// The 486 sets its mouse up once, and not again when the mouse is plugged
+// back in or the Pico restarts. Its settings stay in a register that only
+// a power cycle clears: firmware loading wipes the RAM.
+static io_rw_32 *const kept_mouse = &powman_hw->scratch[0];
+enum { KEPT = 0x486 };
+
+static void mouse_keep(void)
+{
+    const uint16_t settings = mouse.reporting | mouse.remote << 1 | mouse.scaling << 2 |
+                              mouse.resolution << 3 | mouse.sample_rate << 8;
+    *kept_mouse = (uint32_t)KEPT << 16 | settings;
+}
+
+// Carry on as the 486 set the mouse up, if it did.
+static bool mouse_restore(void)
+{
+    const uint32_t kept = *kept_mouse;
+    const unsigned sample_rate = (kept >> 8) & 0xff;
+    if (kept >> 16 != KEPT || !(kept & 1) || !sample_rate)
+        return false;
+    mouse.reporting = true;
+    mouse.remote = (kept & 2) != 0;
+    mouse.scaling = (kept & 4) != 0;
+    mouse.resolution = (kept >> 3) & 3;
+    mouse.sample_rate = sample_rate;
+    mouse_reported();
+    return true;
+}
+
 static size_t mouse_command(uint8_t byte, uint8_t *reply)
 {
     reply[0] = ACK;
@@ -368,6 +398,8 @@ int usb_hid_ps2_command(enum ps2_device device, uint8_t byte)
 
     uint8_t reply[4];
     size_t size = device == PS2_KEYBOARD ? keyboard_command(byte, reply) : mouse_command(byte, reply);
+    if (device == PS2_MOUSE)
+        mouse_keep();
     ps2_queue_usb(device, reply, size);
     return PICO_OK;
 }
@@ -439,8 +471,10 @@ void tuh_hid_mount_cb(uint8_t address, uint8_t interface, const uint8_t *descrip
         mouse.endpoint = endpoint;
         mouse_defaults();
         ps2_select_usb(PS2_MOUSE, true);
-        const uint8_t bat[] = {BAT_OK, 0};
-        ps2_queue_usb(PS2_MOUSE, bat, sizeof(bat));
+        if (!mouse_restore()) {
+            const uint8_t bat[] = {BAT_OK, 0};
+            ps2_queue_usb(PS2_MOUSE, bat, sizeof(bat));
+        }
     }
 }
 
