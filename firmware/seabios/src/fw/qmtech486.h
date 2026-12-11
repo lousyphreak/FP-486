@@ -24,6 +24,7 @@
 void qmtech_memory_setup(void);
 void qmtech_uart_setup(void);
 void qmtech_pci_setup(void);
+void qmtech_cmos_setup(void);
 
 // qmtech_sd_setup mounts the images FP486.CFG on the SD card names (HDD.IMG,
 // FDD.IMG and CD.CUE or CD.ISO without one) for the IDE drive, the floppy

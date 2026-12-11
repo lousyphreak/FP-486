@@ -1,12 +1,16 @@
 // Platform setup for the QMTECH 486 Wishbone board.
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
+#include "biosvar.h" // GET_BDA
+#include "block.h" // getDrive
 #include "e820map.h"
 #include "hw/pci.h" // pci_config_writel
 #include "hw/pci_ids.h" // PCI_VENDOR_ID_INTEL
 #include "hw/pci_regs.h" // PCI_BASE_ADDRESS_4
 #include "hw/pcidevice.h" // pci_probe_devices
+#include "hw/rtc.h" // rtc_write
 #include "hw/serialio.h"
+#include "malloc.h" // LegacyRamSize
 #include "qmtech486.h"
 #include "util.h" // pirtable_setup
 #include "x86.h"
@@ -82,4 +86,43 @@ qmtech_pci_setup(void)
         }
     }
     pirtable_setup();
+}
+
+// The CMOS setup bytes as an AT BIOS leaves them. Windows 95's Setup takes
+// the memory size from 17h and 18h alone, and refuses to install where they
+// are zero; its IDE driver leaves a drive C that has no type in 12h to the
+// BIOS. Types 15 and up take a second byte, and 47 the geometry after it.
+void
+qmtech_cmos_setup(void)
+{
+    u32 ext = LegacyRamSize / 1024 - 1024, high = ext - 15 * 1024;
+    if (ext > 0xffff)
+        ext = 0xffff;
+    u8 i;
+    rtc_write(CMOS_FLOPPY_DRIVE_TYPE, (QmtechFloppyType ?: 4) << 4);
+    rtc_write(CMOS_EQUIPMENT_INFO, GET_BDA(equipment_list_flags));
+    rtc_write(CMOS_MEM_BASE_LOW, BUILD_LOWRAM_END / 1024 & 0xff);
+    rtc_write(CMOS_MEM_BASE_HIGH, (BUILD_LOWRAM_END / 1024) >> 8);
+    rtc_write(CMOS_MEM_EXTMEM_SETUP_LOW, ext);
+    rtc_write(CMOS_MEM_EXTMEM_SETUP_HIGH, ext >> 8);
+    struct drive_s *hd = getDrive(EXTTYPE_HD, 0);
+    if (hd) {
+        u16 cyl = hd->pchs.cylinder;
+        u8 params[] = { cyl, cyl >> 8, hd->pchs.head, 0xff, 0xff
+                        , 0xc0 | ((hd->pchs.head > 8) << 3)
+                        , cyl, cyl >> 8, hd->pchs.sector };
+        for (i = 0; i < sizeof(params); i++)
+            rtc_write(CMOS_DISK_DRIVE1_CYL + i, params[i]);
+    }
+    rtc_write(CMOS_DISK_DATA, hd ? 0xf0 : 0);
+    rtc_write(CMOS_DISK_DRIVE1_TYPE, hd ? 47 : 0);
+    u16 sum = 0;
+    for (i = CMOS_FLOPPY_DRIVE_TYPE; i < CMOS_CHECKSUM_HIGH; i++)
+        sum += rtc_read(i);
+    rtc_write(CMOS_CHECKSUM_HIGH, sum >> 8);
+    rtc_write(CMOS_CHECKSUM_LOW, sum);
+    rtc_write(CMOS_MEM_EXTMEM_LOW, ext);
+    rtc_write(CMOS_MEM_EXTMEM_HIGH, ext >> 8);
+    rtc_write(CMOS_MEM_EXTMEM2_LOW, high / 64);
+    rtc_write(CMOS_MEM_EXTMEM2_HIGH, (high / 64) >> 8);
 }

@@ -174,6 +174,8 @@ prepareboot(void)
     pmm_prepboot();
     malloc_prepboot();
     e820_prepboot();
+    if (CONFIG_QMTECH_486)
+        qmtech_cmos_setup();
 
     HaveRunPost = 2;
 
