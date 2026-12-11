@@ -1,5 +1,9 @@
 /build/
+/media/windows/
 __pycache__/
+
+# Local Roland synth ROM images
+/firmware/roland/
 
 # KiCad local state and backups
 *.kicad_prl
