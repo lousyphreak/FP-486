@@ -6,6 +6,7 @@
 // This file may be distributed under the terms of the GNU LGPLv3 license.
 
 #include "biosvar.h" // GET_LOW
+#include "fw/qmtech486.h" // QMTECH_PICO_STATUS
 #include "output.h" // dprintf
 #include "pic.h" // pic_eoi1
 #include "ps2port.h" // ps2_kbd_command
@@ -247,10 +248,14 @@ __ps2_command(int aux, int command, u8 *param)
         if (ret)
             goto fail;
 
-        // Receive parameters.
-        ret = ps2_recvbyte(aux, 0, 4000);
-        if (ret < 0)
-            goto fail;
+        // Receive parameters. Keys let go just now may come ahead of the
+        // self test's result.
+        u32 end = timer_calc(4000);
+        do {
+            ret = ps2_recvbyte(aux, 0, 4000);
+            if (ret < 0)
+                goto fail;
+        } while (ret != 0xaa && ret != 0xfc && !timer_check(end));
         param[0] = ret;
         if (receive > 1) {
             ret = ps2_recvbyte(aux, 0, 500);
@@ -449,6 +454,9 @@ ps2_check_event(void)
 static void
 ps2_keyboard_setup(void *data)
 {
+    u8 ctr = (I8042_CTR_AUXDIS | I8042_CTR_XLATE
+              | (CONFIG_HARDWARE_IRQ ? I8042_CTR_KBDINT : 0));
+
     // flush incoming keys (also verifies port is likely present)
     int ret = i8042_flush();
     if (ret)
@@ -489,36 +497,39 @@ ps2_keyboard_setup(void *data)
     /* reset keyboard and self test  (keyboard side) */
     int spinupdelay = romfile_loadint("etc/ps2-keyboard-spinup", 0);
     u32 end = timer_calc(spinupdelay);
+    u32 linkend = timer_calc(QMTECH_PICO_RESTART);
     for (;;) {
+        // The keyboard is on the Pico, which may be restarting.
+        int restarts = CONFIG_QMTECH_486 && !timer_check(linkend)
+            && !(inb(QMTECH_PICO_STATUS) & QMTECH_PICO_LINK);
         ret = ps2_kbd_command(ATKBD_CMD_RESET_BAT, param);
         if (!ret)
             break;
-        if (timer_check(end)) {
+        if (!restarts && timer_check(end)) {
             if (spinupdelay)
                 warn_timeout();
-            return;
+            goto fail;
         }
         yield();
     }
     if (param[0] != 0xaa) {
         dprintf(1, "keyboard self test failed (got %x not 0xaa)\n", param[0]);
-        return;
+        goto fail;
     }
 
     /* Disable keyboard */
     ret = ps2_kbd_command(ATKBD_CMD_RESET_DIS, NULL);
     if (ret)
-        return;
+        goto fail;
 
     // Set scancode command (mode 2)
     param[0] = 0x02;
     ret = ps2_kbd_command(ATKBD_CMD_SSCANSET, param);
     if (ret)
-        return;
+        goto fail;
 
     // Keyboard Mode: disable mouse, scan code convert, enable kbd IRQ
-    Ps2ctr = (I8042_CTR_AUXDIS | I8042_CTR_XLATE
-              | (CONFIG_HARDWARE_IRQ ? I8042_CTR_KBDINT : 0));
+    Ps2ctr = ctr;
 
     /* Enable keyboard */
     ret = ps2_kbd_command(ATKBD_CMD_ENABLE, NULL);
@@ -526,6 +537,14 @@ ps2_keyboard_setup(void *data)
         return;
 
     dprintf(1, "PS2 keyboard initialized\n");
+    return;
+
+fail:
+    // Leave the controller ready for a keyboard that answers later. Windows
+    // keeps the keyboard interrupt and translation as it finds them, and
+    // without the interrupt a key blocks the mouse too.
+    Ps2ctr = ctr;
+    i8042_command(I8042_CMD_CTL_WCTR, &ctr);
 }
 
 void

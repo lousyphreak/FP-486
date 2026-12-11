@@ -21,6 +21,12 @@
 #define QMTECH_VIRGE_IRQ 10
 #define QMTECH_PIIX_PIRQB 0x61
 
+// The Pico link's status (docs/pico-link.md), and how long in ms the Pico
+// may take to come back from a hang.
+#define QMTECH_PICO_STATUS 0x55e
+#define QMTECH_PICO_LINK 0x80
+#define QMTECH_PICO_RESTART 12000
+
 void qmtech_memory_setup(void);
 void qmtech_uart_setup(void);
 void qmtech_pci_setup(void);
