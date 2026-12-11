@@ -567,6 +567,65 @@ int main(int argc, char **argv) {
     wait_for("a frame after the new session", [] { return bool(t.irq); }, 1000);
     Bytes after;
     CHECK(receive(after) && after.size() == 200, "no frame after the new session");
+
+    // The Pico that came back gets the network again, ahead of the guest's
+    // next command. A disconnect ends that.
+    auto answer = [](uint8_t token) {
+        Bytes reply = {PACKET_REPLY, token, 6, 0, 0, 0};
+        pico.replies.push_back(reply);
+    };
+    auto restart = [] {
+        pico.silent = true;
+        wait_for("the link to drop", [] { return !(inb(0x55e) & 0x80); }, 300000);
+        pico.commands.clear();
+        pico.silent = false;
+        wait_for("the link to return", [] { return (inb(0x55e) & 0x80) != 0; }, 50000);
+    };
+    auto is_join = [&](const std::pair<uint8_t, Bytes> &c) {
+        return c.first == 255 && std::memcmp(c.second.data(), cmd, 15) == 0;
+    };
+    auto submit = [](std::initializer_list<uint8_t> bytes) {
+        outb(0x55e, 1);
+        for (uint8_t b : bytes) outb(0x55d, b);
+        outb(0x55e, 2);
+    };
+    run_us(100);
+    CHECK(pico.commands.size() == 2 && is_join(pico.commands.back()), "no join after the Pico returned");
+    CHECK(!(inb(0x55e) & 1), "the join shows as the guest's command");
+    answer(255);
+    run_us(100);
+    for (int n = 0; n < 300; n++) {  // past the tokens' wrap
+        size_t had = pico.commands.size();
+        submit({1});
+        static size_t want;
+        want = had + 1;
+        wait_for("a command after the join", [] { return pico.commands.size() >= want; }, 200);
+        CHECK(pico.commands.back().second[0] == 1 && pico.commands.back().first != 255, "command %d: op %u token %u",
+              n, pico.commands.back().second[0], pico.commands.back().first);
+        answer(pico.commands.back().first);
+        wait_for("its reply", [] { return (inb(0x55e) & 3) == 2; }, 200);
+    }
+    // A command the guest gave while the Pico was away waits for the join.
+    pico.silent = true;
+    wait_for("the link to drop", [] { return !(inb(0x55e) & 0x80); }, 300000);
+    pico.commands.clear();
+    submit({1});
+    pico.silent = false;
+    wait_for("the link to return", [] { return (inb(0x55e) & 0x80) != 0; }, 50000);
+    run_us(100);
+    CHECK(pico.commands.size() == 1 && is_join(pico.commands[0]), "the join does not come first");
+    answer(255);
+    run_us(100);
+    CHECK(pico.commands.size() == 2 && pico.commands[1].second[0] == 1, "the waiting command did not follow");
+    answer(pico.commands.back().first);
+    wait_for("its reply", [] { return (inb(0x55e) & 3) == 2; }, 200);
+    submit({3});
+    run_us(100);
+    answer(pico.commands.back().first);
+    wait_for("the disconnect's reply", [] { return (inb(0x55e) & 3) == 2; }, 200);
+    restart();
+    run_us(200);
+    CHECK(pico.commands.empty(), "a join after a disconnect");
     CHECK(pico.bad_requests == 0, "%ld malformed requests", pico.bad_requests);
     std::printf("%s seed %u: %ld exchanges, %zu frames sent, %d errors\n", errors ? "FAILED" : "PASSED", seed,
                 pico.exchanges, pico.tx_frames.size(), errors);

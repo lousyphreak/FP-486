@@ -100,6 +100,14 @@ module pico_peripherals #(
     logic [7:0] command_ram [0:COMMAND_BYTES-1];
     logic [7:0] command_count, command_token;
     logic command_pending, reply_ready;
+    // The last connect, kept for a Pico that restarts: it comes back knowing
+    // no network, and neither the BIOS nor a driver would name it again. A
+    // new session sends it ahead of the guest's commands, under a token of
+    // its own. A disconnect forgets it.
+    localparam logic [7:0] OP_CONNECT = 2, OP_DISCONNECT = 3, JOIN_TOKEN = 255;
+    logic [7:0] join_ram [0:COMMAND_BYTES-1];
+    logic [7:0] command_op;
+    logic join_kept, join_pending, send_join;
     logic [9:0] reply_read;
     logic [7:0] control_ram [0:CONTROL_BYTES-1];
     logic [7:0] control_byte;
@@ -129,6 +137,10 @@ module pico_peripherals #(
     logic [7:0] edid_block, edid_token, reset_token;
     logic [6:0] edid_index;
     logic [7:0] edid_ram [0:127];
+
+    function automatic logic [7:0] next_command(input logic [7:0] token);
+        return token == JOIN_TOKEN - 1 ? 8'd1 : token + 1'b1;
+    endfunction
 
     function automatic logic [7:0] next_token(input logic [7:0] token);
         return token == 255 ? 8'd1 : token + 1'b1;
@@ -180,7 +192,8 @@ module pico_peripherals #(
         else if (frame_offset < UART)
             send_byte = header[8*frame_offset[4:0] +: 8];
         else if (frame_offset >= NET_COMMAND && frame_offset < 8'(NET_COMMAND + COMMAND_BYTES))
-            send_byte = command_pending ? command_ram[7'(frame_offset - NET_COMMAND)] : 8'h00;
+            send_byte = send_join ? join_ram[7'(frame_offset - NET_COMMAND)] :
+                        command_pending ? command_ram[7'(frame_offset - NET_COMMAND)] : 8'h00;
         else if (frame_offset == NET_LENGTH)
             send_byte = send_length[7:0];
         else if (frame_offset == NET_LENGTH + 1)
@@ -226,6 +239,9 @@ module pico_peripherals #(
             command_count <= 0;
             command_token <= 0;
             command_pending <= 0;
+            join_kept <= 0;
+            join_pending <= 0;
+            send_join <= 0;
             reply_ready <= 0;
             reply_read <= 0;
             wlan_link <= 0;
@@ -285,14 +301,25 @@ module pico_peripherals #(
                 if (io_sel[1] && command_count != 8'(COMMAND_BYTES)) begin
                     command_ram[7'(command_count)] <= io_wdata[15:8];
                     command_count <= command_count + 1'b1;
+                    if (command_count == 0)
+                        command_op <= io_wdata[15:8];
+                    if (command_count == 0 ? io_wdata[15:8] == OP_CONNECT : command_op == OP_CONNECT) begin
+                        join_ram[7'(command_count)] <= io_wdata[15:8];
+                        join_kept <= 0;
+                        join_pending <= 0;
+                    end
                 end
                 if (io_sel[2] && io_wdata[16]) begin
                     command_count <= 0;
                     reply_read <= 0;
                 end
                 if (io_sel[2] && io_wdata[17]) begin
-                    command_token <= next_token(command_token);
+                    command_token <= next_command(command_token);
                     command_pending <= 1;
+                    if (command_op == OP_CONNECT || command_op == OP_DISCONNECT) begin
+                        join_kept <= command_op == OP_CONNECT;
+                        join_pending <= 0;
+                    end
                     reply_ready <= 0;
                     reply_read <= 0;
                 end
@@ -318,8 +345,9 @@ module pico_peripherals #(
 
             case (state)
                 PREPARE: if (!frame_busy && !nic_rx_busy) begin
+                    send_join <= join_pending;
                     header <= {
-                        command_pending ? command_token : 8'b0,
+                        join_pending ? JOIN_TOKEN : command_pending ? command_token : 8'b0,
                         reset_pending ? reset_token : 8'b0, edid_block, edid_busy ? edid_token : 8'b0,
                         rtc_output, rtc_pending ? rtc_token : 8'b0,
                         ps2_output[1], ps2_pending[1] ? ps2_token[1] : 8'b0,
@@ -392,6 +420,8 @@ module pico_peripherals #(
                     state <= PREPARE;
                     if (reply_ok) begin
                         online <= 1;
+                        if (!online)
+                            join_pending <= join_kept;
                         hdmi_present <= reply_flags[3];
                         if (!reply_flags[3])
                             edid_ok <= 0;
@@ -434,6 +464,8 @@ module pico_peripherals #(
                                          packet_head[7], packet_head[8], packet_head[9]};
                             mac_valid <= 1;
                         end
+                        if (carry_control && packet_head[1] == JOIN_TOKEN)
+                            join_pending <= 0;
                         if (carry_control && command_pending && packet_head[1] == command_token) begin
                             command_pending <= 0;
                             reply_ready <= 1;

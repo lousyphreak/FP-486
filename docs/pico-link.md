@@ -80,7 +80,7 @@ Calendar bytes are second, minute, hour, weekday (Sunday = 1), day, month, year 
 
   SeaBIOS sends a connect at power-on from FP486.CFG's `WLAN_SSID` and `WLAN_KEY`. `FP486 WLAN` shows, scans, joins and leaves. The Pico service console keeps its own Wi-Fi diagnostics.
 
-The FPGA waits up to 250 ms for the Pico at power-on before releasing the CPU. If the link drops, the FPGA releases the bus, allows the Pico to retire the interrupted transfer, and exchanges a new session marker. The PC RTC keeps running during a link interruption.
+The FPGA waits up to 250 ms for the Pico at power-on before releasing the CPU. If the link drops, the FPGA releases the bus, allows the Pico to retire the interrupted transfer, and exchanges a new session marker. The PC RTC keeps running during a link interruption. A Pico restart, for a firmware update or after a freeze, only interrupts its devices: PS/2 devices keep their settings, the firmware gives a USB mouse its settings back, and the FPGA sends the last connect command again, because the Pico forgets the network. That connect goes ahead of a command of the guest's and uses token 255, which guest commands never get, so its reply does not reach the guest. A disconnect clears it.
 
 ## Hardware acceptance
 
