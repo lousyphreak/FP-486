@@ -88,6 +88,8 @@ The default build has an S3 ViRGE/DX (86C375) at 00:02.0, the PCI 2D and 3D acce
 
 Programs see a vertical retrace in step with HDMI's 60 Hz in every mode, so a game that flips its frame buffers at the retrace never shows one it is drawing. VGA's text and 320×200 modes ran at 70 Hz on a monitor, and some games take their speed from that. `FP486 VIDEO /70`, or the setup screen's Display page, gives modes faster than 60 Hz their own rate (they may then flicker), until `FP486 VIDEO /60` or a reset of the PC. The setting is bit 0 of port 528h.
 
+A mode 1280 pixels wide fills the frame, and 1280×720 shows pixel for pixel. [tools/s3virge_720p.py](tools/s3virge_720p.py) patches S3's Windows 3.1 driver to offer 1280×720 in place of 1280×1024. [tools/s3w95_720p.py](tools/s3w95_720p.py) makes a driver floppy for Windows 95: S3's driver with 1280×720 added, and a monitor for the HDMI output.
+
 `VIDEO=vga` builds the earlier VGA instead ([rtl/video/vga_display.sv](rtl/video/vga_display.sv)), run by SeaVGABIOS. It has the VESA extension's registers at 540h–550h, VGA planar memory at F7C0000 and the VESA frame buffer at F800000, and no PCI function.
 
 ## Network
