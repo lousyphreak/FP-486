@@ -27,8 +27,6 @@
 //     them to two variables the last write sets.
 //   - The CRTC offset counts 8-byte units at 24 bpp too (86Box: 3/4 of it).
 //   - No PCI capability bytes above the header.
-//   - SR09 bit 7: with MMIO enabled, port accesses to SR08 and up and CR19
-//     and up are ignored and read FFh (86Box does not implement the bit).
 //   - 2D transparency (19.3, CMD_SET bit 9) only for image transfers, colour
 //     only at 8 and 16 bpp, comparing the pixel. 86Box also keys screen
 //     sources and 24 bpp, and compares the whole rest of the image dword.
@@ -524,14 +522,6 @@ void test_regs(int steps) {
                (port == crtc_port(5) && st.cr_index >= 0x19);
     };
     for (int i = 0; i < steps; i++) {
-        if (st.pci_mem && chance(0.03)) {
-            // What a driver does after setting SR09 bit 7: reach the extended
-            // registers through MMIO, here to clear it again.
-            mem_write(alias(0x3c4), 2, 0x0608);
-            mem_write(alias(0x3c4), 2, (uint16_t) (rnd(128) << 8 | 0x09));
-            st.sr_index = 9;
-            continue;
-        }
         if (st.pci_mem && chance(0.1)) {
             // Extended registers through the VGA alias, bytes and words.
             int kind = (int) rnd(6);

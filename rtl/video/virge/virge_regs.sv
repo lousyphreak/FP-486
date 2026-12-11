@@ -15,10 +15,9 @@
 //   CR36 (7-2), CR37, CR68, CR6F  writable only when CR39 = A5h
 // Locks gate writes only. CR2D-CR30 are read-only identification.
 //
-// SR09 bit 7 (MMIO only, 17-1 and 15.1): while MMIO is enabled, port
-// accesses to the extended registers (SR08 and up, CR19 and up) are ignored
-// and read as FFh. The standard VGA registers and the index registers stay
-// reachable through ports, and everything stays reachable through MMIO.
+// SR09 bit 7 (MMIO only, 17-1 and 15.1) is stored and has no effect. The
+// databook has it take the extended registers off the ports, but S3's
+// Windows 95 driver sets it and goes on programming them through ports.
 module virge_regs (
     input  wire clk, reset,
     // MM8504/CR66 engine reset: restores the memory port controller registers.
@@ -26,7 +25,6 @@ module virge_regs (
     // Byte register port, ports 3B0h-3DFh.
     input  wire io_write,
     input  wire io_read,
-    input  wire io_pio,                // the access came through a port, not MMIO
     input  wire [9:0] io_port,
     input  wire [7:0] io_wdata,
     output logic io_hit,
@@ -87,9 +85,8 @@ module virge_regs (
             cr_writable = 1'b1;
     end
     wire [7:0] cr_value = cr_index == 8'h36 ? {io_wdata[7:2], cr[8'h36][1:0]} : io_wdata;
-    wire pio_blocked = io_pio && sr[5'h09][7] && cr[8'h53][4:3] != 2'b00;
-    wire sr_extended = sr_index >= 8'h08 && !pio_blocked;
-    wire cr_extended = cr_index >= 8'h19 && !pio_blocked;
+    wire sr_extended = sr_index >= 8'h08;
+    wire cr_extended = cr_index >= 8'h19;
 
     // The hardware cursor's position takes effect with the write to CR48
     // (18-14). Its colours are two stacks of three bytes behind CR4A and

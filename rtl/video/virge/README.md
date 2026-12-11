@@ -359,7 +359,7 @@ Where the emulators and the databook part ways, the core follows the databook. T
   - The S3d FIFO carries S3d register writes and image data.
   - MM8504, MM850C, the DMA registers and PCI configuration bypass both.
   - Reads of anything on the command path wait for that FIFO to drain. S3d register reads answer at once (undefined while the engine is busy, 15.3).
-- **SR09 bit 7.** With MMIO enabled, port accesses to SR08 and up and CR19 and up are ignored and read FFh. MMIO's VGA alias still reaches them. 86Box does not implement the bit.
+- **SR09 bit 7.** Here the core follows S3's software instead. The databook has the bit take SR08 and up and CR19 and up off the ports, but the Windows 95 driver sets it for the desktop and still programs them through ports, and so does the video BIOS's mode set when a DOS box goes full screen. The bit is stored and has no effect, as in 86Box.
 - **Address decode.**
   - New MMIO sits at BAR0 + 16 MiB (CR59 bits 7–2).
   - For linear windows of 1 MiB and up, video memory sees host address bits 21–0; the window size only sets the comparator.

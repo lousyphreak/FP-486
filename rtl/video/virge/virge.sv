@@ -203,12 +203,12 @@ module virge #(
     wire last_lane = (lanes_left & ~lane_bit) == 4'b0000;
 
     wire gc_wr_ready, gc_wr_idle;
-    wire seq_io = !cmd_empty && (cmd_head.kind == CMD_IO || cmd_head.kind == CMD_PIO);
+    wire seq_io = !cmd_empty && cmd_head.kind == CMD_IO;
     wire seq_reg = !cmd_empty && cmd_head.kind == CMD_REGISTER;
     always_comb begin
         case (cmd_head.kind)
             CMD_MEMORY: cmd_pop = !cmd_empty && gc_wr_ready;
-            CMD_IO, CMD_PIO: cmd_pop = !cmd_empty && (last_lane || lanes_left == 4'b0000);
+            CMD_IO: cmd_pop = !cmd_empty && (last_lane || lanes_left == 4'b0000);
             default: cmd_pop = !cmd_empty;
         endcase
     end
@@ -254,7 +254,7 @@ module virge #(
                 T_IO, T_VGA_ALIAS: begin
                     host_ready = !cmd_full;
                     cmd_push = !cmd_full;
-                    cmd_in.kind = target == T_IO ? CMD_PIO : CMD_IO;
+                    cmd_in.kind = CMD_IO;
                     cmd_in.addr = {12'h0, host_addr[9:2]};
                 end
                 T_MMIO_REG: begin
@@ -321,7 +321,7 @@ module virge #(
     virge_regs regs (
         .clk, .reset, .engine_reset,
         .io_write, .io_read,
-        .io_pio(state == H_IO_READ ? rd_target == T_IO : cmd_head.kind == CMD_PIO), .io_port, .io_wdata,
+        .io_port, .io_wdata,
         .io_hit(ext_io_hit), .io_rdata(ext_io_rdata),
         .mmio_write, .mmio_addr, .mmio_sel(cmd_head.sel), .mmio_wdata(cmd_head.data), .mmio_rdata,
         .cfg_write(cfg_write_direct), .cfg_addr, .cfg_sel(host_sel), .cfg_wdata(host_wdata), .cfg_rdata,

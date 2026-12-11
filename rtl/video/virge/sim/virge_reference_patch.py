@@ -21,12 +21,6 @@ EDITS = [
      "    /* Wake up FIFO thread if moving from idle */\n"
      "    thread_set_event(virge->wake_fifo_thread);\n}",
      "static void fifo_thread(void *param);\nstatic int tb_fifo_draining;\n\n"
-     "/* Databook 17-1, 15.1: with SR09 bit 7 set and MMIO enabled, port accesses\n"
-     "   to the extended registers are ignored. virge_ref_env.c sets\n"
-     "   tb_pio_access around port accesses. */\n"
-     "extern int tb_pio_access;\n"
-     "#define TB_PIO_BLOCKED(svga) (tb_pio_access && ((svga)->seqregs[0x09] & 0x80) && \\\n"
-     "                              ((svga)->crtc[0x53] & 0x18))\n\n"
      "static __inline void\nwake_fifo_thread(virge_t *virge)\n{\n"
      "    fifo_thread(virge);\n}"),
     ("    while (virge->fifo_thread_run) {\n"
@@ -45,8 +39,6 @@ EDITS = [
     # above SR1F; they read as 0.
     ("        case 0x3c5:\n            if (svga->seqaddr >= 0x10) {",
      "        case 0x3c5:\n"
-     "            if ((svga->seqaddr >= 0x08) && TB_PIO_BLOCKED(svga))\n"
-     "                return;\n"
      "            if (svga->seqaddr == 0x08) {\n"
      "                svga->seqregs[0x08] = val;\n"
      "                return;\n"
@@ -56,15 +48,8 @@ EDITS = [
      "                return;\n"
      "            if (svga->seqaddr >= 0x10) {"),
     ("            if (svga->seqaddr >= 8)\n                ret = svga->seqregs[svga->seqaddr];",
-     "            if ((svga->seqaddr >= 0x08) && TB_PIO_BLOCKED(svga))\n                ret = 0xff;\n"
-     "            else if (svga->seqaddr >= 0x20)\n                ret = 0x00;\n"
+     "            if (svga->seqaddr >= 0x20)\n                ret = 0x00;\n"
      "            else if (svga->seqaddr >= 8)\n                ret = svga->seqregs[svga->seqaddr];"),
-
-    ("        case 0x3d5:\n            if ((svga->crtcreg < 7) && (svga->crtc[0x11] & 0x80))",
-     "        case 0x3d5:\n"
-     "            if ((svga->crtcreg >= 0x19) && TB_PIO_BLOCKED(svga))\n"
-     "                return;\n"
-     "            if ((svga->crtcreg < 7) && (svga->crtc[0x11] & 0x80))"),
 
     # Databook 18-7, 18-8, 18-26, 18-29: CR36 bits 7-2, CR37, CR68 and CR6F
     # are written only after A5h is written to CR39 (CR37 does not use the
@@ -94,10 +79,6 @@ EDITS = [
      "                return;\n"),
     ("        case 0x3d5:\n            switch (svga->crtcreg) {\n                case 0x2d:",
      "        case 0x3d5:\n"
-     "            if ((svga->crtcreg >= 0x19) && TB_PIO_BLOCKED(svga)) {\n"
-     "                ret = 0xff;\n"
-     "                break;\n"
-     "            }\n"
      "            if (svga->crtcreg >= 0xa0) {\n"
      "                ret = 0x00;\n"
      "                break;\n"

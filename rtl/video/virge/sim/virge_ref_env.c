@@ -343,24 +343,15 @@ void io_removehandler(uint16_t base, uint16_t size,
             memset(&io_table[p], 0, sizeof io_table[p]);
 }
 
-// Set while a port access runs, for the patched card's SR09 bit 7 check;
-// MMIO register accesses reach the same handlers with it clear.
-int tb_pio_access;
-
 void ref_io_write(uint16_t port, uint8_t val)
 {
-    tb_pio_access = 1;
     if (io_table[port].outb)
         io_table[port].outb(port, val, io_table[port].priv);
-    tb_pio_access = 0;
 }
 
 uint8_t ref_io_read(uint16_t port)
 {
-    tb_pio_access = 1;
-    uint8_t ret = io_table[port].inb ? io_table[port].inb(port, io_table[port].priv) : 0xff;
-    tb_pio_access = 0;
-    return ret;
+    return io_table[port].inb ? io_table[port].inb(port, io_table[port].priv) : 0xff;
 }
 
 // --------------------------------------------------------------------- PCI

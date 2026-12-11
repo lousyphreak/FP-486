@@ -26,10 +26,10 @@ package virge_pkg;
 
     // A write on the command path: an MMIO register block, a write to video
     // memory through the VGA aperture or the linear window, or a VGA-style
-    // register write through the MMIO alias (CMD_IO) or a port (CMD_PIO).
+    // register write through a port or the MMIO alias (CMD_IO).
     // addr holds the CPU address inside the memory window (dword aligned),
     // the MMIO offset, or the port. Memory writes also carry the CPU bank.
-    typedef enum logic [1:0] {CMD_REGISTER, CMD_MEMORY, CMD_IO, CMD_PIO} command_kind_t;
+    typedef enum logic [1:0] {CMD_REGISTER, CMD_MEMORY, CMD_IO} command_kind_t;
     typedef struct packed {
         command_kind_t kind;
         logic [5:0]    bank;
