@@ -3985,6 +3985,17 @@ void test_display() {
     enhanced_mode(160, 1024, 160, 0x00);
     hw_cursor(1280, 1024);
     compare_frame("1280x1024x8", 1280, 1024, 1, true);
+    // The same picture interlaced (CR42 bit 5), 512 lines to a field.
+    if (!std::getenv("VIRGE_ONLY")) {
+        std::vector<uint32_t> progressive = tb->picture;
+        enhanced_mode(160, 512, 160, 0x00);
+        set_cr(0x42, 0x20);
+        while (tb->py != 749) tb->tick();
+        tb->next_frame();
+        tb->next_frame();
+        CHECK(tb->picture == progressive, "1280x1024x8 interlaced differs");
+        set_cr(0x42, 0x00);
+    }
     enhanced_mode(200, 600, 200, 0x50);
     hw_cursor(800, 600);
     compare_frame("800x600x16", 800, 600, 1, true);

@@ -157,6 +157,9 @@ module virge_display #(
             default: d.width = 12'({chars, 3'b000}) << cfg.cr43[7];
         endcase
         d.height = {cfg.cr5e[1], vga.crtc[7][6], vga.crtc[7][1], vga.crtc[5'h12]} + 11'd1;
+        // Interlaced (CR42 bit 5), the CRTC counts one field's lines; the
+        // picture is both fields'.
+        if (cfg.cr42[5]) d.height = {d.height[9:0], 1'b0};
         d.line_compare = {cfg.cr5e[6], cr9[6], vga.crtc[7][4], vga.crtc[5'h18]};
         d.max_scan = cr9[4:0];
         d.preset_scan = vga.crtc[8][4:0];
