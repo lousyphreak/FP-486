@@ -58,9 +58,10 @@
 // identification state; on the SB16 D1h/D3h only set the flag D8h reports;
 // the 2-bit ADPCM step for code 0 at the top scale is 16 where DOSBox's table
 // says 6. The write-status busy bit is real: it is set during the reset,
-// high-speed mode, an E2h byte waiting for DMA, the E3h string, a full MIDI
-// queue and a rate computation (at most 50 clocks after 40h/41h or a
-// transfer start), and writes while it is set are lost. One F2h and one 80h
+// high-speed mode, an E2h byte waiting for DMA, the E3h string, a rate
+// computation (at most 50 clocks after 40h/41h or a transfer start), and while
+// the next byte is a MIDI byte and the MIDI queue is full. Writes while it is
+// set are lost. One F2h and one 80h
 // can wait at a time.
 module sb_dsp #(parameter int WB_HZ = 100_000_000) (
     input  wire        clk, reset, cyc, stb, we,
@@ -111,8 +112,12 @@ module sb_dsp #(parameter int WB_HZ = 100_000_000) (
     logic reset_held, highspeed, identify_pending, midi_uart, rate_busy;
     logic [$clog2(RESET_CLOCKS+1)-1:0] reset_count;
     logic [5:0] string_left;
+    // A full MIDI queue holds up only the DSP's own MIDI bytes: the MPU-401
+    // shares the queue, and its device reset fills it for about 30 ms.
+    // Creative's Windows 3.1 driver resets the MPU-401 and sends E3h at once.
+    wire midi_wait;
     wire busy = reset_held || reset_count != 0 || highspeed || identify_pending || string_left != 0 ||
-                !midi_ready || rate_busy;
+                midi_wait || rate_busy;
     wire access = cyc && stb && !reset;
     wire write_reset = access && we && addr == 2'd1 && sel2;
     wire assert_reset = write_reset && reset_wdata && !reset_held;
@@ -139,6 +144,7 @@ module sb_dsp #(parameter int WB_HZ = 100_000_000) (
     logic [1:0] args_left, arg_pos;
     wire command_byte = write_byte && !midi_uart;
     wire [1:0] new_length = command_length(byte_in, sb16);
+    assign midi_wait = !midi_ready && (midi_uart || args_left != 0 && command == 8'h38);
     wire exec = command_byte && (args_left == 0 ? new_length == 0 : args_left == 1);
     wire [7:0] op = args_left == 0 ? byte_in : command;
     // DOSBox's in.data[0..2]: the arguments, the last one still on the bus.

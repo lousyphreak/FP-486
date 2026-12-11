@@ -1,6 +1,7 @@
 // Drives the SB Pro DSP and MPU-401 through their I/O ports and checks the
 // shared MIDI port's byte strobe and 8N1 line.
 #include "Vmidi_tb.h"
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -162,6 +163,31 @@ int main() {
     CHECK(dsp_write_status() & 0x80, "DSP busy while the queue is full");
     ticks(BIT * 10 * 60);
     expect_bytes(want, "interleaved burst");
+
+    // An MPU reset's device reset fills the queue. The DSP is busy then only
+    // for a MIDI byte of its own: Creative's Windows 3.1 driver resets the
+    // MPU and sends E3h at once, without looking at the busy bit.
+    dsp_full_reset();
+    mpu_command(0xff);
+    ticks(1000);
+    CHECK(!(dsp_write_status() & 0x80), "DSP busy with the MPU's bytes");
+    io(true, true, 3, 1, 0xe3);
+    for (const char *c = "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992."; ; ++c) {
+        int got = dsp_get();
+        CHECK(got == *c, "E3h string");
+        if (got != *c || !*c) break;
+    }
+    CHECK(!(dsp_write_status() & 0x80), "DSP busy before 38h");
+    io(true, true, 3, 1, 0x38);
+    CHECK(dsp_write_status() & 0x80, "DSP not busy with the queue full before 38h's byte");
+    dsp_write(0x7e);
+    ticks(BIT * 10 * 120);
+    for (std::vector<int> *v : {&strobe, &line}) {
+        auto at = std::find(v->begin(), v->end(), 0x7e);
+        CHECK(at != v->end(), "38h byte missing");
+        if (at != v->end()) v->erase(at);
+    }
+    expect_bytes(device_reset(), "MPU reset around a DSP byte");
 
     std::printf("%s: %d errors\n", errors ? "FAILED" : "PASSED", errors);
     return errors != 0;
