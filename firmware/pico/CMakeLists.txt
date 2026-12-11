@@ -17,6 +17,7 @@ pico_sdk_init()
 set(DIRTYJTAG_DIR "${CMAKE_CURRENT_LIST_DIR}/pico-dirtyJtag")
 add_executable(fp486
     cpu_reset.c
+    crash.c
     hdmi.c
     main.c
     net.c
@@ -39,8 +40,10 @@ target_link_libraries(fp486 PRIVATE
     pico_stdlib
     pico_cyw43_arch_lwip_poll
     hardware_dma
+    hardware_exception
     hardware_i2c
     hardware_pio
+    hardware_watchdog
     tinyusb_host
     tinyusb_pico_pio_usb
 )
@@ -54,6 +57,8 @@ target_compile_definitions(fp486 PRIVATE
     PICO_ENABLE_USB_RESET_VIA_BAUD_RATE=0
     PICO_USB_RESET_SUPPORT_MS_OS_20_DESCRIPTOR=1
     PICO_USB_RESET_MS_OS_20_DESCRIPTOR_ITF=3
+    PICO_PANIC_FUNCTION=fp486_panic
+    PICO_PANIC_FUNCTION_DOES_NOT_RETURN=1
 )
 pico_enable_stdio_uart(fp486 0)
 pico_enable_stdio_usb(fp486 1)

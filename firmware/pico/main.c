@@ -8,6 +8,7 @@
 #include "pico/stdlib.h"
 #include "tusb.h"
 #include "cpu_reset.h"
+#include "crash.h"
 #include "hdmi.h"
 #include "net.h"
 #include "pico_link.h"
@@ -21,6 +22,7 @@
 
 static void poll_peripherals(void)
 {
+    crash_alive();
     pico_link_poll();
     ps2_poll();
     tuh_task_ext(0, false);
@@ -469,6 +471,7 @@ static void run_command(char *command)
              "serial [port [loop|data]]  Guest serial status and loopback\n"
              "hdmi [edid block]  Show hot-plug status or read EDID\n"
              "link [frames|stop]  Pico–FPGA link bring-up\n"
+             "crash [hang|stop|fault|panic]  Show why the Pico last restarted by itself, or make it\n"
              "sreset      Pulse the 486 soft-reset pin\n"
              "ps2 <kbd|mouse> [byte [parameter]]  Read data or send hex bytes\n"
              "key <byte>...  Type scan code set 2 bytes into the 486's keyboard");
@@ -486,6 +489,10 @@ static void run_command(char *command)
         run_hdmi_command(command + (command[4] ? 5 : 4));
     else if (!strcmp(command, "link") || !strncmp(command, "link ", 5))
         pico_link_command(command + (command[4] ? 5 : 4));
+    else if (!strcmp(command, "crash"))
+        crash_print();
+    else if (!strncmp(command, "crash ", 6))
+        crash_test(command + 6);
     else if (!strcmp(command, "sreset")) {
         cpu_reset_pulse();
         puts("SRESET pulse complete.");
@@ -519,6 +526,7 @@ int main(void)
     rtc_init();
     hdmi_init();
     cpu_reset_init();
+    crash_watch_start();
     stdio_init_all();
     wlan_init();
 
