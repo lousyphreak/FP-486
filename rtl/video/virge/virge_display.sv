@@ -59,7 +59,8 @@ module virge_display #(
     input  wire [127:0] rsp_data,
     output logic urgent,
 
-    // Pixel clock domain: HDMI raster position and colour out.
+    // Pixel clock domain: HDMI raster position in, its colour out in the next
+    // clock, as hdmi.sv takes it.
     input  wire pixel_clk, pixel_reset,
     input  wire [10:0] cx,
     input  wire [9:0] cy,
@@ -72,7 +73,9 @@ module virge_display #(
 );
     import virge_pkg::*;
     localparam int VIEW_HEIGHT = 720, HDMI_WIDTH = 1280, HDMI_LINE = 1650;
-    localparam int LOOKAHEAD = 4;
+    // The four stages from a position to its colour, less the clock hdmi.sv
+    // allows.
+    localparam int LOOKAHEAD = 3;
 
     // DAC levels to 8-bit HDMI levels, full scale to 255 and truncated
     // (a 64- or 32-entry table after synthesis).

@@ -112,10 +112,11 @@ module vga_scanout (
                                            {VGA_VRAM_BASE[27:18], fetch_start[15:2]};
     wire [8:0] fetch_blocks = vesa_active ? packed_blocks : legacy_blocks;
 
-    // Look three pixel clocks ahead for the BRAM and palette pipeline.
+    // Look two pixel clocks ahead: the BRAM and palette pipeline takes three,
+    // and hdmi.sv takes a position's colour one clock after the position.
     // At the left edge of a full-width frame this starts in horizontal blank.
-    wire wraps_line = cx >= 11'(HDMI_LINE - 3);
-    wire [10:0] render_x = wraps_line ? cx - 11'(HDMI_LINE - 3) : cx + 11'd3;
+    wire wraps_line = cx >= 11'(HDMI_LINE - 2);
+    wire [10:0] render_x = wraps_line ? cx - 11'(HDMI_LINE - 2) : cx + 11'd2;
     wire render_y_visible = wraps_line ? cy < 719 || cy == 749 : cy < 10'(VIEW_HEIGHT);
     wire pixel_start = render_x == view_left;
 
@@ -143,7 +144,7 @@ module vga_scanout (
                     line_send <= 1'b0;
                 end
             end
-            if (cx == 11'(HDMI_LINE - 4))
+            if (cx == 11'(HDMI_LINE - 3))
                 row <= next_row;
             if (cx == 0) begin
                 if (cy == 748) begin

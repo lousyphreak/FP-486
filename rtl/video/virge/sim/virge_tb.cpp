@@ -267,14 +267,14 @@ struct Tb {
         }
     }
 
-    // One pixel clock: the raster position goes in, the colour of that
-    // position comes out.
+    // One pixel clock: the raster position goes in, the colour of the one
+    // before comes out.
     void pixel_tick() {
         top->cx = px;
         top->cy = py;
         top->pixel_clk = 0;
         top->eval();
-        if (px < VIEW_W && py < VIEW_H) picture[py * VIEW_W + px] = top->rgb;
+        if (px > 0 && px <= VIEW_W && py < VIEW_H) picture[py * VIEW_W + px - 1] = top->rgb;
         top->pixel_clk = 1;
         top->eval();
         if (++px == HDMI_LINE) {
