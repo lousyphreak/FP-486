@@ -364,6 +364,10 @@ ata_try_dma(struct disk_op_s *op, int iswrite, int blocksize)
     ASSERT16();
     if (! CONFIG_ATA_DMA)
         return -1;
+    if (cr0_vm86_read() & CR0_PE)
+        // Called from vm86 mode (Windows, EMM386): the buffer's linear
+        // address need not be its physical one, which the bus master wants.
+        return -1;
     u32 dest = (u32)op->buf_fl;
     if (dest & 1)
         // Need minimum alignment of 1.
