@@ -34,12 +34,14 @@ struct ps2_command {
 static struct ps2_command ps2_commands[2];
 static uint8_t rtc_token, edid_token, reset_token;
 static bool rtc_failed, edid_failed, rtc_valid, rtc_read_done;
+static absolute_time_t rtc_retry;
 static struct rtc_snapshot calendar;
 static uint8_t edid_data[HDMI_EDID_BLOCK_SIZE];
 
 void pico_mailbox_rtc_changed(void)
 {
     rtc_read_done = rtc_valid = false;
+    rtc_retry = nil_time;
 }
 
 void pico_mailbox_reset(void)
@@ -120,9 +122,10 @@ static void service_rtc(const uint8_t *request, uint8_t *reply)
         rtc_token = request[MB_RTC_TOKEN];
         rtc_failed = rtc_set(&requested) != PICO_OK;
         pico_mailbox_rtc_changed();
-    } else if ((request[MB_FLAGS] & RTC_READ) && !rtc_read_done) {
-        rtc_read_done = true;
-        rtc_valid = rtc_read(&calendar) == PICO_OK;
+    } else if ((request[MB_FLAGS] & RTC_READ) && !rtc_read_done && time_reached(rtc_retry)) {
+        // The calendar chip may not answer yet right after power-on.
+        rtc_valid = rtc_read_done = rtc_read(&calendar) == PICO_OK;
+        rtc_retry = make_timeout_time_ms(1000);
     } else if (!(request[MB_FLAGS] & RTC_READ)) {
         pico_mailbox_rtc_changed();
     }
