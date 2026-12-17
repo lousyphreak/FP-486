@@ -166,12 +166,12 @@ git -C "$reference" checkout --detach 66d12727cc43000d38094aaf2f76dc30cc93f448
 git -C "$reference" apply "$PWD/sim/reference_gp_trace.patch"
 cmake -S "$reference" -B "$reference/build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_DISABLE_FIND_PACKAGE_SDL2=TRUE
-cmake --build "$reference/build" -j24 --target nuked-sc55-render
+cmake --build "$reference/build" -j$(nproc) --target nuked-sc55-render
 
 SC55_REFERENCE_TRACE="$PWD/.build/chorus-reverb.trace" "$reference/build/nuked-sc55-render" \
     --stdout "$reference/test/integration/chorus_reverb/chorus_reverb.mid" \
     --rom-directory "$rom_dir" --romset mk1-v1.21 --reset gm > .build/reference.pcm
-make -j24 replay-gp ROM_DIR="$rom_dir" REFERENCE_TRACE="$PWD/.build/chorus-reverb.trace"
+make -j$(nproc) replay-gp ROM_DIR="$rom_dir" REFERENCE_TRACE="$PWD/.build/chorus-reverb.trace"
 cmp .build/reference.pcm .build/gp-replay.pcm
 sha256sum .build/reference.pcm .build/gp-replay.pcm
 ```
@@ -208,4 +208,4 @@ The odd-word read remains an H8 architectural difference. A diagnostic run chang
 
 ## Fidelity limits
 
-This is an audio-focused, headless model. The Mk I board wrapper models front-panel IRQ completion. The Mk II and ST secondary ports model an idle panel and one MIDI input on UART2. The display, panel controls, MIDI output and computer serial port are outside the exposed interface. The MCU bus executes in clocked byte transfers and the GP processes DSP phases within a synthesis period. Sub-cycle H8 and GP timing, external peripheral pins, and the analog output stage have not been validated. The board build does not instantiate the SC-55 yet. Its timing results come from the out-of-context run above.
+This is an audio-focused, headless model. The Mk I board wrapper models front-panel IRQ completion. The Mk II and ST secondary ports model an idle panel and one MIDI input on UART2. The display, panel controls, MIDI output and computer serial port are outside the exposed interface. The MCU bus executes in clocked byte transfers and the GP processes DSP phases within a synthesis period. Sub-cycle H8 and GP timing, external peripheral pins, and the analog output stage have not been validated. The board integrates this core through `rtl/audio/synth_host.sv`.

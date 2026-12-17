@@ -1,6 +1,6 @@
 # Carrier Board, BOM, and Enclosure
 
-Open [`board/qmtech.kicad_pro`](../board/qmtech.kicad_pro) in KiCad 10. The carrier is the `7628-legend-r2` revision for the QMTECH XC7K325T DDR3 module and Raspberry Pi Pico 2 W, using JLCPCB's four-layer 7628 stackup.
+Open [`board/qmtech.kicad_pro`](../board/qmtech.kicad_pro) in KiCad 10 (or view the exported 8-page schematic in [`docs/schematic.pdf`](schematic.pdf)). The carrier is the `7628-legend-r2` revision for the QMTECH XC7K325T DDR3 module and Raspberry Pi Pico 2 W, using JLCPCB's four-layer 7628 stackup.
 
 ## Hardware Warnings and Errata
 

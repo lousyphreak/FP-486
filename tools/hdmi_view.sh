@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Show the board's HDMI output from the USB grabber in a window, with its
-# sound, and keep the newest frame in RAM for agents:
+# sound, and keep the newest frame in RAM for tools/hdmi_grab.sh:
 #
 #   $XDG_RUNTIME_DIR/fp486/latest.jpg   (tmpfs, replaced atomically per frame)
 #

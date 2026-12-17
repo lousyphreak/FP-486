@@ -32,7 +32,7 @@
 				(justify left bottom)
 			)
 		)
-		(property "Sheetfile" "untitled.kicad_sch"
+		(property "Sheetfile" "fpga_conn.kicad_sch"
 			(at 13.97 86.9446 0)
 			(show_name no)
 			(do_not_autoplace no)

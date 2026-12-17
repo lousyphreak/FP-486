@@ -18,22 +18,22 @@ FP-486 is a Kintex-7 FPGA motherboard, PCI chipset, and peripheral suite for a r
 > - **15 V USB-C PD required:** `J1` negotiates a 15 V USB-C PD contract via `CYPD3177`.
 > - **PCB rev `7628-legend-r2` errata:** Read [`board/ERRATA.md`](board/ERRATA.md) before ordering or assembling—the current revision has a documented `SY8205FCC` buck whine and a verified `C_ff` rework.
 
-The KiCad 10 project is [`board/qmtech.kicad_pro`](board/qmtech.kicad_pro) (4-layer JLCPCB 7628 stackup), with the SMT BOM and CPL generator in [`board/jlcpcb/`](board/jlcpcb/) and a 3D-printable enclosure (FreeCAD + STLs) in [`board/housing/`](board/housing/). See [`docs/hardware.md`](docs/hardware.md) for JLCPCB assembly steps, the non-SMT/module BOM (`QMTECH XC7K325T`, Pico 2 W, PGA-169 ZIF socket, connectors, switches), and status LEDs.
+The KiCad 10 project is [`board/qmtech.kicad_pro`](board/qmtech.kicad_pro) (4-layer JLCPCB 7628 stackup; exported schematic in [`docs/schematic.pdf`](docs/schematic.pdf)), with the SMT BOM and CPL generator in [`board/jlcpcb/`](board/jlcpcb/) and a 3D-printable enclosure (FreeCAD + STLs) in [`board/housing/`](board/housing/). See [`docs/hardware.md`](docs/hardware.md) for JLCPCB assembly steps, the non-SMT/module BOM (`QMTECH XC7K325T`, Pico 2 W, PGA-169 ZIF socket, connectors, switches), and status LEDs.
 
 ## Quick Start
 
 ### Clone
 
 ```sh
-git clone --recurse-submodules <repo-url>
+git clone --recurse-submodules --shallow-submodules <repo-url>
 # Or in an existing checkout:
-git submodule update --init --recursive
+git submodule update --init --recursive --depth 1
 ```
 
 ### Prerequisites
 
 - **BIOS (`make bios`):** GNU Make 4.3+ (grouped targets), x86-targeting GCC & GNU binutils, Python 3.
-- **FPGA bitstream (`make bitstream`):** Above plus RISC-V `clang`, `ld.lld`, `llvm-objcopy`, `llvm-size` (for `firmware/cdrom/`), and AMD Vivado with Kintex-7 support and a license covering `xc7k325tffg676-1` (not included in Vivado Standard Edition).
+- **FPGA bitstream (`make bitstream`):** Above plus RISC-V `clang`, `ld.lld`, `llvm-objcopy`, `llvm-size` (for `firmware/cdrom/`), and AMD Vivado 2026.1+ (built with 2026.2; the free Basic tier supports `xc7k325tffg676-1`, whereas Vivado 2025.2 and earlier require a paid/voucher license).
 - **Flashing (`make program`, `make flash`):** `openFPGALoader`.
 - **Pico 2 W firmware (`make pico`):** CMake, Arm GNU toolchain (`arm-none-eabi-gcc`), host C++ compiler, USB-enabled `picotool`.
 - **DOS / Windows utilities (`make dos`, `make win`):** [Open Watcom v2](https://github.com/open-watcom/open-watcom-v2) (`WATCOM`, default `/opt/watcom`), `mkfs.fat`, `mtools`.
@@ -100,6 +100,7 @@ UberDDR3/       Pinned DDR3 memory controller submodule
 | Document | Contents |
 | --- | --- |
 | [`docs/hardware.md`](docs/hardware.md) | Carrier board, JLCPCB BOM/CPL generation, non-SMT BOM, enclosure, and LEDs |
+| [`docs/schematic.pdf`](docs/schematic.pdf) | Exported 8-page carrier schematic (KiCad 10) |
 | [`board/ERRATA.md`](board/ERRATA.md) | `7628-legend-r2` buck whine root cause, bench measurements, and rework |
 | [`docs/architecture.md`](docs/architecture.md) | Memory map, flash loader, ISA DMA snooping, PCI, video, storage, network, sound & MIDI |
 | [`docs/software.md`](docs/software.md) | `FP486.CFG`, `FP486.EXE`, `FP486W.EXE`, `sdput.py`, Roland `.PAK` packing, 720p S3 drivers |

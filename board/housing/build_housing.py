@@ -1,6 +1,6 @@
 """Build the FP-486 enclosure from the adjacent KiCad PCB.
 
-On this machine, run:
+Run with FreeCAD's Python module on PYTHONPATH, for example:
     PYTHONPATH=/usr/lib/freecad/lib python3 board/housing/build_housing.py
 
 Add --switch to generate the alternate lid, two actuator pieces, and its

@@ -35450,7 +35450,7 @@
 		)
 		(path "/2ec9b22a-b072-4a94-a204-ea7ef5332030/ff291fdd-c578-4379-91e2-4120f223a57a")
 		(sheetname "Fpga Conn")
-		(sheetfile "untitled.kicad_sch")
+		(sheetfile "fpga_conn.kicad_sch")
 		(attr through_hole)
 		(duplicate_pad_numbers_are_jumpers no)
 		(fp_line
