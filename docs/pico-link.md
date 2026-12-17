@@ -1,6 +1,44 @@
-# FP-486 Pico–FPGA link
+# FP-486 Pico 2 W and Pico–FPGA Link
 
-The Pico 2 W handles the carrier's external PS/2, USB HID, service serial, calendar, and monitor-control hardware. The Kintex-7 owns the guest-facing i8042, 16550, PC RTC, and VGA timing. The normal FPGA build uses the 50 MHz link. The [README](../README.md#pico-usb-bring-up) describes the Pico's local diagnostics.
+The Pico 2 W handles the carrier's external PS/2, USB HID, service serial, calendar, Wi-Fi, DirtyJTAG, and monitor-control hardware. The Kintex-7 owns the guest-facing i8042, 16550, PC RTC, RTL8029, and video timing. The normal FPGA build uses the 50 MHz link.
+
+## Firmware Build, Flashing, and Service Console
+
+Run `make -j$(nproc) pico` to produce `build/pico/fp486.uf2` (requires CMake, the Arm GNU toolchain, a host C++ compiler, and the pinned `pico-sdk`, `pico-dirtyJtag`, `pico-pio-usb`, and `picotool` submodules). Use a USB-enabled installation of `picotool` to flash the Pico.
+
+The firmware builds with one guest USB CDC serial port by default (`FP486_SERIAL_PORTS` 0–3 in the CMake cache) alongside the service console and a final `"FP-486 BIOS Console"` CDC interface for SeaBIOS:
+
+```sh
+cmake -S firmware/pico -B build/pico -DFP486_SERIAL_PORTS=3
+make -j$(nproc) pico
+```
+
+If `build/pico` was previously configured against a system SDK, run `cmake --fresh -S firmware/pico -B build/pico` once before building.
+
+Load the first image in BOOTSEL mode with `picotool load -v -x build/pico/fp486.uf2`. For subsequent updates, target the running firmware by its DirtyJTAG USB ID (the reset interface reboots into BOOTSEL automatically):
+
+```sh
+picotool load -v -x -f --vid 0x1209 --pid 0xc0ca build/pico/fp486.uf2
+```
+
+With the carrier powered, run `openFPGALoader -c dirtyJtag --detect --freq 1000000` to detect the Kintex-7. JTAG uses GP15 (TCK), GP11 (TDI), GP14 (TDO), and GP10 (TMS). Pico-PIO-USB runs at a 120 MHz system clock, where a 16 MHz request yields a 15 MHz JTAG shift clock.
+
+Open the service console on the first CDC port (`picocom --baud 115200 /dev/ttyACM0`):
+
+- `scan` — list nearby 2.4 GHz access points (channel and RSSI).
+- `connect` — prompt for SSID and WPA2 passphrase (empty for open; hidden input; stored in RAM only).
+- `status` — show WLAN link state and assigned IPv4 address (in DHCP mode).
+- `disconnect` — leave the Wi-Fi network.
+- `wlan [raw|dhcp|rx|tx]` — show MAC, mode, and frame counters. Starts in `wlan raw` mode for the 486's RTL8029; `wlan dhcp` switches to the Pico's own DHCP client for bring-up testing, and `wlan rx` / `wlan tx` exercise raw Ethernet frames (hex without FCS).
+- `usb` — list devices on the two USB-A host ports (USB-A0: GP21 D+, GP20 D−; USB-A1: GP27 D+, GP26 D−).
+- `rtc [set YYYY-MM-DD HH:MM:SS]` — read or set the RX8130CE RTC (setting enables CR2032 backup and clears the oscillator-stop flag).
+- `serial [port [loop|data]]` — inspect guest CDC ports or toggle loopback on COM1's USB port.
+- `hdmi [edid block]` — show monitor hot-plug status or read a 128-byte EDID block.
+- `crash [hang|stop|fault|panic]` — show uptime, reset cause, and last self-restart reason/PC (`arm-none-eabi-addr2line -e build/pico/fp486.elf ADDRESS`). Watchdog resets after 8 s; main-loop stall triggers after 5 s. The 486 keeps running while the Pico restarts.
+- `sreset` — pulse the 486's active-high `SRESET` input for 1 ms on GP8.
+- `ps2 <kbd|mouse> [byte [param]]` — inspect active source/queue or send raw hex device commands (e.g. `ps2 mouse f4`, `ps2 kbd ed 07`). Attached USB boot keyboards/mice take over their matching PS/2 streams (scan set 2 / 3-button packets).
+- `key <byte>...` — inject raw scan-set-2 bytes into the 486's keyboard stream.
+- `link [frames|stop]` — inspect link state or arm the bring-up PRNG benchmark below.
 
 ## Wiring and clocks
 
@@ -25,7 +63,7 @@ The FPGA sets CS for each transfer and waits with SCK low. Once the Pico has arm
 
 The bring-up endpoint alternates packets in both directions. Each packet uses channel E and a 1,534-byte payload. It ends with an all-high word, leaving D0 high so the next READY indication is distinct. The FPGA releases its outputs before changing ownership. The Pico releases its outputs after it observes CS fall. The last Pico-to-FPGA transfer is acknowledged by holding CS low for 5 ms, then returning to idle.
 
-Build the firmware and SRAM-only FPGA image with `make -j$(nproc) pico pico-link`. The latter also builds the DirtyJTAG status tool against libusb. Install the Pico firmware as described in the README and load the FPGA image with:
+Build the firmware and SRAM-only FPGA image with `make -j$(nproc) pico pico-link`. The latter also builds the DirtyJTAG status tool against libusb. Install the Pico firmware as described above and load the FPGA image with:
 
 ```sh
 openFPGALoader -c dirtyJtag --freq 16000000 --write-sram build/pico-link-bringup/pico_link_bringup.bit

@@ -1,0 +1,82 @@
+# Guest Software, Configuration, and Host Tools
+
+## `FP486.CFG`
+
+`FP486.CFG` in the root of the microSD card's FAT32 volume configures what SeaBIOS mounts at power-on (contiguous file, up to 4,096 bytes). Lines use `KEY=value`; `;` starts a comment, and the last occurrence of a key wins:
+
+| Key | Description |
+| --- | --- |
+| `HDD=` | Path on the SD card (`\` or `/`, 8.3 or LFN) for the primary hard disk (default `HDD.IMG`, empty leaves drive absent) |
+| `FDD=` | Floppy image for drive A (default `FDD.IMG`; empty leaves drive A present as an empty 1.44 MB drive) |
+| `CD=` | CD-ROM image: `.CUE` cue sheet or `.ISO` (default `CD.CUE` or `CD.ISO`) |
+| `BOOT=` | First boot device: `HDD` (default), `FDD`, or `CD` |
+| `WLAN_SSID=` / `WLAN_KEY=` | 2.4 GHz Wi-Fi network joined by the Pico at power-on (open or WPA2-Personal) |
+| `FDDLIST=` / `CDLIST=` | Comma-separated image lists cycled by `FP486 FDD /NEXT` and `FP486 CD /NEXT` |
+
+All mounted disk images must be contiguous on the FAT32 volume.
+
+## `FP486.EXE` (DOS Control Utility)
+
+`FP486.EXE` ([`firmware/dos/fp486/`](../firmware/dos/fp486/), built by `make dos` with Open Watcom) is a 32-bit DOS/32A utility that talks directly to the board's ports and manages the SD card's FAT32 volume via ChaN's FatFs (DOS itself sees only the mounted drives).
+
+Running `FP486` with no arguments opens an 80×25 text setup UI ([`setup.c`](../firmware/dos/fp486/setup.c), [`ui.c`](../firmware/dos/fp486/ui.c)) with pages for Drives, Boot, Display, Sound Blaster, Synth, Network, and an SD Card file manager (Enter opens/acts on files, Del deletes, F2 renames, F3/F5 copy from/to DOS, F4 creates a contiguous image, F7 creates a directory). Both keyboard and mouse (including wheel with CuteMouse) are supported. When stdout is redirected, `FP486` prints the board state like `FP486 INFO`.
+
+CLI commands (`FP486 /?`):
+
+- `INFO` — print card, drives, boot setting, Sound Blaster, synth, and Pico link status.
+- `DIR [dir]` — list files on the SD card, marking image types, mounted slots, and fragmented files.
+- `FDD path [/RO] [/S]` / `CD path [/S]` — swap floppy or CD live (`/E` ejects, `/S` saves to `FP486.CFG`, `/NEXT` steps through `FDDLIST=`/`CDLIST=`). `CD` waits 8 s by default for UDVD2/SHSUCDX media-change polling (`/NW` skips the wait).
+- `HDD path` — set the hard disk for the next boot; `BOOT HDD|FDD|CD [/ONCE] [/R]` sets the boot device and optionally restarts.
+- `NEW path size` — create a contiguous, unformatted floppy (`720K`, `1.44M`, `2.88M`, etc.) or hard disk image (rounded to whole cylinders); format it in DOS after mounting.
+- `PUT` / `GET` / `DEL` / `REN` / `MD` — copy files to/from the SD card (contiguous) and manage files (`DEL` refuses mounted images; `REN` updates `FP486.CFG`).
+- `FETCH name [cardpath]` — pull a file from a host PC running `tools/sdput.py` (`/Y` overwrite, `/M` mount & save, `/V` read back and verify, `/NET` or `/USB` to force transport).
+- `CFG [KEY=value ...]` — inspect or update `FP486.CFG`.
+- `VIDEO [/60|/70]` — switch vertical retrace pacing between HDMI 60 Hz and native mode rate (e.g. 70 Hz VGA).
+- `SB [/T:3|4|6] [/I:2|5|7|10] [/D:0|1|3] [/H:5|6|7|dma8]` — configure Sound Blaster type (2.0 / Pro 2 / 16) and IRQ/DMA resources, or print the matching `BLASTER` variable.
+- `SYNTH image.pak [/L:0-7] [/NV]` — load and start a packed Roland synth image (prefix `SD:` to load straight from the SD card); `/STATUS` and `/STOP` query or halt the synth.
+- `WLAN [/SCAN | ssid [key] [/NS] | /OFF]` — inspect Wi-Fi link, scan networks, join (saving to `FP486.CFG` unless `/NS`), or disconnect.
+
+## `FP486W.EXE` (Windows 95 / 98 Control App)
+
+`FP486W.EXE` ([`firmware/win/fp486w/`](../firmware/win/fp486w/)) exposes the same controls in a native Win32 window (Drives, SD Card, Network, Sound, System) and system-tray icon.
+
+- `make win` builds `build/win/FP486W.EXE` and a 1.44 MB floppy image `build/win/FP486W.IMG`.
+- Mount `FP486W.IMG` as drive A and run `A:\FP486W.EXE` to install it to the hard disk and optionally start with Windows.
+- Because it drives board I/O ports directly (sharing core code with `FP486.EXE`), it runs on Windows 95/98 and not Windows NT. Both programs coordinate via a lock file in the Windows directory.
+- Prompts before swapping a floppy with open files; hard disk and Sound Blaster changes take effect on the next restart. **From PC...** fetches files served by `tools/sdput.py --serve DIR` (~770 KB/s over Wi-Fi, ~280 KB/s over USB).
+- `make win-sim` builds against the host port model for testing under Wine.
+
+## Transferring Files from a PC (`tools/sdput.py`)
+
+[`tools/sdput.py`](../tools/sdput.py) sends files and disk/CD images from a host PC straight to the microSD card without removing it:
+
+```sh
+tools/sdput.py WIN95.ISO ISO/WIN95.ISO --mount   # single file to a card path
+tools/sdput.py -d IMAGES WIN95.IMG WIN98.IMG     # multiple files into a card directory
+tools/sdput.py --serve DIR                       # serve only (for manual FETCH or FP486W.EXE)
+```
+
+- Automatically types `FP486 FETCH` on the BIOS console (the board must be at a DOS prompt with `FP486` in `PATH`) and serves the file over Wi-Fi (~1.3 MB/s, UDP port 4860) or COM1 USB CDC at 3 Mbaud (~250 KB/s; zero blocks transfer at ~3 MB/s either way).
+- Needs no DOS network or serial driver—`FETCH` drives the RTL8029 ([`netlink.c`](../firmware/dos/fp486/netlink.c), built-in DHCP) and COM1 ([`usblink.c`](../firmware/dos/fp486/usblink.c), port `520h`) directly, restoring both afterward. If Wi-Fi cannot reach the PC or UDP 4860 is firewalled, it seamlessly resumes over USB (`--net` / `--usb` forces one).
+- Every block is CRC-checked and written to a temporary filename until complete; `Esc` aborts cleanly without touching any existing file. Mounted images cannot be overwritten—eject them first.
+
+## Packing Roland Synth ROMs
+
+The board runs one Roland synth at a time from user-owned ROM dumps:
+
+1. Pack your ROMs on a PC with [`tools/synth_pack.py`](../tools/synth_pack.py):
+   ```sh
+   python3 tools/synth_pack.py sc55 ROM_DIRECTORY SC55.PAK
+   python3 tools/synth_pack.py lapc CONTROL.ROM PCM.ROM REVERB.ROM LAPC.PAK
+   ```
+   Supported LA32 targets: `mt32` (firmware 2.0x), `mt32old` (1.0x), `cm32l`, `lapc`, `cm64`, `cm32ln`, `lapcn`, `cm500`. The packed 4 MiB image ends with a 16-byte `FP486ROM` model header.
+2. Copy the `.PAK` file to the SD card or DOS disk and load it on the board:
+   ```bat
+   FP486 SYNTH SD:SC55.PAK
+   ```
+   (Optionally add it to `AUTOEXEC.BAT`.)
+
+## 1280×720 S3 Drivers for Windows 3.1 and Windows 95
+
+- [`tools/s3virge_720p.py`](../tools/s3virge_720p.py) patches S3's Windows 3.1 `S3VIRGE.DRV` (1.05.09) to offer native 1280×720 in place of 1280×1024.
+- [`tools/s3w95_720p.py`](../tools/s3w95_720p.py) patches S3's Windows 95 `S3_3.DRV` (3.42.02) to add 1280×720 and packages it with an HDMI monitor INF (`FP486MON.INF`) into a 1.44 MB driver floppy image.

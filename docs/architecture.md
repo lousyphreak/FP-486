@@ -1,0 +1,89 @@
+# System Architecture
+
+FP-486 connects a physical 3.3 V 486 CPU to a Kintex-7 Wishbone bus (`rtl/board/qmtech_486.sv`) with 256 MiB DDR3, a PCI chipset, S3 ViRGE/DX (or VGA/VESA) graphics, IDE/ATAPI/floppy storage over microSD, Sound Blaster 16 + OPL3 + MPU-401 + Roland synths over HDMI audio, and a Raspberry Pi Pico 2 W for external I/O and Wi-Fi.
+
+## Memory Map and Flash Loader
+
+The CPU and ISA DMA use the lower **224 MiB** of DDR3 (`0000000`–`DFFFFFF`) as RAM, and SeaBIOS reports that range. The top 32 MiB (`E000000`–`FFFFFFF`) is device memory that the CPU cannot use as RAM (marked reserved by SeaBIOS):
+
+| DDR3 range | Use |
+| --- | --- |
+| `0000000`–`DFFFFFF` | System RAM (224 MiB), behind a 2-way 256 KiB cache + write-combining buffer |
+| `E000000`–`E3FFFFF` | Synth ROM window (4 MiB, shared between SC-55 and MT-32 family) |
+| `F7C0000`–`F7FFFFF` | VGA planar memory (`VIDEO=vga` build only) |
+| `F800000`–`FBFFFFF` | Video memory (4 MiB for ViRGE/DX; VESA frame buffer for `VIDEO=vga`) |
+
+The BIOS and video BIOS live in the configuration flash's firmware area at `C00000h`, after the bitstream. Every full CPU reset (at power-on and from the keyboard controller) loads them into DDR3 at `F0000` and `C0000` ([`rtl/memory/flash_loader.sv`](../rtl/memory/flash_loader.sv)) and holds the CPU in reset until the load completes (~42 ms at 100 MHz).
+
+The firmware area holds pieces sequentially, each with a 12-byte header (magic `FPRM`, little-endian RAM address, and length) followed by its data; the first piece without the magic (as on erased flash) ends the load. The loader reads with single-bit Fast Read at a quarter of the Wishbone clock via `STARTUPE2` and pauses the clock while a RAM write is outstanding. A BIOS written to flash takes effect on the next full reset (`make flash-firmware VIRGE_BIOS=<image>` swaps the video BIOS without re-running Vivado). The 486 and RAM cache then treat both ranges as ordinary write-back memory so SeaBIOS can update its variables there, and ISA DMA reaches them like other RAM. The reset vector alias at `FFFF0000` maps to `F0000` (uncached by the 486). A soft reset (`SRESET`) from the Pico does not reload flash.
+
+## ISA DMA and Cache Snooping
+
+Both AT 8237A DMA controllers are implemented ([`rtl/io/isa_dma.sv`](../rtl/io/isa_dma.sv)): channels 0–3 at `00h–0Fh`, channels 4–7 at `C0h–DEh`, and page registers at `81h–8Fh`. Channel 4 cascades, and channels 5–7 move 16-bit words within 128 KiB pages.
+
+Each controller buffers one 16-byte line. Reads from memory are served from a fetched line; writes to memory collect in the line and flush when leaving the line, at terminal count, on channel reprogramming, when software reads address/count/status, or after 4 µs idle. The CPU is held and snooped once per 16-byte line rather than once per transfer. CPU modifications inside an already-fetched line are visible only on the next fetch, and reprogramming a channel drops its fetched line.
+
+## PCI Chipset
+
+Software sees an Intel i440FX host bridge (`00:00.0`), PIIX3 ISA bridge (`00:01.0`) and IDE controller (`00:01.1`), the ViRGE/DX (`00:02.0`), and the RTL8029AS network card (`00:03.0`) via configuration mechanism #1 at `CF8h`/`CFCh` ([`rtl/bus/pci_config.sv`](../rtl/bus/pci_config.sv))—the same chipset layout QEMU and 86Box present.
+
+- The IDE function's BAR4 places the 16-byte SFF-8038i bus-master block (`C000h` under SeaBIOS), enabled via its command register (bit 0 I/O, bit 2 bus master). SeaBIOS exposes the PCI BIOS (`INT 1Ah B1xxh`), uses DMA for its own disk I/O outside V86 mode (Windows/EMM386), and issues `SET FEATURES` for the highest Ultra DMA mode so DOS drivers like `UIDE` / `UHDD` accept the drive. Legacy IDE ports remain decoded regardless of timing registers; registers `40h–7Fh` are plain read/write storage with chip reset values.
+- The IDE bus master shares the 16-byte line port with ISA DMA line by line, snooping the 486's cache once per line. Its PRD table and buffers may lie anywhere in the 4 GiB space (memory past RAM reads as `FFh` and drops writes).
+
+## Video
+
+### S3 ViRGE/DX (`VIDEO=virge`, default)
+
+The default build instantiates an S3 ViRGE/DX (86C375) PCI 2D/3D accelerator at `00:02.0` ([`rtl/video/virge/README.md`](../rtl/video/virge/README.md)). SeaBIOS maps BAR0 (the 64 MiB LFB + MMIO window) at `E0000000`, routes `INTA#` to IRQ 10 through PIIX3 `PIRQB` (with a `$PIR` table), and runs the S3 option ROM at `C0000`. All VGA ports, `A0000–BFFFF`, and memory accesses outside RAM route to the core, which decodes its own BARs; the ROM BAR stays empty because the video BIOS comes from flash. The 4 MiB of VRAM occupies DDR3 `F800000–FBFFFFF`, scaled to 1280×720 HDMI. IRQ 10 is also a Sound Blaster option (`FP486 SB /I:10`); do not assign both to IRQ 10.
+
+Programs see vertical retrace synchronized to HDMI's 60 Hz in every mode so page-flipping games do not tear. For DOS games paced to VGA's 70 Hz text/320×200 retrace, `FP486 VIDEO /70` (bit 0 of port `528h`) gives modes faster than 60 Hz their native retrace rate until `FP486 VIDEO /60` or reset. Modes 1280 pixels wide fill the HDMI frame horizontally, and 1280×720 displays 1:1.
+
+### Legacy VGA/VESA (`VIDEO=vga`)
+
+`VIDEO=vga` builds the standalone VGA core ([`rtl/video/vga_display.sv`](../rtl/video/vga_display.sv)) driven by SeaVGABIOS (no proprietary video BIOS required). It exposes custom VESA registers at `540h–550h`, places VGA planar memory at DDR3 `F7C0000` and the VESA frame buffer at `F800000`, and has no PCI function.
+
+### Linux HDMI Capture Helpers
+
+On Linux, [`tools/hdmi_view.sh`](../tools/hdmi_view.sh) and [`tools/hdmi_grab.sh`](../tools/hdmi_grab.sh) are optional V4L2/PipeWire helpers for viewing or grabbing 1280×720 frames from a MacroSilicon USB HDMI capture dongle (`HDMI_DEVICE`).
+
+## Storage
+
+All drives are backed by contiguous image files on the microSD card's FAT32 volume, mounted by SeaBIOS from `FP486.CFG` (or default filenames `HDD.IMG`, `FDD.IMG`, `CD.CUE`/`CD.ISO`) via the SD engine at `500h–51Fh` ([`rtl/storage/sd_disk.sv`](../rtl/storage/sd_disk.sv)).
+
+- **SD engine (`500h–51Fh`):** Serves 1–32 sector card transfers for SeaBIOS and `FP486.EXE`, manages image slot extents, read-only flags, and locks. Raw card writes overlapping any mounted slot are refused. SeaBIOS locks the hard disk slot at boot so the OS disk only changes on reboot. Port `518h` holds a one-shot boot-device override that survives CPU reset and clears at power-on or once read by SeaBIOS. The BIOS engine and drives arbitrate card access (BIOS engine has priority), and writes from either side invalidate the other's cached sectors.
+- **Primary IDE hard disk (`1F0h–1F7h`, `3F6h`, IRQ 14 — [`rtl/storage/ide_disk.sv`](../rtl/storage/ide_disk.sv), [`rtl/storage/ide_busmaster.sv`](../rtl/storage/ide_busmaster.sv)):** ATA-4 drive modeled after 86Box behind a PIIX3, supporting 16/32-bit PIO, `READ`/`WRITE MULTIPLE` (up to 16 sectors), and bus-master DMA. Advertises PIO 0–4, MWDMA 0–2, and UDMA 0–5. Uses a 32-sector read cache (up to 16-sector `CMD18` read-ahead) and a 32-sector write buffer committed via `CMD25`. Geometry is 16 heads × 63 SPT (up to 65,535 cylinders; images under 1,008 sectors leave the drive absent; sectors beyond CHS are reachable via LBA). Model string: `FP-486 SD HDD.IMG`. SeaBIOS also populates standard AT CMOS setup bytes so Windows 95 detects memory size and its 32-bit disk driver recognizes the drive.
+- **Secondary IDE ATAPI CD-ROM (`170h–177h`, `376h`, IRQ 15 — [`rtl/storage/cdrom_drive.sv`](../rtl/storage/cdrom_drive.sv)):** 8× ATAPI CD-ROM drive (plus secondary half of the PIIX3 bus master) backed by a PicoRV32 running a C port of 86Box's ATAPI/MMC command set ([`firmware/cdrom/`](../firmware/cdrom/)). Mounts `.ISO` or `.CUE`/`.BIN` images in SD slot 2. Red Book CD-DA tracks stream directly from the SD card through [`rtl/storage/cd_audio.sv`](../rtl/storage/cd_audio.sv) and a dedicated resampler into the mixer's CD input at 48 kHz.
+- **Floppy controller (`3F0h–3F5h`, `3F7h`, IRQ 6, DMA 2 — [`rtl/io/fdc.sv`](../rtl/io/fdc.sv)):** 82077AA modeled after QEMU's `isa-fdc` (2.88 MB drive detecting geometry from image size; 720 KB, 1.44 MB, and 2.88 MB supported by SeaBIOS and direct OS drivers). Read-only slots report write-protect.
+
+## Network
+
+The board implements a Realtek RTL8029AS (PCI NE2000) at `00:03.0` ([`rtl/io/rtl8029.sv`](../rtl/io/rtl8029.sv)). SeaBIOS assigns a 32-byte I/O BAR at `C100h` and routes `INTA#` to IRQ 11 via PIIX3 `PIRQC`. It provides 32 KB buffer RAM, byte/word/dword remote DMA, physical/broadcast/multicast-hash/promiscuous filtering, and page 3 configuration / 93C46 EEPROM contents (matching QEMU/86Box).
+
+Frames bridge over the [Pico–FPGA link](pico-link.md) to the Pico 2 W's 2.4 GHz Wi-Fi radio in raw Ethernet mode—the PC uses the radio's MAC address and runs its own TCP/IP/DHCP stack (DOS `NE2000 0x60 11 0xC100` packet driver, Realtek drivers, or built-in Windows 98 / Linux drivers). Supports open and WPA2-Personal networks (not WEP, WPA3-only, or Enterprise).
+
+## Sound, MIDI, and Roland Synths
+
+### Sound Blaster (`220h`, OPL3 `388h` / `220h–223h`)
+
+Default configuration is a Sound Blaster 16 at `220h`, IRQ 5, 8-bit DMA 1, 16-bit DMA 5 (`BLASTER=A220 I5 D1 H5 P330 T6`). Port `52Ch` (configured via `FP486 SB` and preserved across CPU resets) switches between SB16 (`T6`), SB Pro 2 (`T4`, DSP 3.02), and SB 2.0 (`T3`, DSP 2.01) and selects IRQ (`2`/`5`/`7`/`10`), 8-bit DMA (`0`/`1`/`3`), and 16-bit DMA (`5`/`6`/`7`, or the 8-bit channel). Mixer registers `80h`/`81h` also read and update IRQ/DMA channels.
+
+The mixer is a CT1745 across all card types (with SB Pro registers mapped onto it; the SB Pro output filter in register `0Eh` applies only in SB Pro 2 mode). Recording delivers silence. DSP output is timed by a phase accumulator and resampled to 48 kHz via a 128-tap Kaiser-windowed sinc across 4–45.5 kHz, then mixed with OPL3, PC speaker, CD audio, and the synth line input with CT1745 volumes (−62 to 0 dB in 2 dB steps), output gain, and bass/treble shelves.
+
+### Keyboard Volume Keys
+
+[`rtl/io/media_keys.sv`](../rtl/io/media_keys.sv) intercepts scan-set-2 Volume Up/Down/Mute sequences before the i8042 so DOS/Windows never see them. Volume Up/Down steps the CT1745 master volume registers (`30h`/`31h`) by 2 dB; Mute silences HDMI separately. Works with PS/2 keyboards in scan set 2 (USB keyboard media keys use a separate HID report not forwarded by the Pico).
+
+### MIDI and MPU-401 (`330h`, IRQ 9)
+
+Both the Sound Blaster DSP (command `38h` and UART commands `34h–37h`) and the intelligent-mode MPU-401 ([`rtl/io/mpu401.sv`](../rtl/io/mpu401.sv), matching DOSBox Staging with 8-track sequencer, conductor, tempo/timebase, and UART mode via `3Fh`) feed a shared 31,250-baud internal MIDI stream into the active Roland synth. The MPU-401 buffers 256 bytes ahead of the 16-byte shared queue and flushes pending bytes on reset so drivers like Doom's DMX do not time out. There is no external MIDI connector; MIDI input/recording is unsupported.
+
+### Roland Synth Host (`530h–53Fh`)
+
+The synth host ([`rtl/audio/synth_host.sv`](../rtl/audio/synth_host.sv)) runs either the [SC-55](../rtl/audio/sc55/README.md) (Mk I, Mk II, ST) or the [MT-32 family](../rtl/audio/mt32/README.md) (MT-32 1.0x/2.0x, CM-32L, LAPC-I, CM-64 LA, CM-32LN, LAPC-N, CM-500 LA) from user-supplied ROM dumps uploaded into the 4 MiB DDR3 window at `E000000`. The synth keeps running across CPU resets.
+
+- Uploads go through an address register and auto-incrementing 32-bit data port while the synth is stopped; starting validates the `FP486ROM` header, clears both 16 KiB 2-way ROM caches (wave/PCM below `300000h`, program/control above), loads on-chip MCU or reverb ROMs into block RAM, and releases reset.
+- Output (64 kHz Mk I, ~66.2 kHz Mk II/ST, or 32 kHz MT-32 family) is converted to 48 kHz by a 64-tap, 128-phase Kaiser-windowed sinc resampler ([`tools/synth_resampler_coefficients.py`](../tools/synth_resampler_coefficients.py)) and fed into the mixer's line input (`2Eh` / `38h–39h`, muted on mixer reset until raised by `FP486 SYNTH` or a mixer).
+
+## Pico–FPGA Link
+
+See [`docs/pico-link.md`](pico-link.md) for the 50 MHz 4-bit half-duplex link, peripheral mailbox layout (COM1, BIOS console, PS/2, USB HID, RTC, HDMI EDID, SRESET, and WLAN), and Pico 2 W firmware details.

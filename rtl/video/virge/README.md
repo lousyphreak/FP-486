@@ -1,6 +1,6 @@
 # S3 ViRGE/DX (86C375) core
 
-This is the design for an S3 ViRGE/DX in synthesizable SystemVerilog: the S3 extended registers, the S3d engine's 2D and 3D units, the primary stream of the Streams Processor, the RAMDAC modes and the chip's interrupts. VGA compatibility comes from a copy of the board's VGA core (`rtl/video/vga_*`), adapted in this folder; the originals stay unchanged. The ViRGE is built and verified as a standalone core in this folder, like the SC-55 and MT-32. Since phase 5 the board builds it as its graphics by default (`VIDEO=virge`, see the [board README](../../../README.md#video)).
+This is the design for an S3 ViRGE/DX in synthesizable SystemVerilog: the S3 extended registers, the S3d engine's 2D and 3D units, the primary stream of the Streams Processor, the RAMDAC modes and the chip's interrupts. VGA compatibility comes from a copy of the board's VGA core (`rtl/video/vga_*`), adapted in this folder; the originals stay unchanged. The ViRGE is built and verified as a standalone core in this folder, like the SC-55 and MT-32. Since phase 5 the board builds it as its graphics by default (`VIDEO=virge`, see [docs/architecture.md](../../../docs/architecture.md#video)).
 
 The core follows the chip's documented internal organisation:
 - independent command and S3d FIFOs;

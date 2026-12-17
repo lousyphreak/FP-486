@@ -113,5 +113,4 @@ reverb chip before it releases reset.
   with random latency and compares its 32 kHz output with the reference
   renderer, byte for byte, on every scenario of every ROM set.
 
-The synth host and its tests are described in the board
-[README](../../../README.md).
+The synth host and its tests are described in [docs/architecture.md](../../../docs/architecture.md#sound-midi-and-roland-synths) and [docs/verification.md](../../../docs/verification.md).
