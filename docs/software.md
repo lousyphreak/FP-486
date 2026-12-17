@@ -42,6 +42,8 @@ CLI commands (`FP486 /?`):
 
 `FP486W.EXE` ([`firmware/win/fp486w/`](../firmware/win/fp486w/)) exposes the same controls in a native Win32 window (Drives, SD Card, Network, Sound, System) and system-tray icon.
 
+![FP-486 Control running on Windows 95 at 1280×720](images/win95-fp486w.png)
+
 - `make win` builds `build/win/FP486W.EXE` and a 1.44 MB floppy image `build/win/FP486W.IMG`.
 - Mount `FP486W.IMG` as drive A and run `A:\FP486W.EXE` to install it to the hard disk and optionally start with Windows.
 - Because it drives board I/O ports directly (sharing core code with `FP486.EXE`), it runs on Windows 95/98 and not Windows NT. Both programs coordinate via a lock file in the Windows directory.
