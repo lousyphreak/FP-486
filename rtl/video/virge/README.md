@@ -10,12 +10,14 @@ The core follows the chip's documented internal organisation:
 
 Emulators are used only as test references. Where they are known approximations, the core follows the databook, and the testbench lists each deviation.
 
-Phases 1 to 3 are built and tested:
+Phases 1 to 5 are built and tested:
 - phase 1: the host interface, PCI configuration, the extended registers, the address decode, both FIFOs, status and interrupts, the S3d register file and the CPU's path to video memory through the MIU;
-- phase 2: VGA (registers, graphics controller, CRTC timing, DAC), the display with the RAMDAC modes and the primary stream, and the S3 banking and memory mapping;
-- phase 3: the S3d 2D unit (BitBLT from the screen or by image transfer, rectangle fill, line, polygon).
+- phase 2: VGA (registers, graphics controller, CRTC timing, DAC), the display with the RAMDAC modes, the primary stream and the hardware cursor, and the S3 banking and memory mapping;
+- phase 3: the S3d 2D unit (BitBLT from the screen or by image transfer, rectangle fill, line, polygon, wide 128-bit path);
+- phase 4: the S3d 3D unit (3D lines, Gouraud and textured triangles, mipmaps, perspective, lighting, fog, Z/MUX/destination/texture caches);
+- phase 5: board integration as the default graphics core (`VIDEO=virge`).
 
-[Status](#status) lists what exists and how it is tested. The 3D unit is still design; the rest of this document records the research and the agreed design.
+[Status](#status) records the test, timing and resource results for each milestone; the rest of this document records the research and design notes.
 
 ## Scope
 

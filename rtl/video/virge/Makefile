@@ -106,7 +106,7 @@ $(S3D_XCHECK): sim/virge_s3d_xcheck.c sim/virge_ref.h sim/virge_s3d_model.h $(BU
 
 $(TB): $(RTL) sim/virge_tb.cpp sim/virge_ref.h $(BUILD)/ref/libvirgeref.a
 	mkdir -p $(@D)
-	$(VERILATOR) --cc --exe --build -j 8 --top-module virge --public-flat-rw --Mdir $(@D)/obj \
+	$(VERILATOR) --cc --exe --build -j $(TB_JOBS) --top-module virge --public-flat-rw --Mdir $(@D)/obj \
 	    -CFLAGS "-O2 -std=c++20 -I$(abspath sim)" -LDFLAGS "$(abspath $(BUILD)/ref/libvirgeref.a)" \
 	    -o Vvirge_tb $(RTL) $(abspath sim/virge_tb.cpp)
 	cp $(@D)/obj/Vvirge_tb $@

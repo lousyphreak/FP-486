@@ -1,4 +1,5 @@
 VIVADO ?= vivado
+JOBS ?= $(shell nproc)
 PICO_LINK_FABRIC_MHZ ?= 200
 PICO_LINK_DIR := build/pico-link-bringup$(if $(filter-out 200,$(PICO_LINK_FABRIC_MHZ)),-$(PICO_LINK_FABRIC_MHZ))
 UBERDDR3_DIR ?= UberDDR3
@@ -58,10 +59,32 @@ FIRMWARE_IMAGE := build/bios/firmware$(if $(filter vga,$(VIDEO)),-vga).bin
 VIRGE_BIOS ?= rtl/video/virge/bios/86c375_1.bin
 FIRMWARE_OFFSET := 0xc00000
 
-.PHONY: all bios bitstream pico dos win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: all help clean test bios bitstream pico dos win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash flash-firmware FORCE
 
 all: bios
+
+help:
+	@printf '%s\n' \
+		'Targets:' \
+		'  bios            Build SeaBIOS + video BIOS firmware image (VIDEO=virge|vga)' \
+		'  bitstream       Build CD-ROM firmware + Kintex-7 FPGA bitstream (Vivado)' \
+		'  pico            Build Raspberry Pi Pico 2 W firmware (build/pico/fp486.uf2)' \
+		'  dos             Build FP486.EXE DOS utility (Open Watcom)' \
+		'  win             Build FP486W.EXE + FP486W.IMG Windows 95/98 utility (Open Watcom)' \
+		'  program         Load bitstream into FPGA SRAM via openFPGALoader' \
+		'  flash           Write bitstream and BIOS firmware image to SPI flash' \
+		'  flash-firmware  Write only the BIOS firmware image to SPI flash' \
+		'  test            Run all non-ROM Verilator and host testbenches' \
+		'  synth-test      Run SC-55 and MT-32 tests (requires local Roland ROM dumps)' \
+		'  clean           Remove build/'
+
+clean:
+	rm -rf build
+
+test: loader-test dma-test arbiter-test cache-test pci-test net-test midi-test mpu-test sb-test \
+      resampler-test sb-resampler-test mixer-test media-keys-test ide-test sd-host-test fdc-test \
+      cd-fw-native-test cd-test fp486-test
 
 bios: $(FIRMWARE_IMAGE)
 
@@ -159,7 +182,7 @@ midi-test: build/midi-tb/Vmidi_tb
 
 build/midi-tb/Vmidi_tb: $(MIDI_TB_RTL) rtl/io/sim/midi_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module midi_tb --Mdir $(@D) $(MIDI_TB_RTL) $(abspath rtl/io/sim/midi_tb.cpp)
+	+verilator --cc --exe --build -j $(JOBS) --top-module midi_tb --Mdir $(@D) $(MIDI_TB_RTL) $(abspath rtl/io/sim/midi_tb.cpp)
 
 # The MPU-401 against DOSBox Staging's MPU-401 (GPL-2.0-or-later), fetched at
 # release v0.83.1 and checked, and compiled into the testbench. The main runs
@@ -175,7 +198,7 @@ MPU_SCENARIOS := uart reset song tempo clock counters send stop conductor backpr
 MPU_FAST_SCENARIOS := uart reset song clock send stop backpressure resets
 MPU_FUZZ_SEEDS ?= 1 2 3 4 5 6 7 8
 MPU_FUZZ_ACCESSES ?= 40000
-MPU_JOBS ?= $(shell nproc)
+MPU_JOBS ?= $(JOBS)
 
 mpu-test: build/mpu-tb/2000000/Vmpu_tb build/mpu-tb/100000000/Vmpu_tb
 	{ printf '2000000 %s\n' $(MPU_SCENARIOS); printf '2000000 fuzz %s $(MPU_FUZZ_ACCESSES)\n' $(MPU_FUZZ_SEEDS); \
@@ -194,7 +217,7 @@ $(MPU_REF):
 
 build/mpu-tb/%/Vmpu_tb: $(MPU_TB_RTL) rtl/io/sim/mpu_tb.cpp rtl/io/sim/mpu_dosbox.h $(MPU_REF)
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module mpu_tb -GCLOCK_HZ=$* --Mdir $(@D) \
+	+verilator --cc --exe --build -j $(JOBS) --top-module mpu_tb -GCLOCK_HZ=$* --Mdir $(@D) \
 	    -CFLAGS "-O2 -DCLOCK_HZ=$* -I$(abspath rtl/io/sim) -I$(abspath $(dir $(MPU_REF))) -I$(abspath $(dir $(MPU_REF))stub)" \
 	    $(MPU_TB_RTL) $(abspath rtl/io/sim/mpu_tb.cpp)
 
@@ -216,7 +239,7 @@ dma-mutate:
 
 build/dma-tb/Vdma_tb: $(DMA_TB_RTL) rtl/io/sim/dma_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module dma_tb --Mdir $(@D) -CFLAGS "-O2 -std=c++20" \
+	+verilator --cc --exe --build -j $(JOBS) --top-module dma_tb --Mdir $(@D) -CFLAGS "-O2 -std=c++20" \
 	    $(DMA_TB_RTL) $(abspath rtl/io/sim/dma_tb.cpp)
 
 # The Sound Blaster DSP and mixer against DOSBox Staging's Sound Blaster
@@ -238,7 +261,7 @@ SB_SCENARIOS := detect pcm8 stereo highspeed adpcm pcm16 pause irq record speake
 SB_CARDS := 3 4 6
 SB_FUZZ_SEEDS ?= 1 2 3 4 5 6 7 8
 SB_FUZZ_STEPS ?= 3000
-SB_JOBS ?= $(shell nproc)
+SB_JOBS ?= $(JOBS)
 
 sb-test: build/sb-tb/Vsb_tb
 	{ for card in $(SB_CARDS); do printf "$$card %s\n" $(SB_SCENARIOS); \
@@ -261,7 +284,7 @@ $(SB_REF): rtl/io/sim/sb_reference_patch.py
 
 build/sb-tb/Vsb_tb: $(SB_TB_RTL) rtl/io/sim/sb_tb.cpp rtl/io/sim/sb_dosbox.h $(SB_REF)
 	mkdir -p $(@D)/obj
-	+verilator --cc --exe --build -j 8 --top-module sb_tb -GCLOCK_HZ=100000000 --Mdir $(@D)/obj \
+	+verilator --cc --exe --build -j $(JOBS) --top-module sb_tb -GCLOCK_HZ=100000000 --Mdir $(@D)/obj \
 	    -CFLAGS "-O2 -std=c++20 -DNDEBUG -DCLOCK_HZ=100000000 -I$(abspath rtl/io/sim) -I$(abspath $(SB_REF_DIR)) \
 	    -I$(abspath $(SB_REF_DIR))/stub" $(SB_TB_RTL) $(abspath rtl/io/sim/sb_tb.cpp)
 	cp $(@D)/obj/Vsb_tb $@
@@ -320,14 +343,14 @@ $(IDE_REF_DIR)/ide_86box.o: rtl/storage/sim/ide_86box.c rtl/storage/sim/ide_ref.
 
 build/ide-tb/Vide_tb: $(IDE_TB_RTL) rtl/storage/sim/ide_tb.cpp rtl/storage/sim/ide_ref.h $(IDE_REF_DIR)/ide_86box.o
 	mkdir -p $(@D)/obj
-	+verilator --cc --exe --build -j 8 --top-module ide_tb --Mdir $(@D)/obj \
+	+verilator --cc --exe --build -j $(JOBS) --top-module ide_tb --Mdir $(@D)/obj \
 	    -CFLAGS "-O2 -std=c++20 -I$(abspath rtl/storage/sim)" $(IDE_TB_RTL) $(abspath rtl/storage/sim/ide_tb.cpp) \
 	    $(abspath $(IDE_REF_DIR)/ide_86box.o)
 	cp $(@D)/obj/Vide_tb $@
 
 build/sd-ide-tb/Vsd_ide_tb: $(SD_IDE_TB_RTL) rtl/storage/sim/sd_ide_tb.cpp
 	mkdir -p $(@D)/obj
-	+verilator --cc --exe --build -j 8 --top-module sd_ide_tb --Mdir $(@D)/obj -CFLAGS "-O2 -std=c++20" \
+	+verilator --cc --exe --build -j $(JOBS) --top-module sd_ide_tb --Mdir $(@D)/obj -CFLAGS "-O2 -std=c++20" \
 	    $(SD_IDE_TB_RTL) $(abspath rtl/storage/sim/sd_ide_tb.cpp)
 	cp $(@D)/obj/Vsd_ide_tb $@
 
@@ -446,7 +469,7 @@ build/cd-tb/cd_gen_rtl.o: rtl/storage/sim/cd_gen.c rtl/storage/sim/cd_dut.h rtl/
 build/cd-tb/Vcdrom_drive: rtl/storage/cdrom_drive.sv rtl/storage/cd_audio.sv rtl/storage/sim/cd_rtl_top.sv \
 	    rtl/cpu/picorv32.v rtl/storage/sim/cd_rtl.cpp rtl/storage/sim/cd_rtl.h \
 	    rtl/storage/sim/cd_dut.h build/cd-tb/cd_gen_rtl.o $(CD_REF_DIR)/cd_86box.o build/cdrom/cdrom_firmware.mem
-	+verilator --cc --exe --build -j 8 --top-module cd_rtl_top --Mdir $(@D)/obj -Wno-fatal -Wno-lint -Wno-style \
+	+verilator --cc --exe --build -j $(JOBS) --top-module cd_rtl_top --Mdir $(@D)/obj -Wno-fatal -Wno-lint -Wno-style \
 	    -GFIRMWARE='"$(abspath build/cdrom/cdrom_firmware.mem)"' -CFLAGS "-O2 -I$(abspath rtl/storage/sim)" \
 	    rtl/storage/sim/cd_rtl_top.sv rtl/storage/cdrom_drive.sv rtl/storage/cd_audio.sv rtl/cpu/picorv32.v \
 	    $(abspath rtl/storage/sim/cd_rtl.cpp) $(abspath build/cd-tb/cd_gen_rtl.o $(CD_REF_DIR)/cd_86box.o)
@@ -462,7 +485,7 @@ sd-host-test: build/sd-host-tb/Vsd_host_tb
 
 build/sd-host-tb/Vsd_host_tb: $(SD_HOST_TB_RTL) rtl/storage/sim/sd_host_tb.cpp
 	mkdir -p $(@D)/obj
-	+verilator --cc --exe --build -j 8 --top-module sd_host_tb --Mdir $(@D)/obj -CFLAGS "-O2 -std=c++20" \
+	+verilator --cc --exe --build -j $(JOBS) --top-module sd_host_tb --Mdir $(@D)/obj -CFLAGS "-O2 -std=c++20" \
 	    $(SD_HOST_TB_RTL) $(abspath rtl/storage/sim/sd_host_tb.cpp)
 	cp $(@D)/obj/Vsd_host_tb $@
 
@@ -498,7 +521,7 @@ fdc-mutate: $(FDC_REF_DIR)/fdc_qemu.o
 
 build/fdc-tb/Vfdc_tb: $(FDC_TB_RTL) rtl/io/sim/fdc_tb.cpp rtl/io/sim/fdc_ref.h $(FDC_REF_DIR)/fdc_qemu.o
 	mkdir -p $(@D)/obj
-	+verilator --cc --exe --build -j 8 --top-module fdc -GREADID_CLOCKS=3000 --Mdir $(@D)/obj \
+	+verilator --cc --exe --build -j $(JOBS) --top-module fdc -GREADID_CLOCKS=3000 --Mdir $(@D)/obj \
 	    -CFLAGS "-O2 -std=c++20 -I$(abspath rtl/io/sim)" $(FDC_TB_RTL) $(abspath rtl/io/sim/fdc_tb.cpp) \
 	    $(abspath $(FDC_REF_DIR)/fdc_qemu.o)
 	cp $(@D)/obj/Vfdc $@
@@ -534,7 +557,7 @@ arbiter-test: build/arbiter-tb/Vddr_arbiter_tb
 
 build/arbiter-tb/Vddr_arbiter_tb: $(ARBITER_TB_RTL) rtl/memory/sim/ddr_arbiter_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module ddr_arbiter_tb --Mdir $(@D) \
+	+verilator --cc --exe --build -j $(JOBS) --top-module ddr_arbiter_tb --Mdir $(@D) \
 	    $(ARBITER_TB_RTL) $(abspath rtl/memory/sim/ddr_arbiter_tb.cpp)
 
 resampler-test: build/resampler-tb/Vsynth_resampler
@@ -542,7 +565,7 @@ resampler-test: build/resampler-tb/Vsynth_resampler
 
 build/resampler-tb/Vsynth_resampler: rtl/audio/synth_resampler.sv rtl/audio/synth_resampler.mem rtl/audio/sim/synth_resampler_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module synth_resampler --Mdir $(@D) \
+	+verilator --cc --exe --build -j $(JOBS) --top-module synth_resampler --Mdir $(@D) \
 	    -GCOEFFICIENT_FILE='"$(abspath rtl/audio/synth_resampler.mem)"' \
 	    rtl/audio/synth_resampler.sv $(abspath rtl/audio/sim/synth_resampler_tb.cpp)
 
@@ -551,7 +574,7 @@ sb-resampler-test: build/sb-resampler-tb/Vsb_resampler
 
 build/sb-resampler-tb/Vsb_resampler: rtl/audio/sb_resampler.sv rtl/audio/sb_resampler.mem rtl/audio/sim/sb_resampler_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 -O3 --top-module sb_resampler --Mdir $(@D) -CFLAGS -O2 \
+	+verilator --cc --exe --build -j $(JOBS) -O3 --top-module sb_resampler --Mdir $(@D) -CFLAGS -O2 \
 	    -GCOEFFICIENT_FILE='"$(abspath rtl/audio/sb_resampler.mem)"' \
 	    rtl/audio/sb_resampler.sv $(abspath rtl/audio/sim/sb_resampler_tb.cpp)
 
@@ -560,7 +583,7 @@ mixer-test: build/mixer-tb/Vaudio_mixer
 
 build/mixer-tb/Vaudio_mixer: rtl/audio/audio_mixer.sv rtl/audio/sim/audio_mixer_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module audio_mixer --Mdir $(@D) -CFLAGS -O2 \
+	+verilator --cc --exe --build -j $(JOBS) --top-module audio_mixer --Mdir $(@D) -CFLAGS -O2 \
 	    rtl/audio/audio_mixer.sv $(abspath rtl/audio/sim/audio_mixer_tb.cpp)
 
 # The RTL8029 behind the Pico link, against a pin-level model of the Pico
@@ -572,7 +595,7 @@ net-test: build/net-tb/Vnet_tb
 
 build/net-tb/Vnet_tb: $(NET_TB_RTL) rtl/io/sim/net_tb.cpp
 	@mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module net_tb --Mdir $(@D) -Wno-fatal -Wno-lint -Wno-style \
+	+verilator --cc --exe --build -j $(JOBS) --top-module net_tb --Mdir $(@D) -Wno-fatal -Wno-lint -Wno-style \
 	    -CFLAGS "-O2 -std=c++20" $(NET_TB_RTL) $(abspath rtl/io/sim/net_tb.cpp)
 
 pci-test: build/pci-tb/Vpci_tb
@@ -580,7 +603,7 @@ pci-test: build/pci-tb/Vpci_tb
 
 build/pci-tb/Vpci_tb: rtl/bus/pci_config.sv rtl/bus/wb_io_decode.sv rtl/bus/sim/pci_tb.sv rtl/bus/sim/pci_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module pci_tb --Mdir $(@D) -CFLAGS -O2 \
+	+verilator --cc --exe --build -j $(JOBS) --top-module pci_tb --Mdir $(@D) -CFLAGS -O2 \
 	    rtl/bus/pci_config.sv rtl/bus/wb_io_decode.sv rtl/bus/sim/pci_tb.sv $(abspath rtl/bus/sim/pci_tb.cpp)
 
 media-keys-test: build/media-keys-tb/Vmedia_keys
@@ -588,7 +611,7 @@ media-keys-test: build/media-keys-tb/Vmedia_keys
 
 build/media-keys-tb/Vmedia_keys: rtl/io/media_keys.sv rtl/io/sim/media_keys_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module media_keys --Mdir $(@D) -CFLAGS -O2 \
+	+verilator --cc --exe --build -j $(JOBS) --top-module media_keys --Mdir $(@D) -CFLAGS -O2 \
 	    rtl/io/media_keys.sv $(abspath rtl/io/sim/media_keys_tb.cpp)
 
 # Uses your own ROM dumps: SC-55 directories as in rtl/audio/sc55/README.md,
@@ -615,7 +638,7 @@ synth-test: build/synth-host-tb/Vsynth_host_tb
 
 build/synth-host-tb/Vsynth_host_tb: $(SYNTH_HOST_TB_RTL) rtl/audio/sim/synth_host_tb.cpp rtl/audio/sc55/sim/sim_inputs.h
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 24 -O3 --top-module synth_host_tb --Mdir $(@D) \
+	+verilator --cc --exe --build -j $(JOBS) -O3 --top-module synth_host_tb --Mdir $(@D) \
 	    -CFLAGS "-O2 -I$(abspath rtl/audio/sc55/sim)" $(SYNTH_HOST_TB_RTL) $(abspath rtl/audio/sim/synth_host_tb.cpp)
 
 LOADER_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/ddr_write_buffer.sv rtl/memory/ram_cache.sv \
@@ -626,12 +649,12 @@ loader-test: build/loader-tb/Vflash_loader_tb
 
 build/loader-tb/Vflash_loader_tb: $(LOADER_TB_RTL) rtl/memory/sim/flash_loader_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module flash_loader_tb --Mdir $(@D) -CFLAGS -O2 \
+	+verilator --cc --exe --build -j $(JOBS) --top-module flash_loader_tb --Mdir $(@D) -CFLAGS -O2 \
 	    $(LOADER_TB_RTL) $(abspath rtl/memory/sim/flash_loader_tb.cpp)
 
 build/cache-tb-%/Vram_cache_tb: $(CACHE_TB_RTL) rtl/memory/sim/ram_cache_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j 8 --top-module ram_cache_tb -GLINES=$* -GWAYS=2 --Mdir $(@D) \
+	+verilator --cc --exe --build -j $(JOBS) --top-module ram_cache_tb -GLINES=$* -GWAYS=2 --Mdir $(@D) \
 	    $(CACHE_TB_RTL) $(abspath rtl/memory/sim/ram_cache_tb.cpp)
 
 $(SEABIOS_OUT)/.config: firmware/seabios.config $(SEABIOS)/src/Kconfig $(SEABIOS)/vgasrc/Kconfig
@@ -653,7 +676,7 @@ build/bios/firmware-vga.bin: build/bios/boot.bin build/bios/vga.bin tools/flash_
 # always runs and rewrites the file only when its contents change, so naming
 # another VIRGE_BIOS repacks the firmware even though the image is older.
 build/bios/virge.bin: FORCE
-	@test -f "$(VIRGE_BIOS)" || { echo "$(VIRGE_BIOS): the ViRGE BIOS image is missing (see rtl/video/virge/README.md)"; exit 1; }
+	@test -f "$(VIRGE_BIOS)" || { echo "$(VIRGE_BIOS): the ViRGE BIOS image is missing (see rtl/video/virge/README.md, or build with VIDEO=vga)"; exit 1; }
 	@mkdir -p $(@D)
 	@python3 -c 'from pathlib import Path; d = Path("$(VIRGE_BIOS)").read_bytes().ljust(65536, b"\xff"); p = Path("$@"); p.exists() and p.read_bytes() == d or p.write_bytes(d)'
 

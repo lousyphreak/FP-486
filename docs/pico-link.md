@@ -25,7 +25,7 @@ The FPGA sets CS for each transfer and waits with SCK low. Once the Pico has arm
 
 The bring-up endpoint alternates packets in both directions. Each packet uses channel E and a 1,534-byte payload. It ends with an all-high word, leaving D0 high so the next READY indication is distinct. The FPGA releases its outputs before changing ownership. The Pico releases its outputs after it observes CS fall. The last Pico-to-FPGA transfer is acknowledged by holding CS low for 5 ms, then returning to idle.
 
-Build the firmware and SRAM-only FPGA image with `make -j24 pico pico-link`. The latter also builds the DirtyJTAG status tool against libusb. Install the Pico firmware as described in the README and load the FPGA image with:
+Build the firmware and SRAM-only FPGA image with `make -j$(nproc) pico pico-link`. The latter also builds the DirtyJTAG status tool against libusb. Install the Pico firmware as described in the README and load the FPGA image with:
 
 ```sh
 openFPGALoader -c dirtyJtag --freq 16000000 --write-sram build/pico-link-bringup/pico_link_bringup.bit
@@ -35,7 +35,7 @@ In the Pico console, enter `link 1000`. Within ten seconds, start the FPGA trans
 
 Read the FPGA's packet, error, and cycle counts with `build/pico-link-bringup/jtag` and the Pico's status with `link`. To stop a run, send a zero packet count to the FPGA and use `link stop` on the Pico.
 
-On the assembled carrier, the 200 MHz build passed 120,000 packet pairs at both 25 and 50 MHz, at 9.26 and 14.95 MB/s of aggregate payload. The 240 MHz bring-up build also passed 240,000 pairs at 60 MHz using receive tap 11 and TX phase 2. That setting delivered 16.79 MB/s. Build it with `make -j24 pico-link PICO_LINK_FABRIC_MHZ=240`, load `build/pico-link-bringup-240/pico_link_bringup.bit`, and use `build/pico-link-bringup/jtag 4 11 1000 2` after arming the Pico. The 200 MHz build is the default.
+On the assembled carrier, the 200 MHz build passed 120,000 packet pairs at both 25 and 50 MHz, at 9.26 and 14.95 MB/s of aggregate payload. The 240 MHz bring-up build also passed 240,000 pairs at 60 MHz using receive tap 11 and TX phase 2. That setting delivered 16.79 MB/s. Build it with `make -j$(nproc) pico-link PICO_LINK_FABRIC_MHZ=240`, load `build/pico-link-bringup-240/pico_link_bringup.bit`, and use `build/pico-link-bringup/jtag 4 11 1000 2` after arming the Pico. The 200 MHz build is the default.
 
 ## Peripheral mailbox
 
@@ -84,7 +84,7 @@ The FPGA waits up to 250 ms for the Pico at power-on before releasing the CPU. I
 
 ## Hardware acceptance
 
-With the CPU, FPGA, SD card, and monitor installed, power J1 and connect J3. If the images need rebuilding, run `make -j24 pico bitstream`. Update the Pico before loading the normal FPGA image into SRAM.
+With the CPU, FPGA, SD card, and monitor installed, power J1 and connect J3. If the images need rebuilding, run `make -j$(nproc) pico bitstream`. Update the Pico before loading the normal FPGA image into SRAM.
 
 ```sh
 picotool load -v -x -f --vid 0x1209 --pid 0xc0ca build/pico/fp486.uf2

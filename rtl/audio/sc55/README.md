@@ -89,10 +89,10 @@ The five reference GP replays below still match the fork exactly. The added GP c
 Run from the repository root with Verilator, a C++ compiler, Python 3, and Make.
 
 ```sh
-make -C rtl/audio/sc55 -j24 lint
-make -C rtl/audio/sc55 -j24 validate ROM_DIR="$PWD/firmware/roland/sc55/mk1-v1.21"
-make -C rtl/audio/sc55 -j24 validate ROM_DIR="$PWD/firmware/roland/sc55/mk2-v1.01"
-make -C rtl/audio/sc55 -j24 validate ROM_DIR="$PWD/firmware/roland/sc55/st-v1.01"
+make -C rtl/audio/sc55 -j$(nproc) lint
+make -C rtl/audio/sc55 -j$(nproc) validate ROM_DIR="$PWD/firmware/roland/sc55/mk1-v1.21"
+make -C rtl/audio/sc55 -j$(nproc) validate ROM_DIR="$PWD/firmware/roland/sc55/mk2-v1.01"
+make -C rtl/audio/sc55 -j$(nproc) validate ROM_DIR="$PWD/firmware/roland/sc55/st-v1.01"
 ```
 
 Each case loads the on-chip ROM through the board port during reset, then boots at zero and nonzero external ROM wait states. The capture starts after the firmware enables GP oversampling. MIDI cases also allow 16,384 PCM frames for firmware startup and submit fixture bytes to the host queue at least 21 Mk I or 22 Mk II/ST output frames apart. The runner checks that the firmware executes without illegal instructions, accepts all input, and delivers every requested stereo sample at the selected model's output cadence. Playback validation measures onset and GP voice enables. It also checks held middle-C pitch and release in the GM case and stereo separation in the GS case.
