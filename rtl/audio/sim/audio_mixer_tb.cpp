@@ -3,7 +3,8 @@
 // the documented curves. Then the curves themselves: every volume level
 // against -62 dB to 0 dB in 2 dB steps with FM 12 dB above voice, line and
 // CD, the output gain, bass and treble against the response of the designed
-// shelves, the SB Pro filter, the line and CD switches and saturation.
+// shelves, the SB Pro filter, the voice input's coupling capacitor, the line
+// and CD switches and saturation.
 #include "Vaudio_mixer.h"
 #include <algorithm>
 #include <cinttypes>
@@ -49,12 +50,15 @@ static int64_t headroom(int64_t v) { return std::clamp<int64_t>(v, -(1 << 23), (
 
 // Bit-exact model of one channel.
 struct Channel {
-    int64_t filtered_q6 = 0, previous = 0, bass_previous = 0, bass_lowpass = 0, treble_lowpass = 0;
+    int64_t voice_dc_q16 = 0, filtered_q6 = 0, previous = 0, bass_previous = 0, bass_lowpass = 0, treble_lowpass = 0;
     int16_t mix(const Controls &c, const Sources &s, int ch)
     {
-        const int64_t error = wrap((int64_t(s.voice[ch]) << 6) - filtered_q6, 23);
-        filtered_q6 = wrap(filtered_q6 + ((11 * error) >> 5), 22);
-        const int64_t voice = c.filter ? int16_t(filtered_q6 >> 6) : s.voice[ch];
+        // The coupling capacitor: the voice input less its DC level.
+        const int64_t coupled = s.voice[ch] - ((voice_dc_q16 + 32768) >> 16);
+        voice_dc_q16 += ((int64_t(s.voice[ch]) << 16) - voice_dc_q16) >> 12;
+        const int64_t error = wrap((coupled << 6) - filtered_q6, 24);
+        filtered_q6 = wrap(filtered_q6 + ((11 * error) >> 5), 23);
+        const int64_t voice = c.filter ? wrap(filtered_q6 >> 6, 17) : coupled;
         const int64_t sum = (int64_t(s.speaker) << 15) + 4 * s.fm[ch] * volume(c.fm[ch]) + voice * volume(c.voice[ch]) +
                             (c.line_switch[ch] ? s.line[ch] * volume(c.line[ch]) : 0) +
                             (c.cd_switch[ch] ? s.cd[ch] * volume(c.cd[ch]) : 0);
@@ -217,10 +221,12 @@ int main()
                 if (source == 0) { c.voice[0] = c.voice[1] = level; s.voice[0] = s.voice[1] = in; }
                 if (source == 1) { c.fm[0] = c.fm[1] = level; s.fm[0] = s.fm[1] = in; }
                 if (source == 2) { c.line[0] = c.line[1] = level; s.line[0] = s.line[1] = in; }
-                if (source == 3) { c.master[0] = c.master[1] = level; s.voice[0] = s.voice[1] = in; }
+                if (source == 3) { c.master[0] = c.master[1] = level; s.line[0] = s.line[1] = in; }
                 if (source == 4) { c.cd[0] = c.cd[1] = level; s.cd[0] = s.cd[1] = in; }
                 std::pair<int16_t, int16_t> out;
-                for (int n = 0; n < 50; ++n) out = sample(c, s);
+                // A steady voice level fades through the coupling capacitor,
+                // so voice is measured on the first sample after reset.
+                for (int n = 0; n < (source == 0 ? 1 : 50); ++n) out = sample(c, s);
                 const double expected = in * (source == 1 ? 4 : 1) * std::pow(10.0, -2.0 * (31 - level) / 20);
                 worst = std::max(worst, std::fabs(out.first - expected));
                 CHECK(std::fabs(out.first - expected) < 1.0 && out.first == out.second,
@@ -232,7 +238,7 @@ int main()
             reset();
             Controls c;
             Sources s;
-            s.voice[0] = s.voice[1] = 30000;
+            s.line[0] = s.line[1] = 30000;
             c.mute = true;
             std::pair<int16_t, int16_t> out;
             for (int n = 0; n < 50; ++n) out = sample(c, s);
@@ -250,8 +256,8 @@ int main()
             Controls c;
             c.gain[0] = c.gain[1] = gain;
             Sources s;
-            s.voice[0] = 3000;
-            s.voice[1] = -3000;
+            s.line[0] = 3000;
+            s.line[1] = -3000;
             std::pair<int16_t, int16_t> out;
             for (int n = 0; n < 20; ++n) out = sample(c, s);
             CHECK(out.first == 3000 << gain && out.second == -(3000 << gain), "gain %d: %d/%d", gain, out.first, out.second);
@@ -322,6 +328,33 @@ int main()
             std::printf(" %.0f Hz %+.2f dB", f, g);
         }
         std::printf("\n");
+    }
+
+    // The coupling capacitor: a held DAC level fades to silence, a step
+    // passes at once, and 20 Hz loses less than 0.05 dB.
+    {
+        reset();
+        Controls c;
+        Sources s;
+        s.voice[0] = -13048;
+        s.voice[1] = 32767;
+        std::pair<int16_t, int16_t> out = sample(c, s);
+        CHECK(out.first == -13048 && out.second == 32767, "voice step: %d/%d", out.first, out.second);
+        for (int n = 1; n < 4096; ++n) out = sample(c, s);
+        const int16_t after_85ms = out.first;
+        for (int n = 4096; n < 48000; ++n) out = sample(c, s);
+        CHECK(out.first == 0 && out.second == 0, "held voice level after 1 s: %d/%d", out.first, out.second);
+        CHECK(std::abs(after_85ms + 13048 / M_E) < 300, "held level after 85 ms: %d", after_85ms);
+        // Back to zero from the held level: the swing needs the 17th bit.
+        s.voice[0] = s.voice[1] = -32768;
+        for (int n = 0; n < 48000; ++n) out = sample(c, s);
+        s.voice[0] = s.voice[1] = 32767;
+        out = sample(c, s);
+        CHECK(out.first == 32767 && out.second == 32767, "full-scale swing from a held level: %d/%d", out.first, out.second);
+        const double g = tone_gain(Controls(), 20, 0.5);
+        CHECK(g > -0.05 && g < 0.01, "voice at 20 Hz: %.3f dB", g);
+        std::printf("voice coupling: a held level of -13048 is %d after 85 ms and 0 after 1 s; 20 Hz %+.3f dB\n",
+                    after_85ms, g);
     }
 
     // Overdrive saturates without wrapping, through the largest boosts.

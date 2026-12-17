@@ -1017,12 +1017,21 @@ static void scenario_backpressure() {
     }
     settle();
     if (!saw_busy) FAIL("the busy bit never reported a full buffer");
-    // UART mode: a host that waits for the busy bit, then one that ignores
-    // it and fills the buffer, then a reset that adds the device reset.
+    // UART mode: a burst far beyond the port's queue is taken at once, with
+    // the busy bit clear, for drivers that give up after a short wait (Monkey
+    // Island polls 200 times and drops the byte). The bit sets only with the
+    // buffer full. Then a host that ignores it and writes on, then a reset
+    // that adds the device reset.
     while (!(st() & 0x80)) rd();
     cmd_ack(0x3f);
-    for (int i = 0; i < 100; ++i) data(uint8_t(0x90 + i % 3));
-    for (int i = 0; i < 400; ++i) wd(uint8_t(i));
+    for (int i = 0; i < 200; ++i) {
+        if (st() & 0x40) FAIL("UART busy with %u bytes buffered", t->midi_count);
+        wd(uint8_t(0x90 + i % 3));
+    }
+    while (!(st() & 0x40)) wd(0x11);
+    // A byte may have left for the port since the status read.
+    if (t->midi_count < 255) FAIL("UART busy at %u bytes, not with the buffer full", t->midi_count);
+    for (int i = 0; i < 200; ++i) wd(uint8_t(i));
     wc(0xff);
     settle();
 }

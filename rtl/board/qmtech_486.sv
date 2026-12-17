@@ -297,7 +297,7 @@ module qmtech_486 #(
     wire volume_up, volume_down, board_mute;
     wire mpu_cyc, mpu_ack, mpu_irq;
     wire [31:0] mpu_rdata;
-    wire dsp_midi_valid, mpu_midi_valid, midi_ready, midi_byte_valid;
+    wire dsp_midi_valid, mpu_midi_valid, midi_ready, mpu_midi_ready, midi_byte_valid;
     wire [7:0] dsp_midi_data, mpu_midi_data, midi_byte;
     wire sc55_io_cyc, sc55_io_ack;
     wire [31:0] sc55_io_rdata;
@@ -432,11 +432,11 @@ module qmtech_486 #(
     mpu401 #(.CLOCK_HZ(WB_HZ)) mpu (
         .clk(wb_clk), .reset(cpu_reset), .cyc(mpu_cyc), .stb(io_stb), .we(io_we),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(mpu_ack), .rdata(mpu_rdata), .irq(mpu_irq),
-        .midi_valid(mpu_midi_valid), .midi_data(mpu_midi_data), .midi_ready
+        .midi_valid(mpu_midi_valid), .midi_data(mpu_midi_data), .midi_ready(mpu_midi_ready)
     );
     midi_port #(.WB_HZ(WB_HZ)) midi (
         .clk(wb_clk), .reset(cpu_reset), .dsp_valid(dsp_midi_valid), .mpu_valid(mpu_midi_valid),
-        .dsp_data(dsp_midi_data), .mpu_data(mpu_midi_data), .ready(midi_ready),
+        .dsp_data(dsp_midi_data), .mpu_data(mpu_midi_data), .ready(midi_ready), .mpu_ready(mpu_midi_ready),
         .tx(), .byte_valid(midi_byte_valid), .byte_data(midi_byte)
     );
 

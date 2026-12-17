@@ -37,12 +37,16 @@
 // rounded to the nearest clock.
 //
 // Differences from DOSBox: MIDI bytes pass through a 256-byte buffer to the
-// 31,250-baud port, which DOSBox never needs, and the output-busy bit is also
-// set while the buffer is half full, or in UART mode while the port is busy
-// and the buffer empty, so that a host that waits for it sends straight to
-// the port. The buffer takes a burst from one tick or command at any fill
-// below half. If the host ignores the busy bit until the buffer is full, the
-// MPU holds its acknowledge until there is room, and no byte is lost. A reset
+// 31,250-baud port, which DOSBox never needs. In intelligent mode the
+// output-busy bit is also set while the buffer is half full, so it takes a
+// burst from one tick or command at any fill below half. In UART mode the bit
+// keeps the manual's meaning, that the MPU cannot take a byte: it is set only
+// while the buffer is full, and a burst goes into the buffer at once, as the
+// MPU's firmware moves each host byte into its RAM. Pacing the host to the
+// port would break drivers that wait for the bit only briefly and drop the
+// byte (Monkey Island polls 200 times, less than one 320 us MIDI byte). If the
+// host ignores the busy bit until the buffer is full, the MPU holds its
+// acknowledge until there is room, and no byte is lost. A reset
 // command drops the bytes still waiting in the buffer, and its device reset
 // goes into the MIDI stream, where DOSBox hands it to the synth beside the
 // stream. The reset fills less than half the buffer, so the output-busy bit
@@ -157,7 +161,7 @@ module mpu401 #(
     wire midi_full = midi_count == 9'(MIDI_DEPTH);
 
     wire [7:0] status = {queue_used == 0, cmd_pending != 0 ||
-                         (midi_count == 0 ? uart_mode && !midi_ready : midi_count >= 9'(MIDI_DEPTH / 2)), 6'h3f};
+                         (uart_mode ? midi_full : midi_count >= 9'(MIDI_DEPTH / 2)), 6'h3f};
     // A reset command that runs now (not one held during the reset wait)
     // empties the buffer before queueing the device reset.
     wire midi_flush = state == S_WC && wc_val == 8'hff && !(reset_wait && cmd_pending != 0);

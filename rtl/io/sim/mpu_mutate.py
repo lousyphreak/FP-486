@@ -61,6 +61,10 @@ MUTATIONS = [
      "if (midi_count != 0 && midi_ready) begin"),
     ("busy bit ignores a held command", "wire [7:0] status = {queue_used == 0, cmd_pending != 0 ||",
      "wire [7:0] status = {queue_used == 0, 1'b0 ||"),
+    ("UART busy bit paces the host to the port", "(uart_mode ? midi_full : midi_count >= 9'(MIDI_DEPTH / 2))",
+     "(midi_count == 0 ? uart_mode && !midi_ready : midi_count >= 9'(MIDI_DEPTH / 2))"),
+    ("UART busy bit at half full", "(uart_mode ? midi_full : midi_count >= 9'(MIDI_DEPTH / 2))",
+     "(midi_count >= 9'(MIDI_DEPTH / 2))"),
 ]
 
 

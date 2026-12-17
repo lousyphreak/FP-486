@@ -10,7 +10,7 @@ module midi_tb (
     output wire [7:0]  byte_data
 );
     localparam int WB_HZ = 3_125_000;
-    wire dsp_valid, mpu_valid, ready;
+    wire dsp_valid, mpu_valid, ready, mpu_ready;
     wire [7:0] dsp_data, mpu_data;
     sb_dsp #(.WB_HZ(WB_HZ)) dsp (
         .clk, .reset, .cyc(dsp_cyc), .stb(dsp_cyc), .we, .addr, .sel0(sel[0]), .sel2(sel[2]), .sel3(sel[3]),
@@ -23,9 +23,9 @@ module midi_tb (
     mpu401 #(.CLOCK_HZ(WB_HZ)) mpu (
         .clk, .reset, .cyc(mpu_cyc), .stb(mpu_cyc), .we, .sel(sel[1:0]), .wdata(wdata[15:0]),
         .ack(mpu_ack), .rdata(mpu_rdata), .irq(mpu_irq),
-        .midi_valid(mpu_valid), .midi_data(mpu_data), .midi_ready(ready)
+        .midi_valid(mpu_valid), .midi_data(mpu_data), .midi_ready(mpu_ready)
     );
     midi_port #(.WB_HZ(WB_HZ)) port (
-        .clk, .reset, .dsp_valid, .mpu_valid, .dsp_data, .mpu_data, .ready, .tx, .byte_valid, .byte_data
+        .clk, .reset, .dsp_valid, .mpu_valid, .dsp_data, .mpu_data, .ready, .mpu_ready, .tx, .byte_valid, .byte_data
     );
 endmodule

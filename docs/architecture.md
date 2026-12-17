@@ -67,7 +67,7 @@ Frames bridge over the [Pico–FPGA link](pico-link.md) to the Pico 2 W's 2.4 GH
 
 Default configuration is a Sound Blaster 16 at `220h`, IRQ 5, 8-bit DMA 1, 16-bit DMA 5 (`BLASTER=A220 I5 D1 H5 P330 T6`). Port `52Ch` (configured via `FP486 SB` and preserved across CPU resets) switches between SB16 (`T6`), SB Pro 2 (`T4`, DSP 3.02), and SB 2.0 (`T3`, DSP 2.01) and selects IRQ (`2`/`5`/`7`/`10`), 8-bit DMA (`0`/`1`/`3`), and 16-bit DMA (`5`/`6`/`7`, or the 8-bit channel). Mixer registers `80h`/`81h` also read and update IRQ/DMA channels.
 
-The mixer is a CT1745 across all card types (with SB Pro registers mapped onto it; the SB Pro output filter in register `0Eh` applies only in SB Pro 2 mode). Recording delivers silence. DSP output is timed by a phase accumulator and resampled to 48 kHz via a 128-tap Kaiser-windowed sinc across 4–45.5 kHz, then mixed with OPL3, PC speaker, CD audio, and the synth line input with CT1745 volumes (−62 to 0 dB in 2 dB steps), output gain, and bass/treble shelves.
+The mixer is a CT1745 across all card types (with SB Pro registers mapped onto it; the SB Pro output filter in register `0Eh` applies only in SB Pro 2 mode). Recording delivers silence. DSP output is timed by a phase accumulator and resampled to 48 kHz via a 128-tap Kaiser-windowed sinc across 4–45.5 kHz, AC-coupled like the cards' voice input (a held DAC level fades instead of leaving a DC offset), then mixed with OPL3, PC speaker, CD audio, and the synth line input with CT1745 volumes (−62 to 0 dB in 2 dB steps), output gain, and bass/treble shelves.
 
 ### Keyboard Volume Keys
 
@@ -75,7 +75,7 @@ The mixer is a CT1745 across all card types (with SB Pro registers mapped onto i
 
 ### MIDI and MPU-401 (`330h`, IRQ 9)
 
-Both the Sound Blaster DSP (command `38h` and UART commands `34h–37h`) and the intelligent-mode MPU-401 ([`rtl/io/mpu401.sv`](../rtl/io/mpu401.sv), matching DOSBox Staging with 8-track sequencer, conductor, tempo/timebase, and UART mode via `3Fh`) feed a shared 31,250-baud internal MIDI stream into the active Roland synth. The MPU-401 buffers 256 bytes ahead of the 16-byte shared queue and flushes pending bytes on reset so drivers like Doom's DMX do not time out. There is no external MIDI connector; MIDI input/recording is unsupported.
+Both the Sound Blaster DSP (command `38h` and UART commands `34h–37h`) and the intelligent-mode MPU-401 ([`rtl/io/mpu401.sv`](../rtl/io/mpu401.sv), matching DOSBox Staging with 8-track sequencer, conductor, tempo/timebase, and UART mode via `3Fh`) feed a shared 31,250-baud internal MIDI stream into the active Roland synth. The MPU-401 buffers 256 bytes ahead of the 16-byte shared queue and flushes pending bytes on reset so drivers like Doom's DMX do not time out. In UART mode its busy bit (DRR) is set only while that buffer is full, so a burst is taken at once; drivers that wait for DRR only briefly and then drop the byte (Monkey Island) lose nothing. The MPU leaves the queue's last two free entries to the DSP, so a DSP MIDI write that found the DSP ready is never ignored. There is no external MIDI connector; MIDI input/recording is unsupported.
 
 ### Roland Synth Host (`530h–53Fh`)
 

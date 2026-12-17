@@ -139,34 +139,51 @@ int main() {
     expect_bytes(device_reset(), "MPU after leaving UART mode");
     ticks(RESET_WAIT);
 
-    // Back-pressure: a burst fills the queue, both ports report busy, and
-    // every byte leaves in write order across both sources.
+    // Back-pressure: a burst fills the shared queue and the DSP reports busy,
+    // while the MPU takes its bytes into its own buffer with the busy bit
+    // clear. Every byte leaves, each source's in its write order; across the
+    // two, a buffered MPU byte may pass a DSP byte waiting for the queue, as
+    // two MIDI ports on separate cables would.
     mpu_command(0x3f);
     CHECK(mpu_read() == 0xfe, "MPU UART ACK");
     dsp_write(0x34);
-    std::vector<int> want;
-    bool saw_busy = false;
+    std::vector<int> want_dsp, want_mpu;
+    bool mpu_busy = false;
     for (int i = 0; i < 40; ++i) {
-        if (mpu_status() & 0x40) saw_busy = true;
-        if (i % 2) { dsp_write(i); } else { mpu_data(0x80 + i); }
-        want.push_back(i % 2 ? i : 0x80 + i);
+        if (mpu_status() & 0x40) mpu_busy = true;
+        if (i % 2) { dsp_write(i); want_dsp.push_back(i); } else { mpu_data(0x80 + i); want_mpu.push_back(0x80 + i); }
     }
-    CHECK(saw_busy, "queue never reported busy");
-    // Fill the queue. A write while the MPU reports busy waits in its buffer.
-    for (int n = 0; !(mpu_status() & 0x40) && n < 100; ++n) {
-        io(false, true, 0, 1, 0x11);
-        want.push_back(0x11);
+    CHECK(!mpu_busy, "MPU busy in UART mode with its buffer nearly empty");
+    CHECK(dsp_write_status() & 0x80, "DSP not busy with the queue full");
+    // Fill the MPU's 256-byte buffer until it reports busy. A write while
+    // the MPU reports busy still waits for room in its buffer.
+    for (int n = 0; !(mpu_status() & 0x40) && n < 400; ++n) {
+        io(false, true, 0, 1, 0x55);
+        want_mpu.push_back(0x55);
     }
     CHECK(mpu_status() & 0x40, "expected busy before the buffered write");
-    io(false, true, 0, 1, 0x22);
-    want.push_back(0x22);
-    CHECK(dsp_write_status() & 0x80, "DSP busy while the queue is full");
-    ticks(BIT * 10 * 60);
-    expect_bytes(want, "interleaved burst");
+    io(false, true, 0, 1, 0x66);
+    want_mpu.push_back(0x66);
+    // The MPU leaves the queue's last entries to the DSP: a full MPU buffer
+    // does not make the DSP busy, and a byte it takes then is not lost.
+    CHECK(!(dsp_write_status() & 0x80), "DSP busy from the MPU's bytes alone");
+    dsp_write(0x27);
+    want_dsp.push_back(0x27);
+    ticks(BIT * 10 * 340);
+    drain();
+    // The DSP's bytes are 1 to 39, odd; the MPU's are 80h and up, 55h and 66h.
+    for (std::vector<int> *v : {&strobe, &line}) {
+        std::vector<int> got_dsp, got_mpu;
+        for (int b : *v) (b < 0x28 ? got_dsp : got_mpu).push_back(b);
+        CHECK(got_dsp == want_dsp, "interleaved burst: %zu DSP bytes in order of %zu", got_dsp.size(), want_dsp.size());
+        CHECK(got_mpu == want_mpu, "interleaved burst: %zu MPU bytes in order of %zu", got_mpu.size(), want_mpu.size());
+    }
+    strobe.clear(); line.clear();
 
-    // An MPU reset's device reset fills the queue. The DSP is busy then only
-    // for a MIDI byte of its own: Creative's Windows 3.1 driver resets the
-    // MPU and sends E3h at once, without looking at the busy bit.
+    // An MPU reset's device reset fills the queue up to the MPU's share. The
+    // DSP is not busy then, and a 38h byte goes out among the MPU's:
+    // Creative's Windows 3.1 driver resets the MPU and sends E3h at once,
+    // without looking at the busy bit.
     dsp_full_reset();
     mpu_command(0xff);
     ticks(1000);
@@ -179,8 +196,8 @@ int main() {
     }
     CHECK(!(dsp_write_status() & 0x80), "DSP busy before 38h");
     io(true, true, 3, 1, 0x38);
-    CHECK(dsp_write_status() & 0x80, "DSP not busy with the queue full before 38h's byte");
-    dsp_write(0x7e);
+    CHECK(!(dsp_write_status() & 0x80), "DSP busy before 38h's byte with only the MPU's bytes queued");
+    io(true, true, 3, 1, 0x7e);
     ticks(BIT * 10 * 120);
     for (std::vector<int> *v : {&strobe, &line}) {
         auto at = std::find(v->begin(), v->end(), 0x7e);

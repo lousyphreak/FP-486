@@ -2,7 +2,10 @@
 // write into one FIFO, which drains as 8N1 at 31,250 baud like a MIDI cable.
 // byte_valid marks each byte as its start bit begins, for an internal synth.
 // The I/O bus serializes the two writers, so at most one byte arrives per
-// access. Each writer still sees ready only while two entries are free.
+// access. The DSP sees ready while two entries are free. The MPU-401 drains
+// its own buffer into the queue on its own, between host accesses, so it sees
+// ready only while four are free: a DSP that found ready then still finds
+// room for its write, which it would otherwise ignore as busy.
 module midi_port #(
     parameter int WB_HZ = 100_000_000,
     parameter int DEPTH = 16
@@ -10,7 +13,7 @@ module midi_port #(
     input  wire        clk, reset,
     input  wire        dsp_valid, mpu_valid,
     input  wire [7:0]  dsp_data, mpu_data,
-    output wire        ready,
+    output wire        ready, mpu_ready,
     output wire        tx,
     output logic       byte_valid,
     output logic [7:0] byte_data
@@ -28,6 +31,7 @@ module midi_port #(
     logic [ADDR_BITS-1:0] head, tail;
     logic [ADDR_BITS:0] count;
     assign ready = count <= (ADDR_BITS+1)'(DEPTH - 2);
+    assign mpu_ready = count <= (ADDR_BITS+1)'(DEPTH - 4);
 
     logic [9:0] shifter;
     logic [3:0] bits_left;

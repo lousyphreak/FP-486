@@ -20,8 +20,12 @@
 // The CT1745 has no master mute, so the guest neither sees nor resets it.
 //
 // The PC speaker enters at a fixed level. FM has 12 dB of input gain over
-// voice, line and CD, as before. pcm_filter applies the SB Pro's one-pole 3.2 kHz
-// output filter to voice. Sums keep 18 dB of headroom with 4 fractional bits
+// voice, line and CD, as before. Voice reaches the mixer through a coupling
+// capacitor, as on the cards: the DSP holds its DAC at the last sample after
+// a transfer, and the card passes no such level on. A one-pole DC estimate
+// (2^-12 per sample, a corner near 1.9 Hz) is subtracted, so a held level
+// fades with an 85 ms time constant. pcm_filter applies the SB Pro's one-pole
+// 3.2 kHz output filter to voice after that. Sums keep 18 dB of headroom with 4 fractional bits
 // until the output saturates to 16 bits.
 module audio_mixer (
     input  wire        clk, reset, tick,
@@ -99,12 +103,18 @@ module audio_mixer (
         logic [1:0] gain_shift;
         logic [3:0] treble_level, bass_level;
         logic line_on, cd_on, filter_on;
-        logic signed [15:0] speaker_s, fm_s, voice_s, line_s, cd_s;
+        logic signed [15:0] speaker_s, fm_s, line_s, cd_s;
+        // The coupling capacitor: the voice input less its DC level, which
+        // has 16 fractional bits. A step across full scale needs 17 bits.
+        logic signed [32:0] voice_dc_q16;
+        wire signed [33:0] dc_error = 34'($signed({voice[ch], 16'b0})) - 34'(voice_dc_q16);
+        wire signed [16:0] coupled_voice = 17'(voice[ch]) - 17'((voice_dc_q16 + 33'sd32768) >>> 16);
+        logic signed [16:0] voice_s;
         // The SB Pro filter, as a one-pole lowpass with six fractional bits.
-        logic signed [21:0] filtered_voice_q6;
-        wire signed [22:0] filter_error = 23'($signed({voice[ch], 6'b0})) - 23'(filtered_voice_q6);
-        wire signed [26:0] filter_delta = 27'sd11 * filter_error;
-        wire signed [15:0] voice_in = filter_on ? 16'(filtered_voice_q6 >>> 6) : voice_s;
+        logic signed [22:0] filtered_voice_q6;
+        wire signed [23:0] filter_error = 24'($signed({coupled_voice, 6'b0})) - 24'(filtered_voice_q6);
+        wire signed [27:0] filter_delta = 28'sd11 * filter_error;
+        wire signed [16:0] voice_in = filter_on ? 17'(filtered_voice_q6 >>> 6) : voice_s;
         logic signed [32:0] fm_product, voice_product, line_product, cd_product;
         logic signed [15:0] speaker_d;
         logic signed [23:0] mixed;
@@ -123,6 +133,7 @@ module audio_mixer (
 
         always_ff @(posedge clk) begin
             if (reset) begin
+                voice_dc_q16 <= '0;
                 filtered_voice_q6 <= '0;
                 direct <= '0;
                 previous <= '0;
@@ -150,9 +161,10 @@ module audio_mixer (
                     fm_s <= fm[ch];
                     line_s <= line[ch];
                     cd_s <= cd[ch];
-                    voice_s <= voice[ch];
+                    voice_s <= coupled_voice;
+                    voice_dc_q16 <= 33'(34'(voice_dc_q16) + (dc_error >>> 12));
                     // 11/32 gives a one-pole cutoff near 3.2 kHz at 48 kHz.
-                    filtered_voice_q6 <= 22'(27'(filtered_voice_q6) + (filter_delta >>> 5));
+                    filtered_voice_q6 <= 23'(28'(filtered_voice_q6) + (filter_delta >>> 5));
                 end
                 // Source volumes.
                 if (stage[0]) begin
