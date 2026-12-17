@@ -21,6 +21,7 @@ fp() { step "$@"; "$work/fp486" "$@"; }
 fails_with() { step "$@"; if "$work/fp486" "$@"; then echo "FAIL: should have failed"; fails=$((fails + 1)); fi; }
 expect() { if ! grep -q -- "$1" "$2"; then echo "FAIL: $2 lacks $1"; fails=$((fails + 1)); fi; }
 check() { if ! eval "$1"; then echo "FAIL: $1"; fails=$((fails + 1)); fi; }
+read_cfg() { rm -f "$work/cfg.txt"; mcopy $img ::FP486.CFG "$work/cfg.txt"; }
 
 fp
 fp NEW HDD.IMG 20M
@@ -46,7 +47,7 @@ fails_with FDD FRAG.IMG
 fails_with FDD A.BIN
 fp FDD FDD.IMG /S
 fp CFG
-mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+read_cfg
 expect 'FDD=FDD.IMG' "$work/cfg.txt"
 fails_with DEL FDD.IMG
 fp FDD "GAMES/Long Name Disk.img" /RO
@@ -92,7 +93,7 @@ fp BOOT CD /ONCE
 check '[ "$(od -An -tu4 -j 48 -N 4 "$FP486_STATE" | tr -d " ")" = 3 ]'
 fp BOOT
 fp REN HDD.IMG DOS.IMG
-mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+read_cfg
 expect 'HDD=DOS.IMG' "$work/cfg.txt"
 expect 'BOOT=FDD' "$work/cfg.txt"
 fp BOOT HDD
@@ -111,15 +112,15 @@ fp WLAN /SCAN
 fp WLAN Home wrongkey1
 fails_with WLAN Home short
 fp WLAN Home secret123
-mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+read_cfg
 expect 'WLAN_SSID=Home' "$work/cfg.txt"
 expect 'WLAN_KEY=secret123' "$work/cfg.txt"
 fp WLAN "Cafe Guest" /NS
-mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+read_cfg
 expect 'WLAN_SSID=Home' "$work/cfg.txt"
 fp WLAN
 fp WLAN /OFF
-mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+read_cfg
 check '! grep -q WLAN "$work/cfg.txt"'
 fails_with WLAN a b c
 # The setup screen, driven by keys (see ui_key in ui.c); each run checks
@@ -127,7 +128,7 @@ fails_with WLAN a b c
 ui() { step "(setup) $1"; FP486_KEYS="$1" "$work/fp486" > "$work/ui.txt" 2>&1 || { echo "FAIL: setup exit"; fails=$((fails + 1)); }; cat "$work/ui.txt"; }
 # Drives: floppy from a subdirectory, by first letters in the picker; kept in FP486.CFG.
 ui "down enter t:G enter t:D enter snap esc"
-mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+read_cfg
 expect 'FDD=GAMES.DISK1.IMG' "$work/cfg.txt"
 expect 'Drive A: GAMES.DISK1.IMG' "$work/ui.txt"
 # A fragmented image: the error comes up in a dialog.
@@ -135,7 +136,7 @@ ui "down enter t:. enter t:F enter snap enter esc"
 expect 'not contiguous' "$work/ui.txt"
 # Boot first from the CD-ROM, chosen from a list.
 ui "tab enter down down enter esc"
-mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+read_cfg
 expect 'BOOT=CD' "$work/cfg.txt"
 # Sound: the tab clicked with the mouse, the card type from a list.
 ui "c:34,0 snap enter up enter esc"
@@ -150,7 +151,7 @@ expect 'emulated at 70 Hz' "$work/out.txt"
 # Network: scan, the strongest network, its key, joined and saved.
 ui "tab tab tab tab enter enter t:secret123 enter snap esc"
 expect 'connected to "Home"' "$work/ui.txt"
-mcopy -o $img ::FP486.CFG "$work/cfg.txt"
+read_cfg
 expect 'WLAN_SSID=Home' "$work/cfg.txt"
 expect 'WLAN_KEY=secret123' "$work/cfg.txt"
 # SD card: a new directory, selected once made, then deleted with Del and Yes.

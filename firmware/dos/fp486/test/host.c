@@ -162,7 +162,7 @@ unsigned in32(unsigned port)
     case VIDEO_TIMING: return state.video_timing;
     case CD_CONFIG: return CD_MAGIC;
     case SYNTH_ID: return getenv("FP486_SYNTH") ? 0x544e5953u : 0;
-    case SYNTH_CONTROL: return synth_control & 0xe | (synth_control & 1 ? 0x10 : 0);
+    case SYNTH_CONTROL: return (synth_control & 0xe) | (synth_control & 1 ? 0x10 : 0);
     case 0xcfc:
         switch (pci_address) {
         case 0x80001800u: return 0x802910ecu;
