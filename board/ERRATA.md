@@ -28,6 +28,9 @@ Hardware findings, bench measurements, rework instructions for built boards, and
    - `+5 V` similarly has only three 1210 ceramics (`C37–C39`) directly at `U14`'s output (`C18, C20` sit downstream of the `U7`/`U8` USB host power switches).
 
 ### Rework / Bodge for Existing `7628-legend-r2` Boards
+
+![100 nF (104) feedforward capacitor rework on U15 and U14](../docs/images/errata-cff-rework.jpg)
+
 - **Primary fix (verified on hardware):** Solder a **`100 nF` (`104`)** ceramic capacitor with short leads in parallel with `R71` — between **`U15` pin 5 (`FB3`, bottom-right corner leg)** and **`C47` top pad (`+3.3 V`)**. This passes 100% of `+3.3 V`'s in-phase ESR ripple into `FB3` (`100 nF × 15 kΩ = 1.5 ms < 6 ms` soft-start) and made the board quiet during operation.
 - **Optional additional rework (if residual whine remains on another unit):**
   - **`U14` (`+5 V`) `C_ff`:** Solder `22–100 pF` (or `100 nF`, verified on `LX5` with a scope) between **`U14` pin 5 (`FB5`)** and **`C39` top pad (`+5 V`)**.

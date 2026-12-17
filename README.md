@@ -2,6 +2,8 @@
 
 FP-486 is a Kintex-7 FPGA motherboard, PCI chipset, and peripheral suite for a real **3.3 V PGA-169 486 CPU**. A custom 4-layer carrier PCB pairs a QMTECH `XC7K325T` DDR3 FPGA core board with a Raspberry Pi Pico 2 W, providing HDMI video and audio, microSD-backed IDE/ATAPI/floppy storage, Wi-Fi Ethernet, PS/2 and USB HID input, battery-backed RTC, and built-in DirtyJTAG + serial consoles over USB-C.
 
+![Assembled FP-486 carrier board with QMTECH Kintex-7 XC7K325T module, Raspberry Pi Pico 2 W, and 486 CPU](docs/images/board.jpg)
+
 ## Features
 
 - **CPU, Memory & Chipset:** Real 3.3 V PGA-169 486 at 33.3 MHz (or 40 MHz overclock), 224 MiB DDR3 RAM behind a 2-way 256 KiB write-back/write-combining cache, dual AT 8237A ISA DMA with hardware cache snooping, Intel i440FX + PIIX3 PCI chipset, and SeaBIOS loaded from quad-SPI flash at reset.
@@ -19,6 +21,8 @@ FP-486 is a Kintex-7 FPGA motherboard, PCI chipset, and peripheral suite for a r
 > - **PCB rev `7628-legend-r2` errata:** Read [`board/ERRATA.md`](board/ERRATA.md) before ordering or assembling—the current revision has a documented `SY8205FCC` buck whine and a verified `C_ff` rework.
 
 The KiCad 10 project is [`board/qmtech.kicad_pro`](board/qmtech.kicad_pro) (4-layer JLCPCB 7628 stackup; exported schematic in [`docs/schematic.pdf`](docs/schematic.pdf)), with the SMT BOM and CPL generator in [`board/jlcpcb/`](board/jlcpcb/) and a 3D-printable enclosure (FreeCAD + STLs) in [`board/housing/`](board/housing/). See [`docs/hardware.md`](docs/hardware.md) for JLCPCB assembly steps, the non-SMT/module BOM (`QMTECH XC7K325T`, Pico 2 W, PGA-169 ZIF socket, connectors, switches), and status LEDs.
+
+![FP-486 in its 3D-printed enclosure showing USB-A, HDMI, service USB-C, dual PS/2, and USB-C PD ports](docs/images/enclosure.jpg)
 
 ## Quick Start
 

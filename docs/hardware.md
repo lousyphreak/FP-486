@@ -2,6 +2,8 @@
 
 Open [`board/qmtech.kicad_pro`](../board/qmtech.kicad_pro) in KiCad 10 (or view the exported 8-page schematic in [`docs/schematic.pdf`](schematic.pdf)). The carrier is the `7628-legend-r2` revision for the QMTECH XC7K325T DDR3 module and Raspberry Pi Pico 2 W, using JLCPCB's four-layer 7628 stackup.
 
+![Assembled FP-486 carrier board](images/board.jpg)
+
 ## Hardware Warnings and Errata
 
 - **3.3 V CPUs only:** The CPU socket runs on a fixed **+3.39 V** rail wired directly to Kintex-7 3.3 V I/O with no 5 V regulator or level shifters ([`board/power.kicad_sch`](../board/power.kicad_sch)). Fit only 3.3 V 486 CPUs (e.g. 3.3 V DX4, Am5x86, W-grade 3.30–3.60 V parts); **do not fit a 5 V 486DX/DX2**.
@@ -37,6 +39,8 @@ The following modules and through-hole components are on the PCB but not include
 ## Enclosure
 
 A 3D-printable enclosure lives in [`board/housing/`](../board/housing/), with FreeCAD generation scripts (`build_housing.py`, `build_joined_lid.py`), `.FCStd` assemblies, and ready-to-slice `.stl` parts (plain lid, switch-actuator lid, and joined retainer lid). See the header docstring in [`board/housing/build_housing.py`](../board/housing/build_housing.py) for print orientation, M3 heat-set insert specs, and switch assembly notes.
+
+![FP-486 3D-printed enclosure](images/enclosure.jpg)
 
 ## Status LEDs
 
