@@ -26,9 +26,17 @@ BIOS: S3's generic one or the Diamond Stealth 3D 2000 Pro's
 (bios/virgedxdiamond.vbi).
 
 Usage: virge_capture.py --build <build dir> [--scenario game|bios]
-                        [--bios s3|diamond] [--out <dir>] [--seconds 20] [--every 6]
-Downloads go to <build>/capture/dl; nothing leaves the build directory. The
-output goes to <build>/capture (game) or <build>/capture-bios-<bios>.
+                        [--bios s3|diamond] [--inputs <dir>] [--out <dir>]
+                        [--seconds 20] [--every 6]
+
+FreeDOS 1.3 is fetched into <build>/capture/dl. Proprietary inputs must be
+supplied locally in --inputs (default <build>/capture/dl, or the
+VIRGE_CAPTURE_INPUTS environment variable):
+  - 0207_j2.bin      ASUS P/I-P55T2P4 motherboard BIOS
+  - GAME_PAK_C.ISO   S3 Game Pak CD (--scenario game only)
+  - s3drundos.zip    S3DRUN DOS wrapper (--scenario game only)
+
+The output goes to <build>/capture (game) or <build>/capture-bios-<bios>.
 """
 
 import argparse
@@ -46,11 +54,13 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 REF_COMMIT = "ac8929f0f8e26900dc648be4c6ad8660130931d2"
 DOWNLOADS = {
-    "GAME_PAK_C.ISO": "https://archive.org/download/S3GAMEPAK/GAME_PAK_C.ISO",
-    "s3drundos.zip": "https://ctrl-alt-rees.com/downloads/s3virgepatches/virgedx/s3drundos.zip",
     "FD13-FloppyEdition.zip":
         "https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/1.3/official/FD13-FloppyEdition.zip",
-    "0207_j2.bin": "https://raw.githubusercontent.com/86Box/roms/master/machines/p55t2p4/0207_j2.bin",
+}
+LOCAL_INPUTS = {
+    "0207_j2.bin": "ASUS P/I-P55T2P4 motherboard BIOS",
+    "GAME_PAK_C.ISO": "S3 Game Pak CD",
+    "s3drundos.zip": "S3DRUN DOS wrapper",
 }
 CYL, HEADS, SPT = 1000, 16, 63
 
@@ -76,6 +86,13 @@ def fetch(dl, name):
     return path
 
 
+def require_input(inputs, name):
+    path = inputs / name
+    if not path.exists():
+        sys.exit(f"{path}: missing {LOCAL_INPUTS[name]} (supply it in --inputs / VIRGE_CAPTURE_INPUTS)")
+    return path
+
+
 def build_86box(cap):
     src, bld = cap / "86box-src", cap / "86box-build"
     if not src.exists():
@@ -93,7 +110,7 @@ def build_86box(cap):
     return bld / "src" / "86Box"
 
 
-def make_disks(cap, dl):
+def make_disks(cap, dl, inputs, scenario):
     disk = cap / "disk"
     disk.mkdir(exist_ok=True)
     # The boot floppy, starting C:\RUN.BAT instead of the installer.
@@ -111,15 +128,8 @@ def make_disks(cap, dl):
     run("mcopy", "-o", "-i", img, str(disk / "FDAUTO.BAT"), "::FDAUTO.BAT")
     run("mdel", "-i", img, "::SETUP.BAT")
 
-    # The game disk: one FAT16 partition, and an MBR that boots the floppy
+    # The hard disk: one FAT16 partition, and an MBR that boots the floppy
     # whatever the BIOS's boot order.
-    iso = fetch(dl, "GAME_PAK_C.ISO")
-    files = cap / "dl" / "iso"
-    if not (files / "TVDOS").exists():
-        run("7z", "x", "-y", "-bd", f"-o{files}", str(iso), "TVDOS", stdout=subprocess.DEVNULL)
-    s3drun = cap / "dl" / "s3drun"
-    with zipfile.ZipFile(fetch(dl, "s3drundos.zip")) as z:
-        z.extractall(s3drun)
     hdd = disk / "hdd.img"
     sectors = CYL * HEADS * SPT
     with open(hdd, "wb") as f:
@@ -132,9 +142,17 @@ def make_disks(cap, dl):
     part = f"{hdd}@@{SPT * 512}"
     run("mformat", "-i", part, "-T", str(sectors - SPT), "-h", str(HEADS), "-s", str(SPT), "-H", str(SPT),
         "-c", "32", "-v", "GAMES", "::")
-    run("mmd", "-i", part, "::TV", "::S3DRUN")
-    run("mcopy", "-i", part, "-s", *map(str, sorted((files / "TVDOS" / "TVINST").iterdir())), "::TV/")
-    run("mcopy", "-i", part, *map(str, sorted(p for p in s3drun.iterdir() if p.is_file())), "::S3DRUN/")
+    if scenario == "game":
+        iso = require_input(inputs, "GAME_PAK_C.ISO")
+        files = cap / "dl" / "iso"
+        if not (files / "TVDOS").exists():
+            run("7z", "x", "-y", "-bd", f"-o{files}", str(iso), "TVDOS", stdout=subprocess.DEVNULL)
+        s3drun = cap / "dl" / "s3drun"
+        with zipfile.ZipFile(require_input(inputs, "s3drundos.zip")) as z:
+            z.extractall(s3drun)
+        run("mmd", "-i", part, "::TV", "::S3DRUN")
+        run("mcopy", "-i", part, "-s", *map(str, sorted((files / "TVDOS" / "TVINST").iterdir())), "::TV/")
+        run("mcopy", "-i", part, *map(str, sorted(p for p in s3drun.iterdir() if p.is_file())), "::S3DRUN/")
     modes = disk / "modes.com"
     run("nasm", "-f", "bin", "-o", str(modes), str(HERE / "virge_modes.asm"))
     run("mcopy", "-i", part, str(modes), "::MODES.COM")
@@ -188,6 +206,8 @@ def main():
     ap.add_argument("--every", type=int, default=None, help="save every n-th picture (game 6, bios 10)")
     ap.add_argument("--scenario", choices=["game", "bios"], default="game")
     ap.add_argument("--bios", choices=["s3", "diamond"], default="s3")
+    ap.add_argument("--inputs", type=Path, default=None,
+                    help="directory with local 0207_j2.bin (and GAME_PAK_C.ISO, s3drundos.zip for game)")
     ap.add_argument("--out", type=Path, help="output directory")
     args = ap.parse_args()
     if args.every is None:
@@ -195,15 +215,22 @@ def main():
     cap = args.build.resolve() / "capture"
     dl = cap / "dl"
     dl.mkdir(parents=True, exist_ok=True)
+    env_inputs = os.environ.get("VIRGE_CAPTURE_INPUTS")
+    inputs = (args.inputs or (Path(env_inputs) if env_inputs else dl)).resolve()
+    # Check local proprietary inputs before spending time building 86Box.
+    mobo_bios = require_input(inputs, "0207_j2.bin")
+    if args.scenario == "game":
+        require_input(inputs, "GAME_PAK_C.ISO")
+        require_input(inputs, "s3drundos.zip")
     emu = build_86box(cap)
     roms = cap / "roms"
     (roms / "machines" / "p55t2p4").mkdir(parents=True, exist_ok=True)
     (roms / "video" / "s3virge").mkdir(parents=True, exist_ok=True)
-    shutil.copy(fetch(dl, "0207_j2.bin"), roms / "machines" / "p55t2p4" / "0207_j2.bin")
+    shutil.copy(mobo_bios, roms / "machines" / "p55t2p4" / "0207_j2.bin")
     shutil.copy(ROOT / "bios" / "86c375_1.bin", roms / "video" / "s3virge" / "86c375_1.bin")
     shutil.copy(ROOT / "bios" / "virgedxdiamond.vbi", roms / "video" / "s3virge" / "virgedxdiamond.vbi")
     variant = "stealth3d_2000pro_pci" if args.bios == "diamond" else "virge375_pci"
-    disk = make_disks(cap, dl)
+    disk = make_disks(cap, dl, inputs, args.scenario)
 
     vm = cap / "vm"
     shutil.rmtree(vm, ignore_errors=True)
