@@ -13,6 +13,10 @@ FP-486 is a Kintex-7 FPGA motherboard, PCI chipset, and peripheral suite for a r
 - **Network & I/O:** Realtek RTL8029AS (PCI NE2000) bridged over the Pico 2 W's 2.4 GHz Wi-Fi radio, COM1 16550 UART over USB CDC, dedicated SeaBIOS serial console, dual PS/2 + dual USB-A host (translated to PS/2), and RX8130CE RTC with CR2032 backup.
 - **Control Software:** `FP486.EXE` (DOS TUI + CLI), `FP486W.EXE` (Windows 95/98 GUI + tray app), and `tools/sdput.py` for transferring disk/CD images straight from a PC onto the microSD card over Wi-Fi or USB.
 
+| S3 ViRGE/DX 3D acceleration (`Terminal Velocity 3D`, 640×480×15 over HDMI) | `FP486.EXE` DOS setup utility (1280×720 HDMI) |
+| :---: | :---: |
+| ![Terminal Velocity 3D running on the FP-486 S3 ViRGE/DX core](docs/images/virge-3d.jpg) | ![FP486.EXE DOS setup utility](docs/images/fp486-setup.png) |
+
 ## Hardware
 
 > **Hardware warnings (read before building or powering on):**

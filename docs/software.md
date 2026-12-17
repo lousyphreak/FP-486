@@ -21,6 +21,8 @@ All mounted disk images must be contiguous on the FAT32 volume.
 
 Running `FP486` with no arguments opens an 80×25 text setup UI ([`setup.c`](../firmware/dos/fp486/setup.c), [`ui.c`](../firmware/dos/fp486/ui.c)) with pages for Drives, Boot, Display, Sound Blaster, Synth, Network, and an SD Card file manager (Enter opens/acts on files, Del deletes, F2 renames, F3/F5 copy from/to DOS, F4 creates a contiguous image, F7 creates a directory). Both keyboard and mouse (including wheel with CuteMouse) are supported. When stdout is redirected, `FP486` prints the board state like `FP486 INFO`.
 
+![FP486.EXE DOS setup utility](images/fp486-setup.png)
+
 CLI commands (`FP486 /?`):
 
 - `INFO` — print card, drives, boot setting, Sound Blaster, synth, and Pico link status.
