@@ -1,9 +1,17 @@
 /build/
 /media/windows/
+/tools/s3dos/
+/result.json
 __pycache__/
 
 # Local Roland synth ROM images
 /firmware/roland/
+
+# Housing slicer and preview outputs
+/board/housing/K1-PLA/
+/board/housing/*.html
+*.gcode
+*.3mf
 
 # KiCad local state and backups
 *.kicad_prl
