@@ -1,4 +1,6 @@
-module i8042 (
+module i8042 #(
+    parameter int WB_HZ = 100_000_000
+) (
     input  wire        clk, reset, cyc, stb, we, command_port, fast_a20_port, pin_update,
     input  wire [7:0]  wdata,
     output logic       ack,
@@ -74,8 +76,16 @@ module i8042 (
                               (command_port ? (wdata == 8'hdd || wdata == 8'hdf) : target == OUTPUT_PORT);
     logic [1:0] a20_ack_delay;
 
+    // The 8-bit ISA data and status ports take six 8.33 MHz bus clocks
+    // per read. Drivers such as OS/2 MOUSE.SYS count polls for timeouts.
+    // Sample the register once at STB and hold its value until ACK.
+    localparam int READ_CLOCKS = (WB_HZ / 1_000_000 * 720 + 999) / 1000;
+    logic [$clog2(READ_CLOCKS)-1:0] read_delay;
+    wire isa_read = access && !we && !fast_a20_port;
+
     always_ff @(posedge clk) begin
-        ack <= (access && !fast_write && !buffered_a20_write) ||
+        ack <= (access && !isa_read && !fast_write && !buffered_a20_write) ||
+               (!reset && read_delay == 1) ||
                (!reset && pin_update && a20_ack_delay == 1);
         restart <= 1'b0;
         if (reset) begin
@@ -87,11 +97,16 @@ module i8042 (
             output_byte <= '0;
             a20_enabled <= 1'b1;
             a20_ack_delay <= '0;
+            read_delay <= '0;
             break_pending <= 1'b0;
             timeout_error <= 1'b0;
             output_aux <= 1'b0;
             status_mode <= NORMAL_STATUS;
         end else begin
+            if (isa_read)
+                read_delay <= $bits(read_delay)'(READ_CLOCKS - 1);
+            else if (read_delay != 0)
+                read_delay <= read_delay - 1'b1;
             if (access && !we)
                 rdata <= fast_a20_port ? {8'hff, 6'b0, a20_enabled, 1'b0, 16'hffff} :
                          {24'hffffff, command_port ? status : output_byte};

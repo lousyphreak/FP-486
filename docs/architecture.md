@@ -87,3 +87,9 @@ The synth host ([`rtl/audio/synth_host.sv`](../rtl/audio/synth_host.sv)) runs ei
 ## Pico–FPGA Link
 
 See [`docs/pico-link.md`](pico-link.md) for the 50 MHz 4-bit half-duplex link, peripheral mailbox layout (COM1, BIOS console, PS/2, USB HID, RTC, HDMI EDID, SRESET, and WLAN), and Pico 2 W firmware details.
+
+### PS/2 keyboard and mouse
+
+The [i8042](../rtl/io/i8042.sv) samples reads of ports `60h` and `64h` once and returns the bus acknowledgement after six 8.33 MHz ISA clocks (720 ns). OS/2 Warp's `MOUSE.SYS` counts status reads while waiting for the mouse to finish its reset self-test. A single fabric clock per read lets that loop expire before a physical mouse can reply. Buffered writes, A20 changes and fast port `92h` retain their own handshakes.
+
+The Pico routes each PS/2 port to the corresponding physical connector unless a USB HID device owns it. A controller port can therefore be present with no responding device. The guest sees the actual mouse's identification and self-test bytes on the physical path.

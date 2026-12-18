@@ -768,7 +768,7 @@ module qmtech_486 #(
     assign ps2_rx_data[1] = link_rx_data[1];
     assign link_rx_ready[1] = ps2_rx_ready[1];
 
-    i8042 keyboard (
+    i8042 #(.WB_HZ(WB_HZ)) keyboard (
         .clk(wb_clk), .reset(cpu_reset), .cyc(kbd_cyc), .stb(io_stb), .we(io_we),
         .command_port(io_addr[2]), .fast_a20_port,
         .wdata(fast_a20_port ? io_wdata[23:16] : io_wdata[7:0]), .ack(kbd_ack), .rdata(kbd_rdata),
