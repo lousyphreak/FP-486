@@ -50,7 +50,7 @@ module dma_tb (
         .bmiba(12'h000), .bm_io_enable(1'b0), .pci_cyc(), .pci_ack(1'b0), .pci_rdata('1), .bm_cyc(), .bm_ack(1'b0),
         .bm_rdata('1), .cd_cyc(), .cd_region(), .cd_ack(1'b0), .cd_rdata('1),
         .nic_base(11'h000), .nic_io_enable(1'b0), .nic_cyc(), .nic_ack(1'b0), .nic_rdata('1),
-        .com_cyc(), .com_baud_port(), .pic_cyc(), .pit_cyc(), .pit_system_port(), .rtc_cyc(), .kbd_cyc(),
+        .com_cyc(), .com_baud_port(), .pic_cyc(), .pic_elcr_port(), .pit_cyc(), .pit_system_port(), .rtc_cyc(), .kbd_cyc(),
         .fast_a20_port(), .sd_cyc(), .perf_cyc(), .vga_cyc(), .dma_cyc, .dma_page_port(), .mixer_cyc(),
         .opl_cyc(), .dsp_cyc(), .vga_timing_port(), .vesa_port(), .mpu_cyc(), .sc55_cyc(), .sbcfg_cyc(),
         .com_ack(1'b0), .pic_ack(1'b0), .pit_ack(1'b0), .rtc_ack(1'b0), .kbd_ack(1'b0), .sd_ack(1'b0),

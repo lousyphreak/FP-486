@@ -37,7 +37,7 @@ module pci_tb (
     wb_io_decode #(.VGA_ENABLED(1'b0)) io_bus (
         .clk, .reset, .cyc, .stb, .load, .load_addr(addr), .load_sel(sel), .bmiba, .bm_io_enable,
         .nic_base, .nic_io_enable, .nic_cyc, .nic_ack, .nic_rdata({16'h0e0e, addr[15:4], 2'b00, addr[3:2]}),
-        .com_cyc(), .com_baud_port(), .pic_cyc(), .pit_cyc(), .pit_system_port(), .rtc_cyc(), .kbd_cyc(),
+        .com_cyc(), .com_baud_port(), .pic_cyc(), .pic_elcr_port(), .pit_cyc(), .pit_system_port(), .rtc_cyc(), .kbd_cyc(),
         .fast_a20_port(), .sd_cyc(), .perf_cyc(), .vga_cyc(), .dma_cyc(), .dma_page_port(), .mixer_cyc(),
         .opl_cyc(), .dsp_cyc(), .vga_timing_port(), .vesa_port(), .mpu_cyc(), .sc55_cyc(), .sbcfg_cyc(),
         .com_ack(1'b0), .pic_ack(1'b0), .pit_ack(1'b0), .rtc_ack(1'b0), .kbd_ack(1'b0), .sd_ack(1'b0),

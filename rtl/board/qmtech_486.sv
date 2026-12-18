@@ -273,7 +273,7 @@ module qmtech_486 #(
     );
 
     // I/O slaves.
-    wire com_cyc, com_baud_port, pic_cyc, com_ack, pic_ack, com_irq;
+    wire com_cyc, com_baud_port, pic_cyc, pic_elcr_port, com_ack, pic_ack, com_irq;
     wire pit_cyc, pit_system_port, pit_ack, pit_irq, speaker;
     wire rtc_cyc, rtc_ack, rtc_irq;
     wire dma_cyc, dma_ack;
@@ -369,7 +369,7 @@ module qmtech_486 #(
         .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb),
         .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel), .bmiba, .bm_io_enable,
         .nic_base, .nic_io_enable, .nic_cyc, .nic_ack, .nic_rdata,
-        .com_cyc, .com_baud_port, .pic_cyc, .pit_cyc, .pit_system_port, .rtc_cyc,
+        .com_cyc, .com_baud_port, .pic_cyc, .pic_elcr_port, .pit_cyc, .pit_system_port, .rtc_cyc,
         .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc,
         .com_ack, .pic_ack, .pit_ack, .rtc_ack, .kbd_ack, .sd_ack, .perf_ack,
         .com_rdata, .pic_rdata, .pit_rdata, .rtc_rdata, .kbd_rdata, .sd_rdata, .perf_rdata,
@@ -740,7 +740,8 @@ module qmtech_486 #(
         irq_lines <= {cd_irq, ide_irq, 1'b0, aux_irq, 1'b0, sb_irq[10], sb_irq[9] || mpu_irq, rtc_irq, sb_irq[7], fdc_irq,
                       sb_irq[5], com_irq, 2'b0, kbd_irq, pit_irq} | ((nic_irq_line | video_irq_line) & 16'hdef8);
     dual_pic interrupt_controller (
-        .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we), .slave_port(io_addr[7]),
+        .clk(wb_clk), .reset(cpu_reset), .cyc(pic_cyc), .stb(io_stb), .we(io_we),
+        .slave_port(io_addr[7]), .elcr_port(pic_elcr_port),
         .sel(io_sel[1:0]), .wdata(io_wdata[15:0]), .ack(pic_ack), .rdata(pic_rdata),
         .irq_inputs(irq_lines),
         .inta_start, .inta_second, .irq(irq_pending), .irq_vector

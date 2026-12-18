@@ -4,6 +4,7 @@
 #include "biosvar.h" // GET_BDA
 #include "block.h" // getDrive
 #include "e820map.h"
+#include "dev-piix.h" // PIIX_PORT_ELCR1
 #include "hw/pci.h" // pci_config_writel
 #include "hw/pci_ids.h" // PCI_VENDOR_ID_INTEL
 #include "hw/pci_regs.h" // PCI_BASE_ADDRESS_4
@@ -71,8 +72,9 @@ qmtech_pci_setup(void)
         if (pci->vendor != PCI_VENDOR_ID_INTEL
             || pci->device != PCI_DEVICE_ID_INTEL_82371SB_1)
             continue;
-        // IDETIM: primary channel decode enabled, as a PIIX BIOS leaves it.
+        // IDETIM: primary and secondary channel decode enabled, as a PIIX BIOS leaves them.
         pci_config_writew(pci->bdf, 0x40, 0x8000);
+        pci_config_writew(pci->bdf, 0x42, 0x8000);
         pci_config_writel(pci->bdf, PCI_BASE_ADDRESS_4
                           , QMTECH_BMIBA | PCI_BASE_ADDRESS_SPACE_IO);
         pci_config_writew(pci->bdf, PCI_COMMAND
@@ -85,6 +87,12 @@ qmtech_pci_setup(void)
                 pci_config_writeb(pci->bdf, QMTECH_PIIX_PIRQB, QMTECH_VIRGE_IRQ);
         }
     }
+    u8 elcr[2] = { 0, 0 };
+    elcr[QMTECH_NIC_IRQ >> 3] |= 1 << (QMTECH_NIC_IRQ & 7);
+    if (virge)
+        elcr[QMTECH_VIRGE_IRQ >> 3] |= 1 << (QMTECH_VIRGE_IRQ & 7);
+    outb(elcr[0], PIIX_PORT_ELCR1);
+    outb(elcr[1], PIIX_PORT_ELCR2);
     pirtable_setup();
 }
 

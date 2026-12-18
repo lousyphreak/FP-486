@@ -17,7 +17,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
     output wire         nic_cyc,
     input  wire         nic_ack,
     input  wire [31:0]  nic_rdata,
-    output wire         com_cyc, com_baud_port, pic_cyc, pit_cyc, pit_system_port, rtc_cyc, kbd_cyc, fast_a20_port, sd_cyc, perf_cyc, vga_cyc,
+    output wire         com_cyc, com_baud_port, pic_cyc, pic_elcr_port, pit_cyc, pit_system_port, rtc_cyc, kbd_cyc, fast_a20_port, sd_cyc, perf_cyc, vga_cyc,
     output wire         dma_cyc, dma_page_port, mixer_cyc, opl_cyc, dsp_cyc, vga_timing_port, vesa_port,
     output wire         mpu_cyc, sc55_cyc, sbcfg_cyc,
     output wire         pico_cyc, ide_cyc, ide_ctrl_cyc, fdc_cyc, pci_cyc, bm_cyc,
@@ -36,7 +36,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
 );
     typedef struct packed {
         logic vga, vga_timing, vesa, vga_status;
-        logic pic, pit_system, pit, rtc, dma_page, dma, mixer, opl, dsp, mpu, sc55, sbcfg, pico;
+        logic pic, pic_elcr, pit_system, pit, rtc, dma_page, dma, mixer, opl, dsp, mpu, sc55, sbcfg, pico;
         logic fast_a20, kbd, com_baud, com, sd, perf, ide_cmd, ide_ctrl, fdc, pci, bm, cd, nic;
         logic [1:0] cd_region;
     } decode_t;
@@ -51,7 +51,8 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
         d.vga = VGA_ENABLED && (port_addr[15:4] == 12'h03b || port_addr[15:4] == 12'h03c ||
                                 port_addr[15:4] == 12'h03d || d.vga_timing || d.vesa);
         d.vga_status = VGA_ENABLED && port_addr == 16'h0524;
-        d.pic = (port_addr == 16'h0020 || port_addr == 16'h00a0) && |sel[1:0];
+        d.pic_elcr = port_addr == 16'h04d0 && |sel[1:0];
+        d.pic = ((port_addr == 16'h0020 || port_addr == 16'h00a0) && |sel[1:0]) || d.pic_elcr;
         d.pit_system = port_addr == 16'h0060 && sel[1];
         d.pit = port_addr == 16'h0040 || d.pit_system;
         d.rtc = port_addr == 16'h0070 && |sel[1:0];
@@ -110,6 +111,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
     wire vga_status = d.vga_status;
     assign vga_cyc = cyc && vga_selected;
     wire pic_selected = d.pic;
+    assign pic_elcr_port = d.pic_elcr;
     assign pit_system_port = d.pit_system;
     wire pit_selected = d.pit;
     wire rtc_selected = d.rtc;

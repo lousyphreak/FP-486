@@ -59,7 +59,7 @@ FIRMWARE_IMAGE := build/bios/firmware$(if $(filter vga,$(VIDEO)),-vga).bin
 VIRGE_BIOS ?= rtl/video/virge/bios/86c375_1.bin
 FIRMWARE_OFFSET := 0xc00000
 
-.PHONY: all help clean test bios bitstream pico dos win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: all help clean test bios bitstream pico dos win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash flash-firmware FORCE
 
 all: bios
@@ -82,7 +82,7 @@ help:
 clean:
 	rm -rf build
 
-test: loader-test dma-test arbiter-test cache-test pci-test net-test midi-test mpu-test sb-test \
+test: loader-test dma-test arbiter-test cache-test pci-test pic-test net-test midi-test mpu-test sb-test \
       resampler-test sb-resampler-test mixer-test media-keys-test ide-test sd-host-test fdc-test \
       cd-fw-native-test cd-test fp486-test
 
@@ -605,6 +605,14 @@ build/pci-tb/Vpci_tb: rtl/bus/pci_config.sv rtl/bus/wb_io_decode.sv rtl/bus/sim/
 	mkdir -p $(@D)
 	+verilator --cc --exe --build -j $(JOBS) --top-module pci_tb --Mdir $(@D) -CFLAGS -O2 \
 	    rtl/bus/pci_config.sv rtl/bus/wb_io_decode.sv rtl/bus/sim/pci_tb.sv $(abspath rtl/bus/sim/pci_tb.cpp)
+
+pic-test: build/pic-tb/Vdual_pic
+	$<
+
+build/pic-tb/Vdual_pic: rtl/io/dual_pic.sv rtl/io/pic8259.sv rtl/io/sim/pic_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j $(JOBS) --top-module dual_pic --Mdir $(@D) -CFLAGS -O2 \
+	    rtl/io/dual_pic.sv rtl/io/pic8259.sv $(abspath rtl/io/sim/pic_tb.cpp)
 
 media-keys-test: build/media-keys-tb/Vmedia_keys
 	$<

@@ -3,6 +3,7 @@ module pic8259 #(
 ) (
     input  wire       clk, reset,
     input  wire [7:0] irq_inputs,
+    input  wire [7:0] elcr,
     input  wire       read, write, data_port,
     input  wire [7:0] wdata,
     output wire [7:0] rdata,
@@ -34,9 +35,11 @@ module pic8259 #(
 
     assign cascade_irq2 = cascade_configured && master_role == MASTER;
     // In edge mode, a new request requires a rising edge, and the line
-    // must still be high when the first acknowledge starts.
+    // must still be high when the first acknowledge starts. Per-line ELCR
+    // bits (4D0h/4D1h) select level triggering for routed PCI IRQs.
     wire [7:0] edge_pending = irq_inputs & (edge_requests | ~previous_inputs);
-    wire [7:0] irr = level_trigger ? irq_inputs : edge_pending;
+    wire [7:0] level_mask = level_trigger ? 8'hff : elcr;
+    wire [7:0] irr = (level_mask & irq_inputs) | (~level_mask & edge_pending);
     wire [7:0] requests = irr & ~imr;
     wire [7:0] service = isr & ~(special_mask ? imr : 8'b0);
     wire [7:0] nestable = special_nested && cascade_irq2 ? 8'h04 : 8'h00;
@@ -85,7 +88,7 @@ module pic8259 #(
             if (reset)
                 vector_base <= MASTER ? 5'h01 : 5'h0e;
         end else begin
-            edge_requests <= edge_pending & ~(accepted_mask | poll_mask);
+            edge_requests <= edge_pending & ~level_mask & ~(accepted_mask | poll_mask);
             isr <= (isr & ~(eoi_mask | auto_mask)) | accepted_mask | (auto_eoi ? 8'b0 : poll_mask);
             if (inta_start)
                 auto_service <= {auto_eoi && accepted, candidate[2:0]};
