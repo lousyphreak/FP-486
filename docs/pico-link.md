@@ -38,6 +38,8 @@ Open the service console on the first CDC port (`picocom --baud 115200 /dev/ttyA
 - `sreset` — pulse the 486's active-high `SRESET` input for 1 ms on GP8.
 - `ps2 <kbd|mouse> [byte [param]]` — inspect active source/queue or send raw hex device commands (e.g. `ps2 mouse f4`, `ps2 kbd ed 07`). Attached USB boot keyboards/mice take over their matching PS/2 streams (scan set 2 / 3-button packets).
 - `key <byte>...` — inject raw scan-set-2 bytes into the 486's keyboard stream.
+- `mouse <dx> <dy> [buttons]` — send a relative three-byte PS/2 report to the 486. Counts range from −127 to 127, positive right and down. The guest controls acceleration. Each report specifies all held buttons (left 1, right 2, middle 4, default 0). To drag, send `mouse 0 0 1`, `mouse 30 -5 1`, then `mouse 0 0`.
+- `mouse click [buttons]` — queue a press and release together, defaulting to left. Use `mouse click 2` for right-click. Both mouse commands use the active input stream, so the guest needs an initialized three-byte mouse. If the console returns `Mouse busy.`, retry after physical motion stops or the queue drains.
 - `link [frames|stop]` — inspect link state or arm the bring-up PRNG benchmark below.
 
 ## Wiring and clocks

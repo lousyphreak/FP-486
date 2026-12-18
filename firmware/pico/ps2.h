@@ -13,10 +13,9 @@ enum ps2_device {
 void ps2_init(void);
 void ps2_poll(void);
 bool ps2_read(enum ps2_device device, uint8_t *byte);
-// Queues device-to-host bytes as if the device had sent them, for the
-// console's key command: test scripts type into programs that read the
-// keyboard controller rather than the BIOS.
+// Queue a complete console input sequence in the device-to-host stream.
 bool ps2_inject(enum ps2_device device, const uint8_t *bytes, size_t count);
+void ps2_mouse_packet(uint8_t data[3], int x, int y, uint8_t buttons);
 bool ps2_uses_usb(enum ps2_device device);
 void ps2_set_inhibit(enum ps2_device device, bool inhibit);
 

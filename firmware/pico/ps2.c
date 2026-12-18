@@ -65,8 +65,13 @@ bool ps2_queue_usb(enum ps2_device device, const uint8_t *bytes, size_t count)
 
 bool ps2_inject(enum ps2_device device, const uint8_t *bytes, size_t count)
 {
+    struct ps2_port *port = &ports[device];
     uint32_t irq_state = save_and_disable_interrupts();
-    bool queued = enqueue(&ports[device], bytes, count);
+    // A physical mouse sends each report as a burst of separate bytes.
+    // Leave the stream alone until the wire has gone idle between reports.
+    bool busy = device == PS2_MOUSE && !port->usb &&
+                (port->phase != RECEIVE || time_us_32() - port->rx_edge_us < RX_GAP_US);
+    bool queued = !busy && enqueue(port, bytes, count);
     restore_interrupts(irq_state);
     return queued;
 }

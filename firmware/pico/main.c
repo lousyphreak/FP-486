@@ -458,6 +458,35 @@ static void run_key_command(char *args)
         puts("Queued.");
 }
 
+static void run_mouse_command(const char *args)
+{
+    int x = 0, y = 0;
+    char mask = '0', extra;
+    bool click = !strcmp(args, "click") || !strncmp(args, "click ", 6);
+    if (click) {
+        mask = '1';
+        if (args[5] && sscanf(args + 5, " %c %c", &mask, &extra) != 1)
+            goto usage;
+    } else {
+        int count = sscanf(args, "%4d %4d %c %c", &x, &y, &mask, &extra);
+        if ((count != 2 && count != 3) || x < -127 || x > 127 || y < -127 || y > 127)
+            goto usage;
+    }
+    if (mask < (click ? '1' : '0') || mask > '7')
+        goto usage;
+
+    uint8_t packet[6];
+    ps2_mouse_packet(packet, x, -y, mask - '0');
+    if (click)
+        ps2_mouse_packet(packet + 3, 0, 0, 0);
+    puts(ps2_inject(PS2_MOUSE, packet, click ? 6 : 3) ? "Queued." : "Mouse busy.");
+    return;
+
+usage:
+    puts("Usage: mouse <dx> <dy> [buttons] or mouse click [buttons]\n"
+         "Counts -127..127, right/down positive. Buttons: left=1 right=2 middle=4.");
+}
+
 static void run_command(char *command)
 {
     if (!strcmp(command, "help"))
@@ -474,7 +503,8 @@ static void run_command(char *command)
              "crash [hang|stop|fault|panic]  Show why the Pico last restarted by itself, or make it\n"
              "sreset      Pulse the 486 soft-reset pin\n"
              "ps2 <kbd|mouse> [byte [parameter]]  Read data or send hex bytes\n"
-             "key <byte>...  Type scan code set 2 bytes into the 486's keyboard");
+             "key <byte>...  Type scan code set 2 bytes into the 486's keyboard\n"
+             "mouse <dx> <dy> [buttons] | mouse click [buttons]  Send PS/2 mouse input");
     else if (!strcmp(command, "usb"))
         fp486_usb_host_status();
     else if (!strcmp(command, "rtc"))
@@ -501,6 +531,8 @@ static void run_command(char *command)
         run_ps2_command(command + 3);
     else if (!strncmp(command, "key ", 4))
         run_key_command(command + 4);
+    else if (!strcmp(command, "mouse") || !strncmp(command, "mouse ", 6))
+        run_mouse_command(command + (command[5] ? 6 : 5));
     else if (!strcmp(command, "scan"))
         scan_networks();
     else if (!strcmp(command, "connect"))

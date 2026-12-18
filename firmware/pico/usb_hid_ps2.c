@@ -237,6 +237,14 @@ static int clamp_axis(int value, int minimum, int maximum)
     return value > maximum ? maximum : value;
 }
 
+void ps2_mouse_packet(uint8_t data[3], int x, int y, uint8_t buttons)
+{
+    data[0] = 8 | buttons | ((x < 0) << 4) | ((y < 0) << 5) |
+              ((x < -256 || x > 255) << 6) | ((y < -256 || y > 255) << 7);
+    data[1] = (uint8_t)clamp_axis(x, -256, 255);
+    data[2] = (uint8_t)clamp_axis(y, -256, 255);
+}
+
 static void mouse_packet(uint8_t data[3])
 {
     // Keep fractional counts when DOS selects fewer counts per mm than the default.
@@ -246,10 +254,7 @@ static void mouse_packet(uint8_t data[3])
         x = scale_mouse_axis(x);
         y = scale_mouse_axis(y);
     }
-    data[0] = 8 | mouse.buttons | ((x < 0) << 4) | ((y < 0) << 5) |
-              ((x < -256 || x > 255) << 6) | ((y < -256 || y > 255) << 7);
-    data[1] = (uint8_t)clamp_axis(x, -256, 255);
-    data[2] = (uint8_t)clamp_axis(y, -256, 255);
+    ps2_mouse_packet(data, x, y, mouse.buttons);
 }
 
 static void mouse_reported(void)
