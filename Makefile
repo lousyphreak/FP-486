@@ -20,7 +20,15 @@ VIDEO ?= virge
 ifeq ($(filter vga virge,$(VIDEO)),)
 $(error VIDEO must be vga or virge)
 endif
-BITSTREAM := build/wb-$(WB_MHZ)-div-$(CPU_DIV)$(if $(filter 1,$(ALLOW_OVERCLOCK)),-oc)-cache-$(RAM_CACHE)$(if $(filter vga,$(VIDEO)),-vga)/qmtech_486.bit
+# Optional cores. The display and 2D engine do not require ViRGE 3D.
+SC55 ?= 1
+MT32 ?= 1
+VIRGE_3D ?= 1
+OMITTED := $(if $(filter 0,$(SC55)),-no-sc55)$(if $(filter 0,$(MT32)),-no-mt32)
+ifeq ($(VIDEO)-$(VIRGE_3D),virge-0)
+OMITTED := $(OMITTED)-no-3d
+endif
+BITSTREAM := build/wb-$(WB_MHZ)-div-$(CPU_DIV)$(if $(filter 1,$(ALLOW_OVERCLOCK)),-oc)-cache-$(RAM_CACHE)$(if $(filter vga,$(VIDEO)),-vga)$(OMITTED)/qmtech_486.bit
 OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
 RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
@@ -36,16 +44,17 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv storage/ide_busmaster.sv \
 	storage/cdrom_drive.sv storage/cd_audio.sv debug/ram_counters.sv)
 SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
-RTL += $(SC55_RTL)
+RTL += $(if $(filter 1,$(SC55)),$(SC55_RTL))
 MT32_RTL := $(addprefix rtl/audio/mt32/,mt32.sv mcs96.sv mcs96_cpu.sv mcs96_io.sv la32_sound.sv la32.sv \
 	la32_tables.sv mt32_reverb.sv mt32_mix.sv)
-RTL += $(MT32_RTL)
+RTL += $(if $(filter 1,$(MT32)),$(MT32_RTL))
 RTL += $(wildcard rtl/video/hdmi/*.sv) rtl/video/vga_types.sv \
        rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_memory.sv rtl/video/vga_scanout.sv \
        rtl/video/vga_display.sv rtl/video/video_output.sv rtl/video/video_virge.sv
 VIRGE_RTL := $(addprefix rtl/video/virge/,virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_miu.sv virge_cpu_port.sv \
-	virge_regs.sv virge_status.sv virge_s3d_regs.sv virge_s2d.sv virge_s3d_comb.sv virge_s3d_tags.sv \
-	virge_s3d_tex.sv virge_s3d.sv virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv)
+	virge_regs.sv virge_status.sv virge_s3d_regs.sv virge_s2d.sv \
+	$(if $(filter 1,$(VIRGE_3D)),virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d_tex.sv virge_s3d.sv) \
+	virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv)
 RTL += $(VIRGE_RTL)
 DDR3_RTL := $(addprefix $(UBERDDR3_DIR)/rtl/,ddr3_top.v ddr3_controller.v ddr3_phy.v)
 SEABIOS := firmware/seabios
@@ -69,6 +78,7 @@ help:
 		'Targets:' \
 		'  bios            Build SeaBIOS + video BIOS firmware image (VIDEO=virge|vga)' \
 		'  bitstream       Build CD-ROM firmware + Kintex-7 FPGA bitstream (Vivado)' \
+		'                   Set SC55=0, MT32=0 or VIRGE_3D=0 to omit individual cores' \
 		'  pico            Build Raspberry Pi Pico 2 W firmware (build/pico/fp486.uf2)' \
 		'  dos             Build FP486.EXE DOS utility (Open Watcom)' \
 		'  win             Build FP486W.EXE + FP486W.IMG Windows 95/98 utility (Open Watcom)' \
@@ -725,4 +735,5 @@ $(BITSTREAM): $(ROUTED) tools/bitstream.tcl
 $(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/messages.tcl tools/clock_config.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
 	mkdir -p "$(@D)"
 	cp rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem "$(@D)/"
-	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" "$(RAM_CACHE)" "$(VIDEO)" $(foreach file,$(RTL),"$(abspath $(file))")
+	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" \
+	    "$(RAM_CACHE)" "$(VIDEO)" "$(SC55)" "$(MT32)" "$(VIRGE_3D)" $(foreach file,$(RTL),"$(abspath $(file))")

@@ -1,5 +1,5 @@
 set project_dir [file normalize [file join [file dirname [info script]] ..]]
-set rtl [lassign $argv wb_mhz cpu_div allow_overclock uberddr3_dir ram_cache video]
+set rtl [lassign $argv wb_mhz cpu_div allow_overclock uberddr3_dir ram_cache video sc55 mt32 virge_3d]
 source [file join $project_dir tools clock_config.tcl]
 lassign [dict get {none {0 1 0} line {2 1 0} wt {1024 1 0} combine {1024 1 1} assoc {16384 2 1}} $ram_cache] cache_lines cache_ways combine_writes
 lappend clock_generics RAM_CACHE_LINES=$cache_lines RAM_CACHE_WAYS=$cache_ways RAM_COMBINE_WRITES=$combine_writes
@@ -27,7 +27,12 @@ catch {set threads [exec nproc]}
 set_param general.maxThreads [expr {min($threads, 32)}]
 
 source [file join $project_dir tools messages.tcl]
-synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic $clock_generics
+set core_options {}
+if {!$sc55} { lappend core_options -verilog_define NO_SC55 }
+if {!$mt32} { lappend core_options -verilog_define NO_MT32 }
+if {!$sc55 && !$mt32} { lappend core_options -verilog_define NO_SYNTH }
+if {!$virge_3d} { lappend core_options -verilog_define NO_VIRGE_3D }
+synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic $clock_generics {*}$core_options
 write_checkpoint -force synth.dcp
 reset_param general.maxThreads
 set_false_path -from [get_ports {pico_data[*]}]
@@ -40,8 +45,10 @@ set cpu_clock_source [get_pins clocks/cpu_clock_out/C]
 create_generated_clock -name cpu_bus -source $cpu_clock_source -edges $cpu_edges [get_ports cpu_clk]
 source [file join $project_dir constraints cpu_timing.tcl]
 source [file join $project_dir constraints cpu_placement.tcl]
-source [file join $project_dir rtl audio sc55 sc55_timing.tcl]
-sc55_timing video.synth/sc55_synth
+if {$sc55} {
+    source [file join $project_dir rtl audio sc55 sc55_timing.tcl]
+    sc55_timing video.synth/sc55_synth
+}
 # 48 kHz. Vivado keeps periods in single precision, which holds 20833.334
 # to within a picosecond but not 20833.333.
 create_clock -name audio_sample -period 20833.334 [get_pins -hier -filter {NAME =~ */audio_clock_q_reg/Q}]

@@ -78,6 +78,15 @@ make win              # build/win/FP486W.EXE + build/win/FP486W.IMG
 make test
 ```
 
+To omit individual cores, pass `SC55=0`, `MT32=0`, or `VIRGE_3D=0` to
+`make bitstream` and use the same options with `make program` or `make flash`.
+All three default to enabled. Each combination has its own build directory.
+For example, `make -j24 program SC55=0 MT32=0 VIRGE_3D=0` builds and loads
+a board with Sound Blaster audio, OPL3 and ViRGE 2D. It uses the regular
+ViRGE BIOS. The PCI ID stays the same, so use software rendering for 3D.
+With both synths omitted, ports `530h–53Fh` report no synth host.
+With one omitted, FP486 rejects images for that family before uploading.
+
 Run `make help` for a summary of targets and `make clean` to remove `build/`.
 
 ## Repository Layout

@@ -445,9 +445,18 @@ module qmtech_486 #(
         wire signed [15:0] fm_pcm [1:0];
         // The SC-55 or MT-32 family synth survives CPU resets. Its output
         // reaches the mixer's line input through the resampler.
-        wire synth_pcm_valid, synth_running, synth_la32, line_request, line_valid;
-        wire signed [15:0] synth_left, synth_right;
+        wire line_request, line_valid;
         wire signed [15:0] line_pcm [1:0];
+`ifdef NO_SYNTH
+        logic absent_ack;
+        always_ff @(posedge wb_clk) absent_ack <= sc55_io_cyc && io_stb;
+        assign sc55_io_ack = absent_ack;
+        assign sc55_io_rdata = '1;
+        assign {sc55_cyc, sc55_stb, sc55_we, sc55_addr, sc55_sel, sc55_wdata} = '0;
+        assign {line_valid, line_pcm[0], line_pcm[1]} = '0;
+`else
+        wire synth_pcm_valid, synth_running, synth_la32;
+        wire signed [15:0] synth_left, synth_right;
         wire [2:0] synth_model;
         wire [4:0] synth_slots;
         synth_host #(.CLOCK_HZ(WB_HZ)) synth (
@@ -467,6 +476,7 @@ module qmtech_486 #(
             .request(line_request), .out_valid(line_valid), .out_left(line_pcm[0]), .out_right(line_pcm[1]),
             .slips()
         );
+`endif
         // Sound Blaster DSP at 220h. Recording delivers silence: the board
         // has no analog input. Its frames reach the HDMI mix through the
         // resampler.

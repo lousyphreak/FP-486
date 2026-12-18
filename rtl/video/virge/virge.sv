@@ -385,6 +385,12 @@ module virge #(
         .req(req_2d), .rsp_valid(miu_rsp_valid[CLIENT_S3D] && !busy_3d), .rsp_data(miu_rsp_data),
         .write_done(miu_write_done[CLIENT_S3D] && !busy_3d)
     );
+`ifdef NO_VIRGE_3D
+    // Keep the shared FIFO and 2D registers. Retire a 3D launch without
+    // requesting memory, so a following 2D command can still run.
+    assign {busy_3d, regs_busy_3d, req_valid_3d, req_3d} = '0;
+    assign done_3d = launch && s3d_regs.cmd[31];
+`else
     virge_s3d s3d_unit (
         .clk, .reset, .engine_reset, .launch(launch && s3d_regs.cmd[31]), .regs(s3d_regs),
         .busy(busy_3d), .regs_busy(regs_busy_3d), .done_event(done_3d),
@@ -392,6 +398,7 @@ module virge #(
         .rsp_valid(miu_rsp_valid[CLIENT_S3D] && busy_3d), .rsp_data(miu_rsp_data),
         .write_done(miu_write_done[CLIENT_S3D] && busy_3d), .ext_write(s3d_ext_write)
     );
+`endif
     assign engine_busy = busy_2d || busy_3d;
     assign s3d_done_event = done_2d || done_3d;
     assign miu_req_valid[CLIENT_S3D] = busy_3d ? req_valid_3d : req_valid_2d;

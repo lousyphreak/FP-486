@@ -21,8 +21,9 @@
 //   530h  read  ID, "SYNT"
 //   534h  read  STATUS: 0 RUN, 3:1 model, 4 running, 5 loading, 6 write
 //               refused while not stopped, 7 start refused because the image
-//               header does not match the model, 8 CPU fault (H8 or 8098),
-//               9 SC-55 sub-CPU fault
+//               header does not match an available model, 8 CPU fault (H8
+//               or 8098), 9 SC-55 sub-CPU fault, 10 SC-55 omitted,
+//               11 MT-32 omitted
 //         write CONTROL: 0 RUN, 3:1 model, 7 clears bits 6 and 7
 //   538h  ADDRESS: byte offset in the window for DATA, bits 21:2. With bit 31
 //               set, DATA reads the information words below instead.
@@ -106,6 +107,12 @@ module synth_host #(
     wire signed [15:0] sc55_left, sc55_right, la32_left, la32_right;
     wire core_midi_valid = midi_valid && state == RUNNING;
     wire core_midi_ready = la32 ? la32_midi_ready : sc55_midi_ready;
+`ifdef NO_SC55
+    localparam bit HAS_SC55 = 0;
+    assign {sc55_rom_valid, sc55_rom_addr, sc55_midi_ready, sc55_pcm_valid, sc55_left, sc55_right,
+            voice_slots, frame_missed, h8_fault, sub_fault, sub_fault_pc, h8_fault_pc} = '0;
+`else
+    localparam bit HAS_SC55 = 1;
     sc55 #(.CLOCK_HZ(CLOCK_HZ)) sc55_synth (
         .clk, .reset(core_reset || la32), .model_select(model[1:0]),
         .midi_valid(core_midi_valid && !la32), .midi_data, .midi_ready(sc55_midi_ready),
@@ -117,6 +124,13 @@ module synth_host #(
         .gp_write(), .gp_addr(), .gp_data(), .voice_slots, .frame_missed,
         .fault(h8_fault), .sub_fault, .sub_fault_pc, .fault_pc(h8_fault_pc)
     );
+`endif
+`ifdef NO_MT32
+    localparam bit HAS_MT32 = 0;
+    assign {la32_rom_valid, la32_rom_addr, la32_midi_ready, la32_pcm_valid, la32_left, la32_right,
+            la32_halted, late_partials} = '0;
+`else
+    localparam bit HAS_MT32 = 1;
     mt32 #(.CLOCK_HZ(CLOCK_HZ)) la32_synth (
         .clk, .reset(core_reset || !la32),
         // The MT-32 2.0x has a 128 KiB control ROM and 512 KiB of PCM; the
@@ -129,6 +143,7 @@ module synth_host #(
         .sample_valid(la32_pcm_valid), .sample_left(la32_left), .sample_right(la32_right),
         .sample_start(), .halted(la32_halted), .late_partials
     );
+`endif
     assign rom_valid = la32 ? la32_rom_valid : sc55_rom_valid;
     assign rom_addr = la32 ? la32_rom_addr : sc55_rom_addr;
     assign pcm_valid = la32 ? la32_pcm_valid : sc55_pcm_valid;
@@ -199,7 +214,8 @@ module synth_host #(
     wire [21:4] load_source = la32 ? REVERB_IMAGE_LINE + 18'(load_line[10:0]) :
                               load_in_sub ? SUB_IMAGE_LINE + 18'(load_line[7:0]) : H8_IMAGE_LINE + 18'(load_line[10:0]);
     // The header names the model in the byte after the magic.
-    wire header_match = ddr_rdata[63:0] == HEADER_MAGIC && ddr_rdata[71:64] == 8'(model);
+    wire header_match = (la32 ? HAS_MT32 : HAS_SC55) &&
+                        ddr_rdata[63:0] == HEADER_MAGIC && ddr_rdata[71:64] == 8'(model);
 
     always_ff @(posedge clk) begin
         load_valid <= 1'b0;
@@ -211,7 +227,7 @@ module synth_host #(
             io_state <= IO_IDLE;
             io_ack <= 1'b0;
             run <= 1'b0;
-            model <= '0;
+            model <= HAS_SC55 ? 3'd0 : 3'd4;
             refused <= 1'b0;
             header_bad <= 1'b0;
             core_reset <= 1'b1;
@@ -305,7 +321,7 @@ module synth_host #(
                             io_ack <= 1'b1;
                         end
                         2'd1: begin
-                            io_rdata <= {22'b0, status};
+                            io_rdata <= {20'b0, !HAS_MT32, !HAS_SC55, status};
                             if (io_we && io_sel[0]) begin
                                 run <= io_wdata[0];
                                 // Model 3 does not exist and selects the SC-55 ST.

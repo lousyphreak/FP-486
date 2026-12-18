@@ -103,7 +103,8 @@ int cmd_sb(int argc, char **argv)
 
 enum {
     ST_RUN = 0x001, ST_RUNNING = 0x010, ST_LOADING = 0x020, ST_REFUSED = 0x040,
-    ST_HEADER = 0x080, ST_CPU_FAULT = 0x100, ST_SUB_FAULT = 0x200, ST_CLEAR = 0x080
+    ST_HEADER = 0x080, ST_CPU_FAULT = 0x100, ST_SUB_FAULT = 0x200, ST_CLEAR = 0x080,
+    ST_NO_SC55 = 0x400, ST_NO_MT32 = 0x800
 };
 
 static const char *const models[] = {
@@ -311,6 +312,11 @@ int cmd_synth(int argc, char **argv)
         return 1;
     }
     model = header[8];
+    if (in32(SYNTH_CONTROL) & (model < 4 ? ST_NO_SC55 : ST_NO_MT32)) {
+        out("This FPGA build does not include %s.\n", models[model]);
+        source_close(&src);
+        return 1;
+    }
     buffer = malloc(CHUNK);
     check = malloc(CHUNK);
     ok = buffer && check && synth_stop();
