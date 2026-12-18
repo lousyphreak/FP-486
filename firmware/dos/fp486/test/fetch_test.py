@@ -62,10 +62,13 @@ class Net:
 
     def run(self, wire):
         try:
-            # Strangers' traffic, which the board has to pass over.
+            # Inject unrelated traffic once FETCH owns the card. Sending it
+            # on accept can advance the previous driver's ring before takeover.
+            frame = wire.recv(2048)
             wire.send(EVERYONE + PC_MAC + b'\x86\xdd' + bytes(60))
-            while frame := wire.recv(2048):
+            while frame:
                 self.take(wire, frame)
+                frame = wire.recv(2048)
         except OSError:
             pass
 
