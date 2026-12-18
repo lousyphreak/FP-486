@@ -27,6 +27,13 @@
 #define QMTECH_PICO_LINK 0x80
 #define QMTECH_PICO_RESTART 12000
 
+// SD registers shared by POST and INT 13h floppy queries.
+enum {
+    SD_CONTROL = 0x500, SD_COUNT = 0x508,
+    SD_QUERY_SLOT = 6, SD_FLOPPY = 8,
+    SD_READY = 1, SD_BUSY = 2, SD_READ_DATA = 4, SD_WRITE_DATA = 8,
+};
+
 void qmtech_memory_setup(void);
 void qmtech_uart_setup(void);
 void qmtech_pci_setup(void);
@@ -34,7 +41,7 @@ void qmtech_cmos_setup(void);
 
 // qmtech_sd_setup mounts the images FP486.CFG on the SD card names (HDD.IMG,
 // FDD.IMG and CD.CUE or CD.ISO without one) for the IDE drive, the floppy
-// controller and the CD-ROM drive. It sets QmtechFloppyType to the CMOS type
+// controller and the CD-ROM drive. It sets QmtechFloppyType to the media type
 // of the floppy image (0 when none is mounted) for floppy_setup, and
 // QmtechBootFirst to the device FP486.CFG's BOOT= or the one-shot boot word
 // (SD engine register 518h) puts first: 0 or QMTECH_BOOT_HDD the hard disk.
@@ -42,6 +49,7 @@ void qmtech_cmos_setup(void);
 // that network for the NIC.
 enum { QMTECH_BOOT_HDD = 1, QMTECH_BOOT_FDD = 2, QMTECH_BOOT_CD = 3 };
 extern int QmtechFloppyType, QmtechBootFirst;
+int qmtech_floppy_type(unsigned int sectors);
 void qmtech_sd_setup(void);
 
 #endif

@@ -171,6 +171,7 @@ struct drive_s *init_floppy(int floppyid, int ftype);
 int find_floppy_type(u32 size);
 int floppy_process_op(struct disk_op_s *op);
 int floppy_media_changed(void);
+int floppy_refresh_geometry(struct drive_s *drive_fl);
 void floppy_tick(void);
 
 // hw/ramdisk.c

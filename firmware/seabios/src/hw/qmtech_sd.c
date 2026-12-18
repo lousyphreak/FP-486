@@ -14,11 +14,10 @@
 #include "x86.h"
 
 enum {
-    SD_CONTROL = 0x500, SD_LBA = 0x504, SD_COUNT = 0x508,
+    SD_LBA = 0x504,
     SD_DATA = 0x50c, SD_LAST = 0x510, SD_BOOT = 0x518,
     SD_READ_CARD = 1, SD_READ_IMAGE = 2, SD_MOUNT_IMAGE = 3, SD_WRITE_IMAGE = 4, SD_LOCK_SLOT = 7,
-    SD_FLOPPY = 8, SD_CDROM = 16,
-    SD_READY = 1, SD_BUSY = 2, SD_READ_DATA = 4, SD_WRITE_DATA = 8,
+    SD_CDROM = 16,
     SD_MOUNTED = 16, SD_ERROR = 0xff00,
     SD_MAX_READ = 32,
     SD_SECTOR_WORDS = DISK_SECTOR_SIZE / sizeof(u32),
@@ -304,14 +303,6 @@ qmtech_check_file(struct qmtech_fat *fat, u32 first, u32 bytes, u32 *sector)
 }
 
 int QmtechFloppyType, QmtechBootFirst;
-
-// The CMOS drive type for a floppy image: 720 KB, 1.44 MB or 2.88 MB 3.5".
-static int
-qmtech_floppy_type(u32 sectors)
-{
-    int type = find_floppy_type(sectors * DISK_SECTOR_SIZE);
-    return type >= 3 && type <= 5 ? type : -1;
-}
 
 static const char *
 qmtech_mount_image(struct qmtech_fat *fat, u32 root, const char *name,

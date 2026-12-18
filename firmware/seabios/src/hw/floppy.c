@@ -138,6 +138,8 @@ addFloppy(int floppyid, int ftype)
     struct drive_s *drive = init_floppy(floppyid, ftype);
     if (!drive)
         return;
+    if (CONFIG_QMTECH_486)
+        drive->lchs.sector = diskette_param_table2.dbt.sectors;
     char *desc = znprintf(MAXDESCSIZE, "Floppy [drive %c]", 'A' + floppyid);
     struct pci_device *pci = pci_find_class(PCI_CLASS_BRIDGE_ISA); /* isa-to-pci bridge */
     int prio = bootprio_find_fdc_device(pci, PORT_FD_BASE, floppyid);
@@ -149,6 +151,12 @@ addFloppy(int floppyid, int ftype)
 void
 floppy_setup(void)
 {
+    if (CONFIG_QMTECH_486) {
+        int type = QmtechFloppyType ?: 5;
+        diskette_param_table2.dbt.sectors = FloppyInfo[type].chs.sector;
+        diskette_param_table2.data_rate = FloppyInfo[type].data_rate;
+        diskette_param_table2.drive_type = 5;
+    }
     memcpy(&diskette_param_table, &diskette_param_table2
            , sizeof(diskette_param_table));
     SET_IVT(0x1E, SEGOFF(SEG_BIOS
@@ -159,9 +167,9 @@ floppy_setup(void)
     dprintf(3, "init floppy drives\n");
 
     if (CONFIG_QMTECH_486) {
-        // Drive A is there without a disk too (a 1.44 MB drive then), so
-        // that DOS knows it and a disk can be inserted later.
-        addFloppy(0, QmtechFloppyType ? QmtechFloppyType : 4);
+        // Drive A is always present as a 2.88 MB drive so DOS/OSes can
+        // hot-swap between 720 KB, 1.44 MB and 2.88 MB images without reboot.
+        addFloppy(0, 5);
     } else if (CONFIG_QEMU) {
         u8 type = rtc_read(CMOS_FLOPPY_DRIVE_TYPE);
         if (type & 0xf0)
@@ -187,7 +195,8 @@ find_floppy_type(u32 size)
     int i;
     for (i=1; i<ARRAY_SIZE(FloppyInfo); i++) {
         struct chs_s *c = &FloppyInfo[i].chs;
-        if (c->cylinder * c->head * c->sector * DISK_SECTOR_SIZE == size)
+        if (GET_GLOBAL(c->cylinder) * GET_GLOBAL(c->head)
+            * GET_GLOBAL(c->sector) * DISK_SECTOR_SIZE == size)
             return i;
     }
     return -1;
@@ -500,6 +509,40 @@ int
 floppy_media_changed(void)
 {
     return CONFIG_QMTECH_486 && (inb(PORT_FD_DIR) & 0x80);
+}
+
+// The media type for a floppy image: 720 KB, 1.44 MB or 2.88 MB 3.5".
+int
+qmtech_floppy_type(u32 sectors)
+{
+    int type = find_floppy_type(sectors * DISK_SECTOR_SIZE);
+    return type >= 3 && type <= 5 ? type : -1;
+}
+
+// Query the slot without seeking so INT 13h AH=16h still sees disk changes.
+// The drive stays type 5, but its logical geometry follows the inserted disk.
+int
+floppy_refresh_geometry(struct drive_s *drive_fl)
+{
+    u32 status = inl(SD_CONTROL);
+    if (!(status & SD_READY))
+        return 0;
+    if (status & (SD_BUSY | SD_READ_DATA | SD_WRITE_DATA))
+        return DISK_RET_ECONTROLLER;
+    outl(SD_QUERY_SLOT | SD_FLOPPY, SD_CONTROL);
+    while (inl(SD_CONTROL) & SD_BUSY)
+        ;
+    u32 count = inl(SD_COUNT);
+    int type = count ? qmtech_floppy_type(count) : 5;
+    if (type < 0)
+        return DISK_RET_EMEDIA;
+    u8 sectors = GET_GLOBAL(FloppyInfo[type].chs.sector);
+    SET_FLATPTR(drive_fl->lchs.sector, sectors);
+    SET_FARVAR(SEG_BIOS, diskette_param_table.sectors, sectors);
+    SET_FARVAR(SEG_BIOS, diskette_param_table2.dbt.sectors, sectors);
+    SET_FARVAR(SEG_BIOS, diskette_param_table2.data_rate,
+               GET_GLOBAL(FloppyInfo[type].data_rate));
+    return 0;
 }
 
 // Prepare a floppy for a data transfer.

@@ -662,6 +662,16 @@ disk_13(struct bregs *regs, struct drive_s *drive_fl)
 static void
 floppy_13(struct bregs *regs, struct drive_s *drive_fl)
 {
+    if (CONFIG_QMTECH_486 && GET_FLATPTR(drive_fl->type) == DTYPE_FLOPPY
+        && (regs->ah == 0x08 || regs->ah == 0x05
+            || (regs->ah >= 0x02 && regs->ah <= 0x04 && floppy_media_changed()))) {
+        int ret = floppy_refresh_geometry(drive_fl);
+        if (ret) {
+            disk_ret(regs, ret);
+            return;
+        }
+    }
+
     // Only limited commands are supported on floppies.
     switch (regs->ah) {
     case 0x00:

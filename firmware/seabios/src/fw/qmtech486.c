@@ -107,7 +107,7 @@ qmtech_cmos_setup(void)
     if (ext > 0xffff)
         ext = 0xffff;
     u8 i;
-    rtc_write(CMOS_FLOPPY_DRIVE_TYPE, (QmtechFloppyType ?: 4) << 4);
+    rtc_write(CMOS_FLOPPY_DRIVE_TYPE, 5 << 4);
     rtc_write(CMOS_EQUIPMENT_INFO, GET_BDA(equipment_list_flags));
     rtc_write(CMOS_MEM_BASE_LOW, BUILD_LOWRAM_END / 1024 & 0xff);
     rtc_write(CMOS_MEM_BASE_HIGH, (BUILD_LOWRAM_END / 1024) >> 8);

@@ -7,7 +7,7 @@
 | Key | Description |
 | --- | --- |
 | `HDD=` | Path on the SD card (`\` or `/`, 8.3 or LFN) for the primary hard disk (default `HDD.IMG`, empty leaves drive absent) |
-| `FDD=` | Floppy image for drive A (default `FDD.IMG`; empty leaves drive A present as an empty 1.44 MB drive) |
+| `FDD=` | Floppy image for drive A (default `FDD.IMG`; empty leaves drive A present as an empty 2.88 MB drive) |
 | `CD=` | CD-ROM image: `.CUE` cue sheet or `.ISO` (default `CD.CUE` or `CD.ISO`) |
 | `BOOT=` | First boot device: `HDD` (default), `FDD`, or `CD` |
 | `WLAN_SSID=` / `WLAN_KEY=` | 2.4 GHz Wi-Fi network joined by the Pico at power-on (open or WPA2-Personal) |
