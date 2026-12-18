@@ -15,6 +15,8 @@ make -j$(nproc) pico
 
 The station defaults to 802.11b/g. Some access points deliver broadcasts reliably while losing most unicast frames to the Pico with 802.11n enabled. To allow 802.11n on a compatible network, select **Allow 802.11n** in the board manager and connect, or run `FP486 WLAN /N` for the saved network. Use `FP486 WLAN /G` to return to b/g. The setting controls the radio shared by all guests.
 
+The Pico remembers the requested network in RAM. It rejoins after a link drop and retries an unfinished join every 15 seconds, deferring retries during a scan. An authentication failure stops automatic retries. Disconnecting or switching between raw Ethernet and Pico DHCP clears the request. The FPGA can still send its saved connect command when the Pico–FPGA link restarts.
+
 If `build/pico` was previously configured against a system SDK, run `cmake --fresh -S firmware/pico -B build/pico` once before building.
 
 Load the first image in BOOTSEL mode with `picotool load -v -x build/pico/fp486.uf2`. For subsequent updates, target the running firmware by its DirtyJTAG USB ID (the reset interface reboots into BOOTSEL automatically):

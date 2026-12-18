@@ -67,12 +67,6 @@ static struct {
     unsigned count;
     uint8_t entries[SCAN_MAX][SCAN_ENTRY];
 } scan;
-// The network last named, for STATUS and to leave a repeated connect alone.
-static struct {
-    bool requested;
-    uint8_t ssid_length, key_length;
-    char ssid[33], key[65];
-} network;
 
 void net_reset(void)
 {
@@ -108,13 +102,16 @@ static void end_reply(size_t body)
     reply_packet[3] = reply_length >> 8;
 }
 
-static int wlan_state(void)
+static int wlan_state(const struct wlan_status *status)
 {
-    if (!wlan_available())
+    if (status->result)
         return WLAN_UNAVAILABLE;
-    if (wlan_link_up())
+    if (!status->raw || !status->ssid[0])
+        return WLAN_OFF;
+    switch (status->link) {
+    case CYW43_LINK_NOIP:
+    case CYW43_LINK_UP:
         return WLAN_CONNECTED;
-    switch (wlan_join_status()) {
     case CYW43_LINK_NONET:
         return WLAN_NO_NETWORK;
     case CYW43_LINK_BADAUTH:
@@ -122,7 +119,7 @@ static int wlan_state(void)
     case CYW43_LINK_FAIL:
         return WLAN_FAILED;
     default:
-        return network.requested ? WLAN_JOINING : WLAN_OFF;
+        return WLAN_JOINING;
     }
 }
 
@@ -132,14 +129,13 @@ static void reply_status(uint8_t token)
     uint8_t *p = begin_reply(token, OP_STATUS, wlan_available() ? RESULT_OK : RESULT_UNAVAILABLE);
     struct wlan_status status;
     wlan_get_status(&status);
-    int state = wlan_state();
+    int state = wlan_state(&status);
     p[0] = state;
     p[1] = state == WLAN_CONNECTED ? (uint8_t)(int8_t)wlan_rssi() : 0;
     memcpy(p + 2, status.mac, 6);
-    p[8] = network.requested ? network.ssid_length : 0;
+    p[8] = status.raw ? strlen(status.ssid) : 0;
     memset(p + 9, 0, 32);
-    if (network.requested)
-        memcpy(p + 9, network.ssid, network.ssid_length);
+    memcpy(p + 9, status.ssid, p[8]);
     put32(p + 41, status.rx_frames);
     put32(p + 45, status.rx_dropped);
     put32(p + 49, status.tx_frames);
@@ -166,23 +162,12 @@ static void run_connect(uint8_t token, const uint8_t *body)
         end_reply(0);
         return;
     }
-    bool allow_n = key[0] & 0x80;
-    bool same = network.requested && wlan_allows_n() == allow_n &&
-                network.ssid_length == ssid_length && network.key_length == key_length &&
-                !memcmp(network.ssid, body + 1, ssid_length) && !memcmp(network.key, key + 1, key_length);
-    int state = wlan_state();
-    int result = PICO_OK;
-    // The BIOS names the network on every boot: a link to it stays up.
-    if (!same || (state != WLAN_CONNECTED && state != WLAN_JOINING)) {
-        network.requested = true;
-        network.ssid_length = ssid_length;
-        network.key_length = key_length;
-        memcpy(network.ssid, body + 1, ssid_length);
-        network.ssid[ssid_length] = 0;
-        memcpy(network.key, key + 1, key_length);
-        network.key[key_length] = 0;
-        result = wlan_connect(network.ssid, network.key, allow_n);
-    }
+    char ssid[33], passphrase[65];
+    memcpy(ssid, body + 1, ssid_length);
+    ssid[ssid_length] = 0;
+    memcpy(passphrase, key + 1, key_length);
+    passphrase[key_length] = 0;
+    int result = wlan_connect(ssid, passphrase, key[0] & 0x80);
     begin_reply(token, OP_CONNECT, result == PICO_OK ? RESULT_OK : RESULT_FAILED);
     end_reply(0);
 }
@@ -225,7 +210,6 @@ static void run_command(uint8_t token, const uint8_t *bytes)
         run_connect(token, bytes + 1);
         break;
     case OP_DISCONNECT:
-        network.requested = false;
         wlan_disconnect();
         begin_reply(token, OP_DISCONNECT, RESULT_OK);
         end_reply(0);

@@ -6,8 +6,8 @@
 
 // The 486's network card behind the mailbox (docs/pico-link.md): Ethernet
 // frames between the FPGA's RTL8029 and the WLAN station, and the WLAN
-// commands FP486.EXE and the BIOS send. The Pico keeps nothing: the 486
-// side names the network on every connect.
+// commands FP486.EXE and the BIOS send. The 486 supplies the network
+// on each connect. The Pico retains it in RAM for automatic retries.
 enum {
     // A reply's packet: four header bytes and at most one Ethernet frame.
     NET_PACKET_BYTES = 4 + 1514,

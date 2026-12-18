@@ -18,6 +18,8 @@ static struct {
     struct frame_queue rx, tx;
     int init_result;
     bool raw, receiving, allow_n;
+    char ssid[33], key[65];
+    absolute_time_t retry_at;
     unsigned rx_frames, rx_dropped, tx_frames, tx_failed;
 } wlan;
 
@@ -110,13 +112,20 @@ void wlan_set_receiving(bool receiving)
         wlan.rx.count = 0;
 }
 
+static void clear_station(void)
+{
+    wlan.ssid[0] = 0;
+    memset(wlan.key, 0, sizeof(wlan.key));
+    wlan.rx.count = 0;
+    wlan.tx.count = 0;
+}
+
 void wlan_disconnect(void)
 {
     if (wlan.init_result)
         return;
+    clear_station();
     cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
-    wlan.rx.count = 0;
-    wlan.tx.count = 0;
 }
 
 int wlan_set_raw(bool raw)
@@ -124,10 +133,9 @@ int wlan_set_raw(bool raw)
     if (wlan.init_result)
         return wlan.init_result;
     if (wlan.raw != raw) {
+        clear_station();
         wlan.raw = raw;
         cyw43_arch_disable_sta_mode();
-        wlan.rx.count = 0;
-        wlan.tx.count = 0;
         start_station();
     }
     return wlan.init_result;
@@ -138,20 +146,20 @@ bool wlan_available(void)
     return !wlan.init_result;
 }
 
+static bool station_up(void)
+{
+    return netif_is_link_up(&cyw43_state.netif[CYW43_ITF_STA]);
+}
+
 // Joined, in raw mode: the 486's card has a link.
 bool wlan_link_up(void)
 {
-    return !wlan.init_result && wlan.raw && netif_is_link_up(&cyw43_state.netif[CYW43_ITF_STA]);
+    return !wlan.init_result && wlan.raw && station_up();
 }
 
 bool wlan_tx_room(void)
 {
     return wlan.tx.count < FRAME_SLOTS;
-}
-
-int wlan_join_status(void)
-{
-    return wlan.init_result ? CYW43_LINK_FAIL : cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA);
 }
 
 int wlan_rssi(void)
@@ -162,19 +170,36 @@ int wlan_rssi(void)
     return rssi;
 }
 
+static int join_station(void)
+{
+    // A full scan and WPA handshake can take several seconds. Bound even
+    // attempts that never get a completion event from the radio.
+    wlan.retry_at = make_timeout_time_ms(15000);
+    const char *key = wlan.key[0] ? wlan.key : NULL;
+    return cyw43_arch_wifi_connect_async(wlan.ssid, key,
+                       key ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN);
+}
+
 int wlan_connect(const char *ssid, const char *passphrase, bool allow_n)
 {
     if (wlan.init_result)
         return wlan.init_result;
+    // BIOS and mailbox replays must not restart a live or pending join.
+    if (allow_n == wlan.allow_n && !strcmp(wlan.ssid, ssid) && !strcmp(wlan.key, passphrase)) {
+        bool joining = !time_reached(wlan.retry_at) &&
+                       cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA) == CYW43_LINK_JOIN;
+        if (station_up() || joining)
+            return 0;
+    }
     wlan_disconnect();
     if (allow_n != wlan.allow_n) {
         int rc = set_mode(allow_n);
         if (rc)
             return rc;
     }
-    const char *key = *passphrase ? passphrase : NULL;
-    return cyw43_arch_wifi_connect_async(ssid, key,
-                       key ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN);
+    strcpy(wlan.ssid, ssid);
+    strcpy(wlan.key, passphrase);
+    return join_station();
 }
 
 int wlan_scan(void *context, int (*result)(void *, const cyw43_ev_scan_result_t *))
@@ -195,6 +220,7 @@ void wlan_get_status(struct wlan_status *status)
     *status = (struct wlan_status) {
         .result = wlan.init_result,
         .raw = wlan.raw,
+        .ssid = wlan.ssid,
         .rx_frames = wlan.rx_frames,
         .rx_pending = wlan.rx.count,
         .rx_dropped = wlan.rx_dropped,
@@ -227,7 +253,7 @@ int wlan_send(const uint8_t *bytes, size_t length)
 {
     if (length < 14 || length > WLAN_FRAME_SIZE)
         return PICO_ERROR_INVALID_ARG;
-    if (wlan.init_result || !wlan.raw || !netif_is_link_up(&cyw43_state.netif[CYW43_ITF_STA]))
+    if (!wlan_link_up())
         return PICO_ERROR_INVALID_STATE;
     if (wlan.tx.count == FRAME_SLOTS)
         return PICO_ERROR_RESOURCE_IN_USE;
@@ -244,9 +270,18 @@ void wlan_poll(void)
     if (wlan.init_result)
         return;
     cyw43_arch_poll();
+    // CYW43_LINK_JOIN also describes a previously connected station after
+    // link loss. Only the netif tells us that a join actually succeeded.
+    if (station_up()) {
+        wlan.retry_at = nil_time;
+    } else if (wlan.ssid[0] && time_reached(wlan.retry_at) && !wlan_scanning() &&
+               cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA) != CYW43_LINK_BADAUTH) {
+        cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+        join_station();
+    }
     if (wlan.tx.count) {
         const struct wlan_frame *frame = &wlan.tx.frames[wlan.tx.head];
-        if (netif_is_link_up(&cyw43_state.netif[CYW43_ITF_STA]) &&
+        if (station_up() &&
             cyw43_send_ethernet(&cyw43_state, CYW43_ITF_STA, frame->length, frame->bytes, false) == 0)
             wlan.tx_frames++;
         else

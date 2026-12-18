@@ -19,6 +19,7 @@ struct wlan_status {
     int result;
     int link;
     bool raw;
+    const char *ssid;
     uint8_t mac[6];
     ip4_addr_t address, gateway;
     unsigned rx_frames, rx_pending, rx_dropped;
@@ -33,7 +34,6 @@ bool wlan_allows_n(void);
 bool wlan_available(void);
 bool wlan_link_up(void);
 bool wlan_tx_room(void);
-int wlan_join_status(void);
 int wlan_rssi(void);
 int wlan_set_raw(bool raw);
 int wlan_scan(void *context, int (*result)(void *, const cyw43_ev_scan_result_t *));
