@@ -13,12 +13,14 @@ cmake -S firmware/pico -B build/pico -DFP486_SERIAL_PORTS=3
 make -j$(nproc) pico
 ```
 
+The station defaults to 802.11b/g. Some access points deliver broadcasts reliably while losing most unicast frames to the Pico with 802.11n enabled. To allow 802.11n on a compatible network, select **Allow 802.11n** in the board manager and connect, or run `FP486 WLAN /N` for the saved network. Use `FP486 WLAN /G` to return to b/g. The setting controls the radio shared by all guests.
+
 If `build/pico` was previously configured against a system SDK, run `cmake --fresh -S firmware/pico -B build/pico` once before building.
 
 Load the first image in BOOTSEL mode with `picotool load -v -x build/pico/fp486.uf2`. For subsequent updates, target the running firmware by its DirtyJTAG USB ID (the reset interface reboots into BOOTSEL automatically):
 
 ```sh
-picotool load -v -x -f --vid 0x1209 --pid 0xc0ca build/pico/fp486.uf2
+picotool load -v -x build/pico/fp486.uf2 --vid 0x1209 --pid 0xc0ca -f
 ```
 
 With the carrier powered, run `openFPGALoader -c dirtyJtag --detect --freq 1000000` to detect the Kintex-7. JTAG uses GP15 (TCK), GP11 (TDI), GP14 (TDO), and GP10 (TMS). Pico-PIO-USB runs at a 120 MHz system clock, where a 16 MHz request yields a 15 MHz JTAG shift clock.
@@ -113,12 +115,12 @@ Calendar bytes are second, minute, hour, weekday (Sunday = 1), day, month, year 
 - **Monitor and reset.** Port 558h reports link (bit 0), HDMI hot-plug (1), EDID busy (2), EDID ready (3), RTC valid (4), RTC write error (5), and SRESET pending (6). Writing an EDID block number to 558h starts a read. Read the resulting 128 bytes from 55Ch. VGA BIOS VBE function 4F15h uses these ports. Writing bit 0 to 559h requests the Pico's 1 ms SRESET pulse. VGA timing and the existing full CPU reset paths stay in the FPGA.
 - **Network card.** An RTL8029AS (PCI NE2000, 10EC:8029) sits at 00:03.0 with a 32-byte I/O BAR and INTA, which PIIX3 PIRQC (ISA function register 62h) routes. SeaBIOS places it at C100h on IRQ 11. Its 32 KB of buffer RAM is the FPGA's. The link writes each received frame straight into the receive ring, and the card then filters it and commits the header. Its station address is the Pico's WLAN MAC, and the Pico bridges frames to the radio in raw mode with no stack of its own. The card has a link while the radio has joined a network. Without one, a transmission completes at once with carrier sense lost and the frame is dropped.
 - **WLAN control.** Writing 55Dh appends a command byte (up to 128). Writing 55Eh with bit 0 rewinds the command and the reply, and with bit 1 sends the command under a new token. Reading 55Dh returns the next byte of the reply packet (up to 1,024 bytes, header first). Reading 55Eh returns bit 0 command pending, bit 1 reply ready, bit 2 WLAN link, bit 3 radio available, bit 6 station address known, and bit 7 Pico link up. Every reply carries the op and a result (0 done, 1 no radio, 2 bad command, 3 failed). The commands are:
-  - **1, status.** State (0 off, 1 joining, 2 connected, 3 network not found, 4 wrong key, 5 failed, 6 no radio), RSSI, station address, SSID length and 32 bytes, then received, dropped, sent, and failed frame counts (32-bit).
-  - **2, connect.** SSID length and bytes, then key length and bytes (0 for an open network, otherwise 8–64). The Pico starts joining and replies at once. It keeps an existing link to the same network.
+  - **1, status.** State (0 off, 1 joining, 2 connected, 3 network not found, 4 wrong key, 5 failed, 6 no radio), RSSI, station address, SSID length and 32 bytes, then received, dropped, sent, and failed frame counts (32-bit). Byte 57 of the status body is 1 if 802.11n is allowed, 0 for b/g. Older firmware omits this byte.
+  - **2, connect.** SSID length and bytes, then key length and bytes (0 for an open network, otherwise 8–64). Bit 7 of the key length allows 802.11n. The Pico keeps a live connection when the SSID, key and mode all match. The FPGA keeps this entire command and replays it when its link to the Pico recovers.
   - **3, disconnect.** Leaves the network.
   - **4, scan.** Replies when the scan ends with a count and up to 28 entries of 36 bytes: RSSI, channel, security (bit 0 privacy, bit 1 WPA, bit 2 WPA2), SSID length, and 32 SSID bytes.
 
-  SeaBIOS sends a connect at power-on from FP486.CFG's `WLAN_SSID` and `WLAN_KEY`. `FP486 WLAN` shows, scans, joins and leaves. The Pico service console keeps its own Wi-Fi diagnostics.
+  SeaBIOS sends a connect at power-on from FP486.CFG's `WLAN_SSID` and `WLAN_KEY`. Only `WLAN_MODE=N` sets bit 7. `FP486 WLAN` shows, scans, joins and leaves. The Pico service console keeps its own Wi-Fi diagnostics.
 
 The FPGA waits up to 250 ms for the Pico at power-on before releasing the CPU. If the link drops, the FPGA releases the bus, allows the Pico to retire the interrupted transfer, and exchanges a new session marker. The PC RTC keeps running during a link interruption. A Pico restart, for a firmware update or after a freeze, only interrupts its devices: PS/2 devices keep their settings, the firmware gives a USB mouse its settings back, and the FPGA sends the last connect command again, because the Pico forgets the network. That connect goes ahead of a command of the guest's and uses token 255, which guest commands never get, so its reply does not reach the guest. A disconnect clears it. While the link is down, the BIOS waits up to 12 s for the Pico before it sets up the keyboard, and it leaves the keyboard controller ready for use when no keyboard answers. Windows takes the controller's interrupt and translation settings over from the BIOS.
 
@@ -127,7 +129,7 @@ The FPGA waits up to 250 ms for the Pico at power-on before releasing the CPU. I
 With the CPU, FPGA, SD card, and monitor installed, power J1 and connect J3. If the images need rebuilding, run `make -j$(nproc) pico bitstream`. Update the Pico before loading the normal FPGA image into SRAM.
 
 ```sh
-picotool load -v -x -f --vid 0x1209 --pid 0xc0ca build/pico/fp486.uf2
+picotool load -v -x build/pico/fp486.uf2 --vid 0x1209 --pid 0xc0ca -f
 make program
 ```
 

@@ -57,6 +57,7 @@
 #define IDC_JOIN_BOOT 256
 #define IDC_SCAN 257
 #define IDC_JOIN 258
+#define IDC_ALLOW_N 259
 
 #define IDC_SB_TYPE 260
 #define IDC_SB_IRQ 261

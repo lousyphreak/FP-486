@@ -413,7 +413,6 @@ INT_PTR CALLBACK drives_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM lparam
 static struct wlan_network networks[28];
 static int network_count, joining = 1;
 static const char *join_name;
-static int join_open;
 
 static void network_show(void)
 {
@@ -507,6 +506,7 @@ static INT_PTR CALLBACK join_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM l
     case WM_INITDIALOG:
         SendDlgItemMessage(dialog, IDC_NAME, EM_LIMITTEXT, 32, 0);
         SendDlgItemMessage(dialog, IDC_KEY, EM_LIMITTEXT, 64, 0);
+        CheckDlgButton(dialog, IDC_ALLOW_N, board.wlan.allow_n);
         SetDlgItemText(dialog, IDC_NAME, join_name);
         join_note(dialog);
         SetFocus(GetDlgItem(dialog, join_name[0] ? IDC_KEY : IDC_NAME));
@@ -522,10 +522,9 @@ static INT_PTR CALLBACK join_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM l
             GetDlgItemText(dialog, IDC_NAME, name, sizeof(name));
             GetDlgItemText(dialog, IDC_KEY, key, sizeof(key));
             sprintf(what, "Joining %.60s", name);
-            job = job_new("WLAN", what, work_join, NULL);
-            strcpy(job->args[0], name);
-            strcpy(job->args[1], key);
-            job->n = joining;
+            job = job_command("WLAN", what, cmd_wlan, name, key,
+                              checked(dialog, IDC_ALLOW_N) ? "/N" : "/G", joining ? NULL : "/NS", NULL);
+            job->work = work_join;
             memset(key, 0, sizeof(key));
             SetDlgItemText(dialog, IDC_KEY, "");
             job_start(job);
@@ -539,18 +538,7 @@ static INT_PTR CALLBACK join_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM l
 static void join(void)
 {
     int n = ListView_GetNextItem(item(PAGE_NETWORK, IDC_NETS), -1, LVNI_SELECTED);
-    join_name = n >= 0 && n < network_count ? networks[n].ssid : "";
-    join_open = n >= 0 && n < network_count && !strcmp(networks[n].security, "open");
-    if (join_open) {
-        char what[100];
-        struct job *job;
-        sprintf(what, "Joining %.60s", join_name);
-        job = job_new("WLAN", what, work_join, NULL);
-        strcpy(job->args[0], join_name);
-        job->n = joining;
-        job_start(job);
-        return;
-    }
+    join_name = n >= 0 && n < network_count ? networks[n].ssid : board.wlan.ssid;
     DialogBox(instance, MAKEINTRESOURCE(IDD_JOIN), main_window, join_proc);
 }
 

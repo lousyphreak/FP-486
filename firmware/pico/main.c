@@ -146,7 +146,7 @@ static void connect_network(void)
     if (!read_line(passphrase, sizeof(passphrase), false))
         return;
 
-    int result = wlan_connect(ssid, passphrase);
+    int result = wlan_connect(ssid, passphrase, wlan_allows_n());
     if (result)
         printf("Connect failed (%d).\n", result);
     else
@@ -247,6 +247,7 @@ static void run_wlan_command(const char *args)
         printf("RX %u frames, %u queued, %u dropped. TX %u sent, %u queued, %u failed.\n",
                status.rx_frames, status.rx_pending, status.rx_dropped,
                status.tx_frames, status.tx_pending, status.tx_failed);
+        printf("Wi-Fi mode: 802.11%s\n", wlan_allows_n() ? "b/g/n" : "b/g");
         print_status();
     } else {
         puts("Usage: wlan [raw|dhcp|rx|tx]");

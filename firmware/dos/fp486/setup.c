@@ -643,8 +643,8 @@ static void synth_act(int id, int key)
 
 /* ---- Network ----------------------------------------------------------------------------- */
 
-enum { N_JOIN = 1, N_OFF, N_KEEP };
-static int keep_network = 1;
+enum { N_JOIN = 1, N_OFF, N_KEEP, N_MODE };
+static int keep_network = 1, allow_n = -1;
 static struct wlan_network networks[28];
 static int network_count;
 
@@ -668,6 +668,10 @@ static void network_build(void)
     add(0, "Saved for power-on", NULL, "%s", saved && *saved ? saved : "none");
     gap();
     add(N_JOIN, "Join a network", "Scans for networks and joins the one you pick. The card has a link while the radio is joined.", "");
+    if (allow_n < 0)
+        allow_n = w.allow_n;
+    add(N_MODE, "Allow 802.11n", "Enable 802.11n for the next join. The default is 802.11b/g.",
+        "%s", yes_no(allow_n));
     add(N_OFF, "Leave and forget", "Leaves the network and removes it from FP486.CFG, so the BIOS does not join at power-on.", "");
     add(N_KEEP, "Join at power-on", "Yes: a network you join is saved in FP486.CFG and the BIOS joins it at every power-on.",
         "%s", yes_no(keep_network));
@@ -727,7 +731,8 @@ static void network_join(void)
     if (!open_network &&
         !ui_input("Join a network", "The network's key (8 to 64 characters; empty for an open network):", key, 65, 1))
         return;
-    if (!run("Join a network", cmd_wlan, "%s %s%s", word(ssid), key[0] ? word(key) : "", keep_network ? "" : " /NS")) {
+    if (!run("Join a network", cmd_wlan, "%s %s %s%s", word(ssid), key[0] ? word(key) : "",
+             allow_n ? "/N" : "/G", keep_network ? "" : " /NS")) {
         struct wlan_info w;
         char status[80];
         if (!wlan_query(&w, 18)) {
@@ -746,6 +751,9 @@ static void network_act(int id, int key)
     switch (id) {
     case N_JOIN:
         network_join();
+        break;
+    case N_MODE:
+        allow_n = !allow_n;
         break;
     case N_OFF:
         if (ui_confirm("Leave", "Leave the network and forget it for power-on?"))

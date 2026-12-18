@@ -11,6 +11,7 @@
 | `CD=` | CD-ROM image: `.CUE` cue sheet or `.ISO` (default `CD.CUE` or `CD.ISO`) |
 | `BOOT=` | First boot device: `HDD` (default), `FDD`, or `CD` |
 | `WLAN_SSID=` / `WLAN_KEY=` | 2.4 GHz Wi-Fi network joined by the Pico at power-on (open or WPA2-Personal) |
+| `WLAN_MODE=N` | Allow 802.11n on that network. Omit for 802.11b/g (default). |
 | `FDDLIST=` / `CDLIST=` | Comma-separated image lists cycled by `FP486 FDD /NEXT` and `FP486 CD /NEXT` |
 
 All mounted disk images must be contiguous on the FAT32 volume.
@@ -36,7 +37,7 @@ CLI commands (`FP486 /?`):
 - `VIDEO [/60|/70]` — switch vertical retrace pacing between HDMI 60 Hz and native mode rate (e.g. 70 Hz VGA).
 - `SB [/T:3|4|6] [/I:2|5|7|10] [/D:0|1|3] [/H:5|6|7|dma8]` — configure Sound Blaster type (2.0 / Pro 2 / 16) and IRQ/DMA resources, or print the matching `BLASTER` variable.
 - `SYNTH image.pak [/L:0-7] [/NV]` — load and start a packed Roland synth image (prefix `SD:` to load straight from the SD card); `/STATUS` and `/STOP` query or halt the synth.
-- `WLAN [/SCAN | ssid [key] [/NS] | /OFF]` — inspect Wi-Fi link, scan networks, join (saving to `FP486.CFG` unless `/NS`), or disconnect.
+- `WLAN [/SCAN | [ssid [key]] [/G|/N] [/NS] | /OFF]` — inspect Wi-Fi link, scan networks, join (saving to `FP486.CFG` unless `/NS`), or disconnect. `FP486 WLAN /G` selects 802.11b/g and `FP486 WLAN /N` allows 802.11b/g/n using the saved network and key.
 
 ## `FP486W.EXE` (Windows 95 / 98 Control App)
 
@@ -57,6 +58,12 @@ CLI commands (`FP486 /?`):
 - **Drives** displays the live images. Set read-only and startup preferences here before opening removable media on **SD card**. Close files on the affected drive before swapping disks. Selecting a hard disk changes the next startup configuration. Shut down from the OS/2 desktop before restarting.
 - **SD card** opens folders, disk images and synthesizer packs. **Add file** copies from an OS/2 drive, **Save as** copies to one, and **From PC** requests a file from `tools/sdput.py --serve DIR` and verifies the copy. TCP/IP is optional. USB uses the OS/2 COM1 driver.
 - **Network** manages the Pico's radio and saved credentials. OS/2's TCP/IP stack owns IP configuration. **Sound** sets the Sound Blaster resources and shows the synthesizer state. **System** selects the boot device and video refresh.
+
+### Wi-Fi and DHCP
+
+On the **Network** page, select **Allow 802.11n** to permit b/g/n or clear it for b/g. Connect to apply the choice. A blank password reuses the saved key for the same SSID. Select **Join at startup** to save the choice for all guests. Update the Pico firmware for mode selection and SeaBIOS to restore a saved N choice at boot. An older BIOS always requests the default mode.
+
+For Warp Connect with the original TCP/IP 3.0, we installed [IBM MPTS WR08423](https://public.dhe.ibm.com/ps/products/mpts/fixes/english-us/wr08423_conv/) over the existing MPTS installation, retaining the RTL8029 adapter and TCP/IP binding. Copy `MPTN\SAMPLES\ETC\DHCPCD.CFG` to `%ETC%\DHCPCD.CFG` and configure `interface lan0`. In `MPTN\BIN\SETUP.CMD`, replace the static LAN0 configuration with `dhcpstrt -i lan0`. Keep the loopback configuration. After reboot, check `ifconfig lan0`, `netstat -r` and `%ETC%\RESOLV2`.
 
 ### OS/2 programming references
 

@@ -186,11 +186,13 @@ static void refresh_network(void)
     }
     snprintf(text, sizeof(text), "%s   %s", wlan_state_name(w.state), w.ssid);
     WinSetDlgItemText(network, WIFI, text);
-    snprintf(text, sizeof(text), "%02X-%02X-%02X-%02X-%02X-%02X     %d dBm",
-             w.mac[0], w.mac[1], w.mac[2], w.mac[3], w.mac[4], w.mac[5], w.rssi);
+    snprintf(text, sizeof(text), "%02X-%02X-%02X-%02X-%02X-%02X   %d dBm   b/g%s",
+             w.mac[0], w.mac[1], w.mac[2], w.mac[3], w.mac[4], w.mac[5], w.rssi, w.allow_n ? "/n" : "");
     WinSetDlgItemText(network, SIGNAL, text);
-    if (!scanning)
+    if (!scanning) {
         WinSetDlgItemText(network, SSID, w.ssid);
+        WinCheckButton(network, ALLOW_N, w.allow_n);
+    }
 }
 
 static void refresh_settings(void)
@@ -244,6 +246,8 @@ static void worker(void *unused)
         show_directory();
     if (!scanning && (!command || command == cmd_sb || command == cmd_synth || command == cmd_video))
         refresh_settings();
+    if (command == cmd_wlan && !failed)
+        *message = 0; /* The network page shows the result of joining. */
     if (!command || command == cmd_wlan)
         refresh_network();
     WinPostMsg(dialog, DONE, MPFROMSHORT(failed), 0);
@@ -414,8 +418,9 @@ static void action(int id)
         WinQueryDlgItemText(network, SSID, 33, args[0]);
         WinQueryDlgItemText(network, PASSWORD, 65, args[1]);
         WinSetDlgItemText(network, PASSWORD, "");
-        strcpy(args[2], "/NS");
-        start(cmd_wlan, WinQueryButtonCheckstate(network, REMEMBER) ? 2 : 3);
+        strcpy(args[2], WinQueryButtonCheckstate(network, ALLOW_N) ? "/N" : "/G");
+        strcpy(args[3], "/NS");
+        start(cmd_wlan, WinQueryButtonCheckstate(network, REMEMBER) ? 3 : 4);
         break;
     case DISCONNECT:
         if (confirm("Disconnect and remove the saved network from the SD card?")) {

@@ -27,8 +27,9 @@ struct wlan_status {
 
 void wlan_init(void);
 void wlan_poll(void);
-int wlan_connect(const char *ssid, const char *passphrase);
+int wlan_connect(const char *ssid, const char *passphrase, bool allow_n);
 void wlan_disconnect(void);
+bool wlan_allows_n(void);
 bool wlan_available(void);
 bool wlan_link_up(void);
 bool wlan_tx_room(void);

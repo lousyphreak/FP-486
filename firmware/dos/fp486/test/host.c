@@ -33,7 +33,7 @@ static u32 card_sectors_;
 static struct {
     u32 base[3], count[3], read_only[3], locked[3], boot, sb_config;
     u32 wlan_state, video_timing;
-    u8 wlan_ssid[33];
+    u8 wlan_ssid[33], wlan_allow_n;
 } state = { .sb_config = 0x5156 };
 static u32 reg_lba, reg_count, status;
 static u32 command, pending, pointer;
@@ -274,21 +274,25 @@ static void wlan_run(void)
         wlan_reply[n + 8] = (u8)strlen((char *)state.wlan_ssid);
         memcpy(wlan_reply + n + 9, state.wlan_ssid, wlan_reply[n + 8]);
         wlan_reply[n + 41] = 7;
-        n += 57;
+        wlan_reply[n + 57] = state.wlan_allow_n;
+        n += 58;
         break;
-    case 2:
-        if (!b[1] || b[1] > 32 || (b[2 + b[1]] && b[2 + b[1]] < 8)) {
+    case 2: {
+        u8 len = b[1] <= 32 ? b[2 + b[1]] & 0x7f : 0;
+        if (!b[1] || b[1] > 32 || (len && len < 8)) {
             n = reply_begin(2, 2);
             break;
         }
         n = reply_begin(2, 0);
+        state.wlan_allow_n = b[2 + b[1]] >> 7;
         memset(state.wlan_ssid, 0, sizeof(state.wlan_ssid));
         memcpy(state.wlan_ssid, b + 2, b[1]);
         if (!strcmp((char *)state.wlan_ssid, "Home"))
-            state.wlan_state = b[2 + b[1]] == 9 && !memcmp(b + 3 + b[1], "secret123", 9) ? 2 : 4;
+            state.wlan_state = len == 9 && !memcmp(b + 3 + b[1], "secret123", 9) ? 2 : 4;
         else
             state.wlan_state = 3;
         break;
+    }
     case 3:
         n = reply_begin(3, 0);
         state.wlan_state = 0;

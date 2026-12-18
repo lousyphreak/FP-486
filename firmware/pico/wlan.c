@@ -17,7 +17,7 @@ struct frame_queue {
 static struct {
     struct frame_queue rx, tx;
     int init_result;
-    bool raw, receiving;
+    bool raw, receiving, allow_n;
     unsigned rx_frames, rx_dropped, tx_frames, tx_failed;
 } wlan;
 
@@ -50,12 +50,40 @@ static err_t receive_raw(struct pbuf *packet, struct netif *netif)
     return ERR_OK;
 }
 
-static void start_station(void)
+bool wlan_allows_n(void)
 {
-    cyw43_arch_enable_sta_mode();
+    return wlan.allow_n;
+}
+
+static int set_mode(bool allow_n)
+{
+    // nmode is a NUL-terminated name followed by a little-endian 32-bit
+    // value. Zero selects b/g, -1 lets the radio negotiate b/g/n.
+    uint8_t mode[sizeof("nmode") + sizeof(uint32_t)] = "nmode";
+    if (allow_n)
+        memset(mode + sizeof("nmode"), 0xff, sizeof(uint32_t));
+
+    // The SDK brings the interface up, but nmode must be set while down.
+    // cyw43_ioctl encodes a set operation in the low bit.
+    enum { WLC_UP = 2, WLC_DOWN = 3 };
+    int rc = cyw43_ioctl(&cyw43_state, (WLC_DOWN << 1) | 1, 0, NULL, CYW43_ITF_STA);
+    if (rc)
+        return rc;
+    rc = cyw43_ioctl(&cyw43_state, CYW43_IOCTL_SET_VAR, sizeof(mode), mode, CYW43_ITF_STA);
+    int up = cyw43_ioctl(&cyw43_state, (WLC_UP << 1) | 1, 0, NULL, CYW43_ITF_STA);
+    if (rc || up)
+        return rc ? rc : up;
+    wlan.allow_n = allow_n;
     // Power save holds frames for the radio's listen interval: the card's
     // round trips would take up to 200 ms.
     cyw43_wifi_pm(&cyw43_state, CYW43_NONE_PM);
+    return 0;
+}
+
+static void start_station(void)
+{
+    cyw43_arch_enable_sta_mode();
+    wlan.init_result = set_mode(false);
     if (wlan.raw) {
         struct netif *netif = &cyw43_state.netif[CYW43_ITF_STA];
         dhcp_stop(netif);
@@ -102,7 +130,7 @@ int wlan_set_raw(bool raw)
         wlan.tx.count = 0;
         start_station();
     }
-    return PICO_OK;
+    return wlan.init_result;
 }
 
 bool wlan_available(void)
@@ -134,11 +162,16 @@ int wlan_rssi(void)
     return rssi;
 }
 
-int wlan_connect(const char *ssid, const char *passphrase)
+int wlan_connect(const char *ssid, const char *passphrase, bool allow_n)
 {
     if (wlan.init_result)
         return wlan.init_result;
     wlan_disconnect();
+    if (allow_n != wlan.allow_n) {
+        int rc = set_mode(allow_n);
+        if (rc)
+            return rc;
+    }
     const char *key = *passphrase ? passphrase : NULL;
     return cyw43_arch_wifi_connect_async(ssid, key,
                        key ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN);

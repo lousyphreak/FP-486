@@ -525,7 +525,7 @@ qmtech_cfg_trim(char *s, char *end)
 static char *
 qmtech_cfg_load(struct qmtech_fat *fat, u32 root, char **cfg)
 {
-    static const char *const keys[] = { "HDD", "FDD", "CD", "BOOT", "WLAN_SSID", "WLAN_KEY" };
+    static const char *const keys[] = { "HDD", "FDD", "CD", "BOOT", "WLAN_SSID", "WLAN_KEY", "WLAN_MODE" };
     u32 first, bytes, sector, dir;
     if (qmtech_find_path(fat, root, "FP486.CFG", &first, &bytes, &dir))
         return NULL;
@@ -547,7 +547,7 @@ qmtech_cfg_load(struct qmtech_fat *fat, u32 root, char **cfg)
                 eq = end;
         if (eq) {
             char *key = qmtech_cfg_trim(line, eq), *value = qmtech_cfg_trim(eq + 1, end);
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < ARRAY_SIZE(keys); i++)
                 if (qmtech_same(key, keys[i]))
                     cfg[i] = value;
         }
@@ -564,25 +564,25 @@ qmtech_cfg_load(struct qmtech_fat *fat, u32 root, char **cfg)
 #define QMTECH_WLAN_CONTROL 0x55e
 
 static void
-qmtech_wlan_string(const char *s, int max)
+qmtech_wlan_string(const char *s, int max, u8 flags)
 {
     int n = strlen(s);
     if (n > max)
         n = max;
-    outb(n, QMTECH_WLAN_DATA);
+    outb(n | flags, QMTECH_WLAN_DATA);
     while (n--)
         outb(*s++, QMTECH_WLAN_DATA);
 }
 
 static void
-qmtech_wlan_connect(const char *ssid, const char *key)
+qmtech_wlan_connect(const char *ssid, const char *key, const char *mode)
 {
     if (!ssid || !*ssid)
         return;
     outb(1, QMTECH_WLAN_CONTROL);
     outb(2, QMTECH_WLAN_DATA);
-    qmtech_wlan_string(ssid, 32);
-    qmtech_wlan_string(key ? key : "", 64);
+    qmtech_wlan_string(ssid, 32, 0);
+    qmtech_wlan_string(key ? key : "", 64, mode && qmtech_same(mode, "N") ? 0x80 : 0);
     outb(2, QMTECH_WLAN_CONTROL);
 }
 
@@ -601,7 +601,7 @@ qmtech_sd_setup(void)
         printf("%s\n", error);
         return;
     }
-    char *cfg[6] = { "HDD.IMG", "FDD.IMG", NULL, NULL, NULL, NULL };
+    char *cfg[7] = { "HDD.IMG", "FDD.IMG" };
     char *text = qmtech_cfg_load(&fat, root, cfg);
     qmtech_register_image(&fat, root, cfg[0], 0);
     // The hard disk stays until the next reset: programs may change the
@@ -618,7 +618,7 @@ qmtech_sd_setup(void)
             QmtechBootFirst = i + 1;
     if (once >= QMTECH_BOOT_HDD && once <= QMTECH_BOOT_CD)
         QmtechBootFirst = once;
-    qmtech_wlan_connect(cfg[4], cfg[5]);
+    qmtech_wlan_connect(cfg[4], cfg[5], cfg[6]);
     free(text);
 }
 

@@ -121,6 +121,7 @@ int wlan_query(struct wlan_info *w, u32 ticks)
     w->rx_dropped = get32(p + 45);
     w->tx = get32(p + 49);
     w->tx_failed = get32(p + 53);
+    w->allow_n = reply_body >= 58 && p[57];
     return 0;
 }
 
@@ -141,6 +142,7 @@ static int show_status(int detail)
     outc('\n');
     if (!detail)
         return 0;
+    out("           802.11%s\n", w.allow_n ? "b/g/n" : "b/g");
     out("           station address %02X:%02X:%02X:%02X:%02X:%02X\n", w.mac[0], w.mac[1], w.mac[2], w.mac[3],
         w.mac[4], w.mac[5]);
     out("           received %lu (%lu dropped), sent %lu (%lu failed)\n", (unsigned long)w.rx,
@@ -216,7 +218,7 @@ static int storable(const char *s)
     return !n || (!strchr(s, ';') && s[0] != ' ' && s[n - 1] != ' ');
 }
 
-static int save_network(const char *ssid, const char *key)
+static int save_network(const char *ssid, const char *key, int allow_n)
 {
     const char *error;
     if (!storable(ssid) || !storable(key)) {
@@ -226,6 +228,7 @@ static int save_network(const char *ssid, const char *key)
     if ((error = fs_open()) == NULL && (error = cfg_load()) == NULL) {
         cfg_set("WLAN_SSID", ssid);
         cfg_set("WLAN_KEY", key && *key ? key : NULL);
+        cfg_set("WLAN_MODE", allow_n ? "N" : NULL);
         error = cfg_save();
     }
     if (error) {
@@ -235,7 +238,7 @@ static int save_network(const char *ssid, const char *key)
     return 0;
 }
 
-static int join(const char *ssid, const char *key, int save)
+static int join(const char *ssid, const char *key, int save, int allow_n)
 {
     u8 command[2 + 32 + 1 + 64];
     unsigned ssid_length = (unsigned)strlen(ssid), key_length = (unsigned)strlen(key), n = 0;
@@ -249,13 +252,13 @@ static int join(const char *ssid, const char *key, int save)
         outs("The key is 8 to 64 characters (none for an open network).");
         return 2;
     }
-    if (save && save_network(ssid, key))
+    if (save && save_network(ssid, key, allow_n))
         return 1;
     command[n++] = OP_CONNECT;
     command[n++] = (u8)ssid_length;
     memcpy(command + n, ssid, ssid_length);
     n += ssid_length;
-    command[n++] = (u8)key_length;
+    command[n++] = (u8)key_length | (allow_n ? 0x80 : 0);
     memcpy(command + n, key, key_length);
     n += key_length;
     result = wlan_command(command, n, 36);
@@ -281,7 +284,8 @@ static int join(const char *ssid, const char *key, int save)
 int cmd_wlan(int argc, char **argv)
 {
     static const u8 off[] = { OP_DISCONNECT };
-    int i, save = 1, args = 0;
+    int i, save = 1, args = 0, allow_n = -1;
+    char saved[33];
     const char *ssid = NULL, *key = "";
     if (!wlan_present()) {
         outs("This board has no WLAN control channel.");
@@ -296,11 +300,13 @@ int cmd_wlan(int argc, char **argv)
                 out("Leaving %s.\n", result < 0 ? "got no answer from the Pico" : results[result]);
                 return 1;
             }
-            save_network(NULL, NULL);
+            save_network(NULL, NULL, 0);
             return show_status(1);
         }
         if (!stricmp(argv[i], "/NS"))
             save = 0;
+        else if (!stricmp(argv[i], "/G") || !stricmp(argv[i], "/N"))
+            allow_n = !stricmp(argv[i], "/N");
         else if (argv[i][0] == '/' || args == 2)
             return usage_error(argv[i]);
         else if (args++ == 0)
@@ -308,7 +314,25 @@ int cmd_wlan(int argc, char **argv)
         else
             key = argv[i];
     }
-    if (!ssid)
+    if (!ssid && allow_n < 0)
         return show_status(1);
-    return join(ssid, key, save);
+    /* A mode change can reuse the saved network. cfg_get shares its
+       result buffer, so copy the SSID before looking up the key. */
+    if ((!ssid || !*key) && !cfg_load()) {
+        const char *name = cfg_get("WLAN_SSID");
+        if (name && (!ssid || !strcmp(name, ssid))) {
+            if (!ssid) {
+                snprintf(saved, sizeof(saved), "%s", name);
+                ssid = saved;
+            }
+            key = cfg_get("WLAN_KEY");
+            if (!key)
+                key = "";
+        }
+    }
+    if (!ssid) {
+        outs("Specify a network name or save a network first.");
+        return 2;
+    }
+    return join(ssid, key, save, allow_n == 1);
 }

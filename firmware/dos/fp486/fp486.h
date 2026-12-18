@@ -60,6 +60,7 @@ enum { W_OFF, W_JOINING, W_CONNECTED, W_NO_NETWORK, W_BAD_AUTH, W_FAILED, W_UNAV
 struct wlan_info {
     unsigned state;          /* W_... */
     int rssi;                /* dBm, while connected */
+    int allow_n;             /* b/g/n instead of b/g */
     u8 mac[6];
     char ssid[33];           /* the network asked for */
     u32 rx, rx_dropped, tx, tx_failed;

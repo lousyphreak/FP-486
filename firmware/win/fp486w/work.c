@@ -463,24 +463,8 @@ void work_scan(struct job *job)
 
 void work_join(struct job *job)
 {
-    static char no_save[] = "/NS";
-    char *argv[3], key[70];
     struct wlan_info w;
-    const char *text;
-    int n = 1;
-    argv[0] = job->args[0];
-    key[0] = 0;
-    strncat(key, job->args[1], sizeof(key) - 1);
-    /* No key: the one saved with the network, if it is this one. */
-    if (!key[0] && !fs_open() && !cfg_load() && (text = cfg_get("WLAN_SSID")) != NULL && !strcmp(text, argv[0]) &&
-        (text = cfg_get("WLAN_KEY")) != NULL)
-        strncat(key, text, sizeof(key) - 1);
-    if (key[0])
-        argv[n++] = key;
-    if (!job->n)
-        argv[n++] = no_save;
-    job->rc = cmd_wlan(n, argv) != 0;
-    memset(key, 0, sizeof(key));
+    job->rc = run_command(job);
     memset(job->args[1], 0, sizeof(job->args[1]));
     if (!job->rc && (wlan_query(&w, 36) || w.state != W_CONNECTED)) {
         job->text[0] = 0;

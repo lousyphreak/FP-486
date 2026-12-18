@@ -144,15 +144,18 @@ static void reply_status(uint8_t token)
     put32(p + 45, status.rx_dropped);
     put32(p + 49, status.tx_frames);
     put32(p + 53, status.tx_failed);
-    end_reply(57);
+    p[57] = wlan_allows_n();
+    end_reply(58);
 }
 
 // CONNECT: SSID length and bytes, then key length and bytes (none: open).
+// Keep opcode 2 so the FPGA replays the whole join after link loss.
+// Bit 7 of the key length allows 802.11n. Keys are at most 64 bytes.
 static void run_connect(uint8_t token, const uint8_t *body)
 {
     unsigned ssid_length = body[0];
     const uint8_t *key = body + 1 + ssid_length;
-    unsigned key_length = ssid_length <= 32 ? key[0] : 0;
+    unsigned key_length = ssid_length <= 32 ? key[0] & 0x7f : 0;
     if (!ssid_length || ssid_length > 32 || key_length > 64 || (key_length && key_length < 8)) {
         begin_reply(token, OP_CONNECT, RESULT_BAD_COMMAND);
         end_reply(0);
@@ -163,7 +166,9 @@ static void run_connect(uint8_t token, const uint8_t *body)
         end_reply(0);
         return;
     }
-    bool same = network.requested && network.ssid_length == ssid_length && network.key_length == key_length &&
+    bool allow_n = key[0] & 0x80;
+    bool same = network.requested && wlan_allows_n() == allow_n &&
+                network.ssid_length == ssid_length && network.key_length == key_length &&
                 !memcmp(network.ssid, body + 1, ssid_length) && !memcmp(network.key, key + 1, key_length);
     int state = wlan_state();
     int result = PICO_OK;
@@ -176,7 +181,7 @@ static void run_connect(uint8_t token, const uint8_t *body)
         network.ssid[ssid_length] = 0;
         memcpy(network.key, key + 1, key_length);
         network.key[key_length] = 0;
-        result = wlan_connect(network.ssid, network.key);
+        result = wlan_connect(network.ssid, network.key, allow_n);
     }
     begin_reply(token, OP_CONNECT, result == PICO_OK ? RESULT_OK : RESULT_FAILED);
     end_reply(0);

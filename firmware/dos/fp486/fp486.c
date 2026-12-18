@@ -18,7 +18,7 @@
  *   FP486 SB [/T:n] [/I:n] [/D:n] [/H:n]        Sound Blaster type and resources
  *   FP486 SYNTH [file|SD:path] [/L:n] [/NV] | /STOP | /STATUS
  *   FP486 VIDEO [/60 | /70]    the refresh rate of 70 Hz video modes
- *   FP486 WLAN [ssid [key]] [/NS] | /SCAN | /OFF  the network card's WLAN
+ *   FP486 WLAN [ssid [key]] [/G|/N] [/NS] | /SCAN | /OFF
  *
  * Built with Open Watcom as a 32-bit DOS/32A program.
  */
@@ -67,7 +67,8 @@ static const struct command {
                           "SYNTH /STOP | /STATUS" },
     { "VIDEO", cmd_video, "VIDEO [/60 | /70]          70 Hz video modes: in step with HDMI's 60 Hz (usual),\n"
                           "                           or at 70 Hz, for games that run too slow" },
-    { "WLAN", cmd_wlan, "WLAN [ssid [key]] [/NS]    join a network (saved for power-on; /NS: not)\n"
+    { "WLAN", cmd_wlan, "WLAN [ssid [key]] [/G|/N] [/NS]  join or change the saved network\n"
+                        "                           /G: b/g (default), /N: b/g/n, /NS: do not save\n"
                         "WLAN /SCAN | WLAN /OFF     networks in range, or leave (and forget) it" },
 };
 #define COMMANDS (int)(sizeof(commands) / sizeof(commands[0]))
