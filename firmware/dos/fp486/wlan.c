@@ -87,8 +87,8 @@ int wlan_present(void)
    reads it: its I/O base, or 0. */
 unsigned wlan_nic(unsigned *irq)
 {
-#ifdef FP486_WIN
-    /* The card and configuration space are Windows'. */
+#ifdef FP486_GUI
+    /* The OS owns the card and PCI configuration space. */
     return *irq = 0;
 #else
     u32 id, bar;

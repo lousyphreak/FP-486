@@ -330,9 +330,9 @@ int cmd_synth(int argc, char **argv)
     if (!ok)
         return 1;
 
-    /* Line volume, left and right in the CT1345 register format; in Windows
-       the mixer is its sound driver's. */
-#ifdef FP486_WIN
+    /* Line volume, left and right in the CT1345 register format; in a GUI OS
+       the sound driver owns the mixer. */
+#ifdef FP486_GUI
     (void)line;
 #else
     outp(MIXER_INDEX, 0x2e);

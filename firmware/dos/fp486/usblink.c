@@ -12,8 +12,8 @@ enum { COM = 0x3f8, RBR = COM, IER = COM + 1, FCR = COM + 2, LCR = COM + 3, MCR 
 static u8 frame_in[FRAME_MAX];
 static unsigned have;
 
-#ifdef FP486_WIN
-/* Windows' COM1 (firmware/win/fp486w/links.c). */
+#ifdef FP486_GUI
+/* Use the operating system COM1 driver. */
 const char *com_open(void);
 void com_close(void);
 void com_send(const u8 *frame, unsigned length);

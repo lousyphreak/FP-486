@@ -1,7 +1,7 @@
 /* The drives' images on the SD card: listing, inserting and ejecting,
  * the boot list, and managing files on the card. */
 #include <ctype.h>
-#if !defined(FP486_HOST) && !defined(FP486_WIN)
+#if !defined(FP486_HOST) && !defined(FP486_GUI)
 #include <dos.h>
 #include <i86.h>
 #endif
@@ -15,7 +15,7 @@
 
 #include "../../seabios/src/hw/qmtech_cue.h"
 
-#ifdef FP486_WIN
+#ifdef FP486_GUI
 #define WITH_PUT ""
 #else
 #define WITH_PUT " with FP486 PUT"
@@ -425,8 +425,8 @@ static int cd_no_wait;
 
 static void cd_settle(void)
 {
-#ifdef FP486_WIN
-    cd_no_wait = 1;     /* Windows looks for a new disc itself */
+#ifdef FP486_GUI
+    cd_no_wait = 1;     /* The OS detects changes through its own CD driver */
 #endif
     if (cd_no_wait)
         return;
@@ -568,7 +568,7 @@ void show_boot(void)
     out("\n");
 }
 
-#ifndef FP486_WIN
+#ifndef FP486_GUI
 /* Restart the PC: DOS's buffers and disk caches first. */
 void reboot(void)
 {

@@ -68,7 +68,7 @@ FIRMWARE_IMAGE := build/bios/firmware$(if $(filter vga,$(VIDEO)),-vga).bin
 VIRGE_BIOS ?= rtl/video/virge/bios/86c375_1.bin
 FIRMWARE_OFFSET := 0xc00000
 
-.PHONY: all help clean test bios bitstream pico dos win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: all help clean test bios bitstream pico dos os2 win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash flash-firmware FORCE
 
 all: bios
@@ -81,6 +81,7 @@ help:
 		'                   Set SC55=0, MT32=0 or VIRGE_3D=0 to omit individual cores' \
 		'  pico            Build Raspberry Pi Pico 2 W firmware (build/pico/fp486.uf2)' \
 		'  dos             Build FP486.EXE DOS utility (Open Watcom)' \
+		'  os2             Build FP486PM.EXE + FP486PM.IMG OS/2 Warp utility (Open Watcom)' \
 		'  win             Build FP486W.EXE + FP486W.IMG Windows 95/98 utility (Open Watcom)' \
 		'  program         Load bitstream into FPGA SRAM via openFPGALoader' \
 		'  flash           Write bitstream and BIOS firmware image to SPI flash' \
@@ -145,10 +146,10 @@ build/dos/FP486.EXE: $(FP486_SRC) $(FP486_HDR) $(FATFS_DIR)/fetched
 # image with it. FP486W-SIM.EXE runs on the model of the board's ports that
 # the tests use, for a look at it in Wine.
 WIN_DIR := firmware/win/fp486w
-WIN_SRC := $(addprefix $(WIN_DIR)/,main.c pages.c files.c work.c links.c mixer.c ansi.c) \
-	$(addprefix firmware/dos/fp486/,disks.c sound.c video.c card.c cfg.c wlan.c fetch.c usblink.c)
+GUI_CORE := $(addprefix firmware/dos/fp486/,disks.c sound.c video.c card.c cfg.c wlan.c fetch.c usblink.c)
+WIN_SRC := $(addprefix $(WIN_DIR)/,main.c pages.c files.c work.c links.c mixer.c ansi.c) $(GUI_CORE)
 WIN_ENV := WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h:$(WATCOM)/h/nt PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$(WATCOM)/binw:$$PATH
-WIN_FLAGS := -q -bt=nt -bm -3r -os -za99 -dFP486_WIN -dWINVER=0x0400 -d_WIN32_WINDOWS=0x0400 -d_WIN32_IE=0x0200 \
+WIN_FLAGS := -q -bt=nt -bm -3r -os -za99 -dFP486_WIN -dFP486_GUI -dWINVER=0x0400 -d_WIN32_WINDOWS=0x0400 -d_WIN32_IE=0x0200 \
 	-dWIN32_LEAN_AND_MEAN -i=$(abspath $(WIN_DIR)) -i=$(abspath firmware/dos/fp486) -i=$(abspath $(FATFS_DIR))
 win: build/win/FP486W.EXE build/win/FP486W.IMG
 win-sim: build/win/sim/FP486W.EXE
@@ -169,6 +170,31 @@ build/win/FP486W.EXE build/win/sim/FP486W.EXE: $(WIN_SRC) $(wildcard $(WIN_DIR)/
 build/win/FP486W.IMG: build/win/FP486W.EXE
 	mkfs.fat -C $@.new 1440 -n FP486W > /dev/null
 	mcopy -i $@.new $< ::FP486W.EXE
+	mv $@.new $@
+
+# Native OS/2 Warp Presentation Manager and 16-bit IOPL DLL.
+PM_DIR := firmware/os2
+PM_SRC := $(PM_DIR)/main.c $(PM_DIR)/links.c $(GUI_CORE)
+PM_FLAGS := -q -bt=os2 -bm -3r -os -za99 -dFP486_PM -dFP486_GUI \
+	-i=$(abspath $(PM_DIR)) -i=$(abspath firmware/dos/fp486) -i=$(abspath $(FATFS_DIR))
+os2: build/os2/FP486PM.IMG
+
+build/os2/FP486PM.EXE build/os2/FP486IO.DLL &: $(WIN_DIR)/icons.py $(wildcard $(PM_DIR)/*) $(GUI_CORE) $(FP486_HDR) $(FATFS_DIR)/fetched
+	python3 $(WIN_DIR)/icons.py build/os2/obj --os2
+	cd build/os2/obj && export $(subst /h/nt,/h/os2,$(WIN_ENV)) && \
+	    wasm -q $(abspath $(PM_DIR)/entry.asm) && wasm -q $(abspath $(PM_DIR)/ports.asm) && \
+	    wlink system os2_dll option quiet,nod file ports.o name ../FP486IO.DLL segment PORTS iopl shared export BoardIO.1 export PortIO.2 12 && \
+	    wcc386 $(PM_FLAGS) -w0 $(abspath $(FATFS_DIR)/ff.c) && \
+	    wcc386 $(PM_FLAGS) -w0 $(abspath $(FATFS_DIR)/ffunicode.c) && \
+	    for source in $(abspath $(PM_SRC)); do wcc386 $(PM_FLAGS) -w3 -we $$source || exit 1; done && \
+	    wlink system os2v2_pm option quiet,map,stack=128k,start=pm_start name ../FP486PM.EXE \
+	        file entry.o $(addprefix file ,$(notdir $(PM_SRC:.c=.o)) ff.o ffunicode.o) import BOARDIO FP486IO.1 && \
+	    wrc -q -bt=os2 -i=. -i=$(abspath $(PM_DIR)) -fo=fp486.res $(abspath $(PM_DIR)/fp486.rc) ../FP486PM.EXE
+
+build/os2/FP486PM.IMG: build/os2/FP486PM.EXE build/os2/FP486IO.DLL $(PM_DIR)/INSTALL.CMD
+	mkfs.fat -C $@.new 1440 -n FP486PM > /dev/null
+	mcopy -i $@.new $(filter build/%,$^) ::
+	mcopy -t -i $@.new $(PM_DIR)/INSTALL.CMD ::
 	mv $@.new $@
 
 pico:

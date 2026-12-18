@@ -140,6 +140,20 @@ def bars(colour):
 
 out = sys.argv[1]
 os.makedirs(out, exist_ok=True)
+if sys.argv[2:] == ['--os2']:
+    # Warp's color icon has two OS/2 1.x bitmap headers. The first
+    # describes a monochrome XOR/AND pair, the second the 4-bit pixels.
+    def header(offset, height, depth):
+        return struct.pack('<2sIHHIIHHHH', b'CI', 26, 0, 0, offset, 12, 32, height, 1, depth)
+
+    pixels = chip32().image()[40 + 16 * 4:]
+    palette = b''.join(bytes((b, g, r)) for r, g, b in COLOURS.values())
+    with open(f'{out}/fp486.ico', 'wb') as icon:
+        icon.write(header(106, 64, 1) + bytes(3) + bytes([255] * 3))
+        icon.write(header(362, 32, 4) + palette)
+        icon.write(bytes(128) + pixels[512:] + pixels[:512])
+    sys.exit()
+
 write(f'{out}/app.ico', chip32(), chip16())
 floppy = box(Picture(32), 2, 9, 28, 14).rect(6, 14, 20, 2, 'k').rect(13, 13, 6, 4, 'd').rect(6, 19, 3, 2, 'G')
 write(f'{out}/fdd.ico', floppy.rect(20, 18, 6, 3, 'd').rect(20, 18, 5, 2, 'w'))

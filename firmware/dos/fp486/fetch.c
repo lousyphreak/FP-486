@@ -13,7 +13,7 @@
  * The PC keeps no state but the handles, which name the same file on both
  * ways, so a transfer goes on where it was when one of them fails.
  */
-#if !defined(FP486_HOST) && !defined(FP486_WIN)
+#if !defined(FP486_HOST) && !defined(FP486_GUI)
 #include <conio.h>
 #endif
 #include <signal.h>
@@ -88,7 +88,7 @@ static void on_break(int sig)
     signal(sig, on_break);
 }
 
-#ifdef FP486_WIN
+#ifdef FP486_GUI
 static int stop_asked(void)
 {
     if (copy_stopped())
@@ -197,10 +197,22 @@ static int enter_any(const char *name, int from)
     return 0;
 }
 
+static u32 window_bytes(u32 offset)
+{
+    u32 limit = WINDOW;
+#ifdef FP486_PM
+    /* COM.SYS must hold the framed replies while we write the
+       previous window to the card. */
+    if (way == &usb_link && com_frames < 32)
+        limit = com_frames * BLOCK;
+#endif
+    return size - offset < limit ? size - offset : limit;
+}
+
 /* The blocks of the window at offset that the file has, as bits. */
 static u32 window_blocks(u32 offset)
 {
-    u32 blocks = size - offset > WINDOW ? 32 : (size - offset + BLOCK - 1) / BLOCK;
+    u32 blocks = (window_bytes(offset) + BLOCK - 1) / BLOCK;
     return blocks >= 32 ? 0xffffffffu : (1u << blocks) - 1;
 }
 
@@ -334,7 +346,7 @@ static const char *transfer(FIL *f, const char *name)
             ask(done, window_blocks(done));
             continue;
         }
-        n = zeros ? zeros : size - done < WINDOW ? size - done : WINDOW;
+        n = zeros ? zeros : window_bytes(done);
         /* The next window is on its way while this one is written. */
         if (done + n < size)
             ask(done + n, window_blocks(done + n));

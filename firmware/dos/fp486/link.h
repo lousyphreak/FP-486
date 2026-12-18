@@ -24,6 +24,9 @@ struct link {
     unsigned (*poll)(u8 *frame);
 };
 extern const struct link usb_link, net_link;
+#ifdef FP486_PM
+extern unsigned com_frames;
+#endif
 
 /* The PC for the network (text a.b.c.d[:port]); without one, FETCH's
    frames are broadcast until a PC answers. 0 if the text is neither. */

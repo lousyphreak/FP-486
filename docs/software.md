@@ -50,6 +50,18 @@ CLI commands (`FP486 /?`):
 - Prompts before swapping a floppy with open files; hard disk and Sound Blaster changes take effect on the next restart. **From PC...** fetches files served by `tools/sdput.py --serve DIR` (~770 KB/s over Wi-Fi, ~280 KB/s over USB).
 - `make win-sim` builds against the host port model for testing under Wine.
 
+## `FP486PM.EXE` (OS/2 Warp Board Manager)
+
+`make os2` builds the [Presentation Manager application](../firmware/os2/) with Open Watcom and packages it in `build/os2/FP486PM.IMG`. Run `INSTALL.CMD` from the distribution directory or floppy to copy the program to `\\FP486PM` on the OS/2 boot drive and create a Workplace Shell desktop object. For a manual install, keep `FP486PM.EXE` and `FP486IO.DLL` together in a directory on `LIBPATH` (the current directory works with the usual `.` entry). The DLL needs I/O privilege under OS/2's `IOPL` setting.
+
+- **Drives** displays the live images. Set read-only and startup preferences here before opening removable media on **SD card**. Close files on the affected drive before swapping disks. Selecting a hard disk changes the next startup configuration. Shut down from the OS/2 desktop before restarting.
+- **SD card** opens folders, disk images and synthesizer packs. **Add file** copies from an OS/2 drive, **Save as** copies to one, and **From PC** requests a file from `tools/sdput.py --serve DIR` and verifies the copy. TCP/IP is optional. USB uses the OS/2 COM1 driver.
+- **Network** manages the Pico's radio and saved credentials. OS/2's TCP/IP stack owns IP configuration. **Sound** sets the Sound Blaster resources and shows the synthesizer state. **System** selects the boot device and video refresh.
+
+### OS/2 programming references
+
+IBM's [Warp 3 PM guide](https://bitsavers.org/pdf/ibm/pc/os2/OS2_3.x/G25H-7103-00_OS2_WARP_V3_Presentation_Manager_Programming_Guide_The_Basics_Oct94.pdf) covers windows, resources and message queues. [Advanced Topics, chapter 9](https://mirror.math.princeton.edu/pub/hobbes/os2/dev/info/books/G25H-7104-00_OS2Warp3PMAdv_1st.pdf) covers notebooks. The [Toolkit reference](https://komh.github.io/os2books/os2tk45/) also includes the [LX loader contract](https://komh.github.io/os2books/os2tk45/lxref.htm). The DLL follows the [16-bit IOPL model](https://www.edm2.com/index.php/How_to_do_port_I/O_%28IN/OUT%29_from_OS/2). At the interface, [Watcom's far16 convention](https://open-watcom.github.io/open-watcom-v2-wikidocs/clr.html) narrows `int` arguments, so 32-bit port data and offsets use `unsigned long`.
+
 ## Transferring Files from a PC (`tools/sdput.py`)
 
 [`tools/sdput.py`](../tools/sdput.py) sends files and disk/CD images from a host PC straight to the microSD card without removing it:
@@ -57,7 +69,7 @@ CLI commands (`FP486 /?`):
 ```sh
 tools/sdput.py WIN95.ISO ISO/WIN95.ISO --mount   # single file to a card path
 tools/sdput.py -d IMAGES WIN95.IMG WIN98.IMG     # multiple files into a card directory
-tools/sdput.py --serve DIR                       # serve only (for manual FETCH or FP486W.EXE)
+tools/sdput.py --serve DIR                       # serve only (for manual FETCH, FP486W.EXE or FP486PM.EXE)
 ```
 
 - Automatically types `FP486 FETCH` on the BIOS console (the board must be at a DOS prompt with `FP486` in `PATH`) and serves the file over Wi-Fi (~1.3 MB/s, UDP port 4860) or COM1 USB CDC at 3 Mbaud (~250 KB/s; zero blocks transfer at ~3 MB/s either way).
