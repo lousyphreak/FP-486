@@ -2,7 +2,9 @@
  * serial port. Port 520h runs the board's UART at 3 Mbaud with 512-byte
  * FIFOs (rtl/io/uart16550.sv); the link to the PC is flow-controlled the
  * whole way, so nothing is lost while the card is written. */
+#ifndef FP486_BIOS
 #include <string.h>
+#endif
 
 #include "link.h"
 
@@ -30,7 +32,7 @@ static const char *usb_open(void)
 static u8 old_ier, old_lcr, old_mcr, old_dll, old_dlm;
 
 /* Bytes from COM1 until max, or none for about a millisecond. */
-#ifdef FP486_HOST
+#if defined(FP486_HOST) || defined(FP486_BIOS)
 static unsigned com_burst(u8 *buffer, unsigned max)
 {
     unsigned n = 0, spin = 0;

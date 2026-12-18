@@ -7,7 +7,9 @@
 #ifndef FP486_LINK_H
 #define FP486_LINK_H
 
+#ifndef FP486_BIOS
 #include "hw.h"
+#endif
 
 enum { FRAME_HEAD = 6, FRAME_TAIL = 4, PAYLOAD_MAX = 8 + 1024,
        FRAME_MAX = FRAME_HEAD + PAYLOAD_MAX + FRAME_TAIL };

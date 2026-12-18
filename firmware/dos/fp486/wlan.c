@@ -2,11 +2,13 @@
  * control channel at 55Dh/55Eh (docs/pico-link.md). The card has a link
  * while the radio is joined; FP486.CFG's WLAN_SSID and WLAN_KEY name the
  * network the BIOS joins at power-on. */
+#ifndef FP486_BIOS
 #include <stdio.h>
 #include <string.h>
 
 #include "cfg.h"
 #include "fp486.h"
+#endif
 
 enum {
     ST_PENDING = 0x01, ST_REPLY = 0x02, ST_LINK = 0x04, ST_AVAILABLE = 0x08,
@@ -20,9 +22,12 @@ enum { R_OK = 0, R_UNAVAILABLE = 1, R_BAD = 2, R_FAILED = 3 };
 static u8 reply[1024];
 static unsigned reply_body;
 
+#ifndef FP486_BIOS
 static const char *const results[] = {
     "done", "the Pico has no working radio", "refused by the Pico", "failed"
 };
+
+#endif
 
 /* Sends a command and waits up to ticks for its reply; the result code, or
    -1 when the Pico link is down or the reply did not come. */
@@ -125,6 +130,35 @@ int wlan_query(struct wlan_info *w, u32 ticks)
     return 0;
 }
 
+static int scan_error;
+
+int wlan_scan(struct wlan_network *networks, int max)
+{
+    static const u8 command[] = { OP_SCAN };
+    int i, j, count;
+    scan_error = wlan_command(command, sizeof(command), 182);
+    if (scan_error != R_OK)
+        return -1;
+    count = reply_body ? reply[6] : 0;
+    if ((unsigned)count * SCAN_ENTRY + 1 > reply_body)
+        count = (int)(reply_body - 1) / SCAN_ENTRY;
+    if (count > max)
+        count = max;
+    for (i = 0; i < count; ++i) {
+        const u8 *e = reply + 7 + i * SCAN_ENTRY;
+        struct wlan_network n;
+        n.rssi = (signed char)e[0];
+        n.channel = e[1];
+        n.security = e[2] & 4 ? "WPA2" : e[2] & 2 ? "WPA" : e[2] & 1 ? "WEP" : "open";
+        copy_ssid(n.ssid, e + 4, e[3]);
+        for (j = i; j > 0 && networks[j - 1].rssi < n.rssi; --j)
+            networks[j] = networks[j - 1];
+        networks[j] = n;
+    }
+    return count;
+}
+
+#ifndef FP486_BIOS
 /* The status line(s): radio state, then with detail the card and counts. */
 static int show_status(int detail)
 {
@@ -159,34 +193,6 @@ void show_wlan(void)
 {
     if (wlan_present())
         show_status(0);
-}
-
-static int scan_error;
-
-int wlan_scan(struct wlan_network *networks, int max)
-{
-    static const u8 command[] = { OP_SCAN };
-    int i, j, count;
-    scan_error = wlan_command(command, sizeof(command), 182);
-    if (scan_error != R_OK)
-        return -1;
-    count = reply_body ? reply[6] : 0;
-    if ((unsigned)count * SCAN_ENTRY + 1 > reply_body)
-        count = (int)(reply_body - 1) / SCAN_ENTRY;
-    if (count > max)
-        count = max;
-    for (i = 0; i < count; ++i) {
-        const u8 *e = reply + 7 + i * SCAN_ENTRY;
-        struct wlan_network n;
-        n.rssi = (signed char)e[0];
-        n.channel = e[1];
-        n.security = e[2] & 4 ? "WPA2" : e[2] & 2 ? "WPA" : e[2] & 1 ? "WEP" : "open";
-        copy_ssid(n.ssid, e + 4, e[3]);
-        for (j = i; j > 0 && networks[j - 1].rssi < n.rssi; --j)
-            networks[j] = networks[j - 1];
-        networks[j] = n;
-    }
-    return count;
 }
 
 static int scan(void)
@@ -336,3 +342,4 @@ int cmd_wlan(int argc, char **argv)
     }
     return join(ssid, key, save, allow_n == 1);
 }
+#endif

@@ -1,17 +1,19 @@
 /* FETCH over the network: UDP through the RTL8029, which this drives
  * itself, polled, so it needs no packet driver. It gets an address by DHCP
  * and leaves the card as it found it, running for a driver if one had it. */
+#ifndef FP486_BIOS
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "fp486.h"
+#endif
 #include "link.h"
 
 /* ---- The RTL8029 ----------------------------------------------------------- */
 
 enum { CR = 0, PSTART = 1, PSTOP = 2, BNRY = 3, TPSR = 4, TBCR = 5, ISR = 7, RSAR = 8, RBCR = 10, RCR = 12,
-       TCR = 13, DCR = 14, IMR = 15, /* page 1 */ PAR = 1, CURR = 7, MAR = 8, DATA = 0x10,
+       TCR = 13, DCR = 14, IMR = 15, /* page 1 */ PAR = 1, CURR = 7, MAR = 8, NIC_DATA = 0x10,
        CR_STOP = 0x21, CR_START = 0x22, CR_READ = 0x0a, CR_WRITE = 0x12, CR_SEND = 0x26, PAGE1 = 0x40, PAGE2 = 0x80,
        /* The buffer RAM's pages: one frame to send, then the ring. */
        TX_PAGE = 0x40, RING = 0x46, RING_END = 0xc0 };
@@ -47,7 +49,7 @@ static void nic_read(unsigned address, void *buffer, unsigned count)
 {
     count = (count + 3) & ~3u;
     remote(address, count, CR_READ);
-    in_block((u16)(base + DATA), buffer, count / 4);
+    in_block((u16)(base + NIC_DATA), buffer, count / 4);
 }
 
 static void nic_ring(unsigned start, unsigned stop, unsigned curr)
@@ -143,7 +145,7 @@ static void nic_send(unsigned length)
         if (BIOS_TICKS - start > 3)
             return;
     remote(TX_PAGE << 8, (length + 3) & ~3u, CR_WRITE);
-    out_block((u16)(base + DATA), tx_frame, (length + 3) / 4);
+    out_block((u16)(base + NIC_DATA), tx_frame, (length + 3) / 4);
     set(TPSR, TX_PAGE);
     set(TBCR, length & 0xff);
     set(TBCR + 1, length >> 8);
@@ -188,19 +190,32 @@ static int server_given, server_known;
 
 int net_server(const char *text)
 {
-    unsigned a[4], port = PORT, i;
-    char end;
-    int n = sscanf(text, "%u.%u.%u.%u:%u%c", &a[0], &a[1], &a[2], &a[3], &port, &end);
-    if (n != 5 && (n != 4 || sscanf(text, "%u.%u.%u.%u%c", &a[0], &a[1], &a[2], &a[3], &end) != 4))
-        return 0;
-    for (i = 0; i < 4; i++) {
-        if (a[i] > 255)
+    unsigned i;
+    server_given = 0;
+    server_port = PORT;
+    for (i = 0; i < 5; i++) {
+        unsigned n = 0;
+        if (*text < '0' || *text > '9')
             return 0;
-        server_ip[i] = (u8)a[i];
+        do {
+            n = n * 10 + *text++ - '0';
+            if (n > (i < 4 ? 255u : 65535u))
+                return 0;
+        } while (*text >= '0' && *text <= '9');
+        if (i == 4) {
+            if (!n)
+                return 0;
+            server_port = n;
+            break;
+        }
+        server_ip[i] = (u8)n;
+        if (i == 3 && !*text)
+            break;
+        if (*text++ != (i < 3 ? '.' : ':'))
+            return 0;
     }
-    server_port = port;
-    server_given = 1;
-    return port && port < 65536;
+    server_given = !*text;
+    return server_given;
 }
 
 static unsigned be16(const u8 *p)

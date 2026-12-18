@@ -13,6 +13,7 @@
  * The PC keeps no state but the handles, which name the same file on both
  * ways, so a transfer goes on where it was when one of them fails.
  */
+#ifndef FP486_BIOS
 #if !defined(FP486_HOST) && !defined(FP486_GUI)
 #include <conio.h>
 #endif
@@ -24,12 +25,13 @@
 #include "card.h"
 #include "cfg.h"
 #include "fp486.h"
+#endif
 #include "link.h"
 
 enum { OPEN = 1, READ = 2, SUM = 3, DONE = 4, OPENED = 0x81, DATA = 0x82, SUMMED = 0x83, NOTED = 0x84, ZERO = 0x85,
        UNKNOWN = 0x86 };
 enum { BLOCK = 1024, WINDOW = 32 * BLOCK };
-enum { R_OK, R_SILENT, R_ABORT };
+enum { RX_OK, R_SILENT, R_ABORT };
 #define TEMP_NAME "FETCH.$$$"
 
 u32 crc32(u32 crc, const u8 *p, unsigned n)
@@ -80,6 +82,15 @@ unsigned frame_check(const u8 *f, unsigned n)
 static const struct link *way;      /* the one open, or NULL */
 static u8 outgoing[FRAME_MAX], incoming[FRAME_MAX];
 static u32 handle, size;
+#ifdef FP486_BIOS
+static int broken;
+static int stop_asked(void)
+{
+    if (get_keystroke(0) == 1)
+        broken = 1;
+    return broken;
+}
+#else
 static volatile sig_atomic_t broken;
 
 static void on_break(int sig)
@@ -108,6 +119,8 @@ static int stop_asked(void)
             broken = 1;
     return broken;
 }
+#endif
+
 #endif
 
 /* Sends the payload at outgoing + FRAME_HEAD. */
@@ -160,6 +173,8 @@ static const char *enter(const struct link *l, const char *name)
     memcpy(outgoing + FRAME_HEAD, name, n);
     if (!exchange(OPEN, n, OPENED, 4))
         error = "no PC running sdput.py answers";
+    else if (!payload_length())
+        error = "empty reply from PC";
     else if (incoming[FRAME_HEAD] || payload_length() < 9) {
         n = payload_length() - 1;
         if (n >= sizeof(message))
@@ -243,7 +258,7 @@ static int receive(u32 offset, u8 *buffer, u32 *zeros)
                 u32 run = le32(p + 8);
                 if (run && run <= size - offset) {
                     *zeros = run;
-                    return R_OK;
+                    return RX_OK;
                 }
             } else if (incoming[2] == DATA && at >= offset && at % BLOCK == 0 && block < 32 &&
                        (missing & 1u << block) &&
@@ -263,7 +278,7 @@ static int receive(u32 offset, u8 *buffer, u32 *zeros)
             asked = BIOS_TICKS;
         }
     }
-    return R_OK;
+    return RX_OK;
 }
 
 /* Tells the PC how it went. */
@@ -281,21 +296,30 @@ static void report(int status, const char *message)
 
 /* ---- The card ------------------------------------------------------------------- */
 
+#ifdef FP486_BIOS
+static u8 *buffer;
+#else
 static u8 buffer[WINDOW];
+#endif
 static u32 started, shown_at;
 
 static void progress(const char *what, u32 done)
 {
     u32 now = BIOS_TICKS, ticks = now - started;
-    char a[24], b[24];
+
     if (done != size && now - shown_at < 18)
         return;
     shown_at = now;
+#ifdef FP486_BIOS
+    fetch_progress(what, done, size, ticks);
+#else
+    char a[24], b[24];
     format_size(a, sizeof(a), done);
     format_size(b, sizeof(b), size);
     out("\r%s %3u%%  %s of %s, %u KB/s   ", what, (u32)((unsigned long long)done * 100 / size), a, b,
         ticks ? (u32)((unsigned long long)done * 182 / 10 / ticks / 1024) : 0);
     fflush(stdout);
+#endif
 }
 
 /* Makes the directories a path names. */
@@ -327,7 +351,11 @@ static const char *put(FIL *f, const u8 *from, u32 n)
 /* The file's data into f; NULL or an error. */
 static const char *transfer(FIL *f, const char *name)
 {
+#ifdef FP486_BIOS
+    u8 *nothing = buffer + WINDOW;
+#else
     static u8 nothing[WINDOW];
+#endif
     const char *error = NULL;
     u32 done = 0, n, zeros;
     int lost = 0;
@@ -403,6 +431,7 @@ static const char *verify(FIL *f)
     return "the PC sent no checksum";
 }
 
+#ifndef FP486_BIOS
 static int mount(const char *path)
 {
     char *args[2];
@@ -417,6 +446,8 @@ static int mount(const char *path)
     out("%s is not an image: nothing to mount.\n", path);
     return 1;
 }
+
+#endif
 
 static int fetch(const char *name, const char *target, int replace, int check, int insert)
 {
@@ -448,8 +479,13 @@ static int fetch(const char *name, const char *target, int replace, int check, i
     if (!enter_any(name, 0))
         return 1;
     /* Under another name until it is whole: a file it replaces stays. */
-    snprintf(temp, sizeof(temp), "%.*s" TEMP_NAME, (int)(leaf - target), target);
-    r = size ? f_open(&f, temp, FA_READ | FA_WRITE | FA_CREATE_ALWAYS) : FR_OK;
+    if (leaf - target + sizeof(TEMP_NAME) > sizeof(temp)) {
+        report(1, "directory path too long");
+        return 1;
+    }
+    memcpy(temp, target, leaf - target);
+    memcpy(temp + (leaf - target), TEMP_NAME, sizeof(TEMP_NAME));
+    r = size ? f_open(&f, temp, FA_READ | FA_WRITE | FA_CREATE_NEW) : FR_OK;
     if (!size)
         error = "the file on the PC is empty";
     else if (r != FR_OK)
@@ -476,17 +512,21 @@ static int fetch(const char *name, const char *target, int replace, int check, i
         out("\n%s: %s.\n", target, error);
         if (made)
             f_unlink(temp);
-    } else {
+    }
+#ifndef FP486_BIOS
+    else {
         out("%s: ", target);
         print_size(size);
         out(check ? " copied and verified.\n" : " copied.\n");
     }
     if (!error && insert && mount(target))
         error = "copied, but not mounted";
+#endif
     report(error != NULL, error ? error : "");
     return error != NULL;
 }
 
+#ifndef FP486_BIOS
 int cmd_fetch(int argc, char **argv)
 {
     static char target[260];
@@ -547,3 +587,4 @@ int cmd_fetch(int argc, char **argv)
     signal(SIGINT, old_break);
     return failed;
 }
+#endif
