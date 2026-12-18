@@ -4,7 +4,7 @@
 // The board's buses reach the core's host port, one access at a time, as
 // the 486 issues them:
 //   - I/O: ports 3B0h-3DFh and 528h (wb_io_decode);
-//   - memory: every address outside RAM (wb_mem_decode). The core claims
+//   - memory: addresses outside the DDR3 map (wb_mem_decode). The core claims
 //     the VGA aperture, the linear window and the MMIO windows as its
 //     registers place them, wherever software moves BAR0; anything it does
 //     not claim reads all ones and drops writes, as an unmapped address;

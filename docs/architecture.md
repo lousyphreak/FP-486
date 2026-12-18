@@ -4,14 +4,17 @@ FP-486 connects a physical 3.3 V 486 CPU to a Kintex-7 Wishbone bus (`rtl/board/
 
 ## Memory Map and Flash Loader
 
-The CPU and ISA DMA use the lower **224 MiB** of DDR3 (`0000000`–`DFFFFFF`) as RAM, and SeaBIOS reports that range. The top 32 MiB (`E000000`–`FFFFFFF`) is device memory that the CPU cannot use as RAM (marked reserved by SeaBIOS):
+The CPU and DMA use the lower **224 MiB** of DDR3 (`0000000`–`DFFFFFF`) as system RAM. SeaBIOS marks the top 32 MiB (`E000000`–`FFFFFFF`) reserved in E820. The CPU can read this entire window. CPU writes are ignored except through the active VGA/VESA framebuffer. DMA has no access to the reserved window.
 
 | DDR3 range | Use |
 | --- | --- |
 | `0000000`–`DFFFFFF` | System RAM (224 MiB), behind a 2-way 256 KiB cache + write-combining buffer |
 | `E000000`–`E3FFFFF` | Synth ROM window (4 MiB, shared between SC-55 and MT-32 family) |
+| `E400000`–`F7BFFFF` | Available for read-only firmware loaded at reset (19.75 MiB) |
 | `F7C0000`–`F7FFFFF` | VGA planar memory (`VIDEO=vga` build only) |
-| `F800000`–`FBFFFFF` | Video memory (4 MiB for ViRGE/DX; VESA frame buffer for `VIDEO=vga`) |
+| `F800000`–`FFFFFFF` | VESA framebuffer (8 MiB for `VIDEO=vga`). ViRGE/DX uses the first 4 MiB. |
+
+The reserved window uses one 32 MiB address decode. Reads bypass the 486 L1. The FPGA RAM cache can retain firmware lines, and the flash loader updates them on full reset. Synth and video writes bypass that cache, so raw reads of their backing memory can be stale. Use the normal device interfaces for live data. The VGA build routes the linear framebuffer through the video port in all modes.
 
 The BIOS and video BIOS live in the configuration flash's firmware area at `C00000h`, after the bitstream. Every full CPU reset (at power-on and from the keyboard controller) loads them into DDR3 at `F0000` and `C0000` ([`rtl/memory/flash_loader.sv`](../rtl/memory/flash_loader.sv)) and holds the CPU in reset until the load completes (~42 ms at 100 MHz).
 

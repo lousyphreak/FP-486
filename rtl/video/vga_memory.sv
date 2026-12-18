@@ -53,7 +53,9 @@ module vga_memory #(parameter bit COMBINE_WRITES = 1'b0) (
     wire [15:0] base_group = config_i.chain4 ? {1'b0, offset[16:2]} :
                              odd_even_word ? offset[16:1] : offset[15:0];
     wire [13:0] block_addr = config_i.extended_memory ? base_group[15:2] : {2'b00, base_group[13:2]};
-    wire packed_access = vesa_active && (request_linear || !request_addr[16]);
+    // The linear window remains readable as reserved DDR3 in VGA modes.
+    wire packed_access = request_linear ? (vesa_active || !request_write) :
+                                         (vesa_active && !request_addr[16]);
     wire [22:4] packed_block = request_linear ? request_addr[22:4] : {vesa_bank, request_addr[15:4]};
 
     logic [15:0] write_enables;

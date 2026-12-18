@@ -208,7 +208,7 @@ module qmtech_486 #(
     wire [1:0] ddr_id, ddr_ack_id;
     wire perf_hit, perf_fill, perf_read_drain, perf_write_drain;
     wb_mem_decode #(.DDR3_ENABLED(DDR3_ENABLED), .VIRGE(VIRGE)) memory_bus (
-        .clk(wb_clk), .reset(cpu_reset), .cyc(mem_cyc), .stb(mem_stb), .addr(mem_addr[31:16]),
+        .clk(wb_clk), .reset(cpu_reset), .cyc(mem_cyc), .stb(mem_stb), .we(mem_we), .addr(mem_addr[31:16]),
         .ram_cyc, .ram_ack, .ram_stall, .ram_rdata,
         .vga_cyc(vga_mem_cyc), .vga_ack(vga_mem_ack), .vga_stall(vga_mem_stall), .vga_rdata(vga_mem_rdata),
         .ack(mem_ack), .stall(mem_stall), .rdata(mem_rdata)
