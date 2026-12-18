@@ -5,7 +5,7 @@
 #include <string.h>
 #include <types.h>
 #include <sys/socket.h>
-#include <netinet/in.h>
+
 #include "link.h"
 
 unsigned com_frames;
@@ -80,13 +80,20 @@ unsigned com_burst(u8 *buffer, unsigned max)
  * descriptors and a timeout in milliseconds. TCP/IP is optional on Warp. */
 static HMODULE sockets;
 static int sock = -1, known;
-static struct sockaddr_in server;
+/* SO32DLL uses the BSD 4.3 layout. Watcom's sockaddr_in has the
+ * later one-byte length and one-byte family in place of this USHORT. */
+struct warp_address {
+    USHORT family, port;
+    ULONG address;
+    UCHAR zero[8];
+};
+static struct warp_address server;
 static int (APIENTRY *init)(void);
 static int (APIENTRY *open_udp)(int, int, int);
 static int (APIENTRY *option)(int, int, int, const void *, int);
 static int (APIENTRY *wait_read)(int *, int, int, int, long);
-static int (APIENTRY *receive)(int, void *, int, int, struct sockaddr_in *, int *);
-static int (APIENTRY *transmit)(int, const void *, int, int, struct sockaddr_in *, int);
+static int (APIENTRY *receive)(int, void *, int, int, struct warp_address *, int *);
+static int (APIENTRY *transmit)(int, const void *, int, int, struct warp_address *, int);
 static int (APIENTRY *close_udp)(int);
 
 int net_server(const char *text)
@@ -122,9 +129,9 @@ static const char *net_open(void)
     }
 #undef LOAD
     memset(&server, 0, sizeof(server));
-    server.sin_family = AF_INET;
-    server.sin_port = (4860 >> 8) | ((4860 & 255) << 8);
-    server.sin_addr.s_addr = 0xffffffffUL;
+    server.family = AF_INET;
+    server.port = (4860 >> 8) | ((4860 & 255) << 8);
+    server.address = 0xffffffffUL;
     known = 0;
     return NULL;
 }
@@ -136,14 +143,14 @@ static void net_send(const u8 *frame, unsigned length)
 
 static unsigned net_poll(u8 *frame)
 {
-    struct sockaddr_in from;
+    struct warp_address from;
     int fd = sock, len = sizeof(from), n;
     if (wait_read(&fd, 1, 0, 0, 20) <= 0)
         return 0;
     n = receive(sock, frame, FRAME_MAX, 0, &from, &len);
     if (n <= 0 || !frame_check(frame, n) || !(frame[2] & 0x80))
         return 0;
-    if (known && server.sin_addr.s_addr != from.sin_addr.s_addr)
+    if (known && server.address != from.address)
         return 0;
     server = from;
     known = 1;
