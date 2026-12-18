@@ -303,7 +303,8 @@ award_error(const char *msg)
 }
 
 enum {
-    DATE, TIME, HDD, CD, FDD, PROTECT, FDDLIST, CDLIST, BASE_MEM, EXT_MEM, TOTAL_MEM,
+    DATE, TIME, HDD, PRIMARY_SLAVE, CD, SECONDARY_SLAVE,
+    FDD, PROTECT, FDDLIST, CDLIST, BASE_MEM, EXT_MEM, TOTAL_MEM,
     FIRST, SECOND, THIRD, NUMLOCK,
     VIDEO, SOUND, IRQ, DMA8, DMA16, SYNTH, VOLUME, START_SYNTH, STOP_SYNTH,
     SSID, KEY, RADIO, SCAN, JOIN, DISCONNECT, FORGET, MANAGER
@@ -317,8 +318,10 @@ struct award_field {
 static const struct award_field Fields[] = {
     [DATE] = { "Date (mm:dd:yy)" },
     [TIME] = { "Time (hh:mm:ss)" },
-    [HDD] = { "IDE Primary Master (HDD)", "HDD" },
-    [CD] = { "IDE Secondary Master (CD)", "CD" },
+    [HDD] = { "IDE Primary Master", "HDD" },
+    [PRIMARY_SLAVE] = { "IDE Primary Slave" },
+    [CD] = { "IDE Secondary Master", "CD" },
+    [SECONDARY_SLAVE] = { "IDE Secondary Slave" },
     [FDD] = { "Drive A (Floppy)", "FDD" },
     [BASE_MEM] = { "Base Memory" },
     [EXT_MEM] = { "Extended Memory" },
@@ -1240,6 +1243,8 @@ award_display(int id, char *buf)
         award_clock(id, buf);
         return buf;
     }
+    if (id == PRIMARY_SLAVE || id == SECONDARY_SLAVE)
+        return "None";
     if (id >= BASE_MEM && id <= TOTAL_MEM) {
         // LegacyRamSize excludes the temporary high tables until prepareboot.
         u32 total = QMTECH_DEVICE_MEMORY_BASE / 1024;
@@ -1270,7 +1275,7 @@ award_display(int id, char *buf)
 static const char *
 award_edit(int id, int scan, int delta, int row)
 {
-    if (id >= BASE_MEM && id <= TOTAL_MEM)
+    if (id == PRIMARY_SLAVE || id == SECONDARY_SLAVE || (id >= BASE_MEM && id <= TOTAL_MEM))
         return NULL;
     if (id == DATE || id == TIME) {
         award_edit_clock(id);
@@ -1385,7 +1390,9 @@ static const char *const FieldHelp[] = {
     [EXT_MEM] = "Extended memory detected during POST",
     [TOTAL_MEM] = "Total memory detected during POST",
     [HDD] = "Enter: Browse for hard disk image   Del: None",
+    [PRIMARY_SLAVE] = "Not detected",
     [CD] = "Enter: Browse for ISO or CUE   +/-: Cycle CD list   Del: None",
+    [SECONDARY_SLAVE] = "Not detected",
     [FDD] = "Enter: Browse for floppy image   +/-: Cycle floppy list   Del: None",
     [FIRST] = "Select the first boot device",
     [SECOND] = "Select the second boot device",
@@ -1468,7 +1475,7 @@ award_page(int page)
         if (id == CD || id == HDD) {
             char desc[74];
             const char *drive = qmtech_drive_description(id == CD ? SLOT_CD : SLOT_HDD);
-            award_vga_write(17, 3, strtcpy(desc, drive ?: "Not detected", sizeof(desc)), ATTR_HELP);
+            award_vga_write(18, 3, strtcpy(desc, drive ?: "Not detected", sizeof(desc)), ATTR_HELP);
         }
         char hint[77];
         award_vga_write(23, 2, strtcpy(hint, help, sizeof(hint)), ATTR_HELP);
