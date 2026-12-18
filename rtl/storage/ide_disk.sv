@@ -208,7 +208,12 @@ module ide_disk #(
     logic format_failed;
     logic [1:0] div_post;
     wire [31:0] into_window = data_lba - win_lo;
-    wire available = into_window < 32'(win_size);
+    // READ MULTIPLE commits a whole block to the host on one DRQ. A
+    // partial cache hit must wait for the rest before raising IRQ14.
+    wire [31:0] ahead = win_hi - data_lba;
+    wire [4:0] read_block = command != READ_MULTIPLE ? 5'd1 :
+                            count < 9'(blocksize) ? count[4:0] : blocksize;
+    wire available = into_window < 32'(win_size) && ahead[5:0] >= 6'(read_block);
     wire in_reach = into_window <= 32'(win_size) + (inflight && !stale ? 32'(fetch_k) : 32'd0);
 
     // Host side: read the word at pos and the one after it.
@@ -233,7 +238,6 @@ module ide_disk #(
     end
 
     // ---- Fetch engine --------------------------------------------------
-    wire [31:0] ahead = win_hi - data_lba;
     wire [5:0] room = !active_read ? 6'd32 : ahead <= 32 ? 6'd32 - 6'(ahead) : 6'd0;
     wire [31:0] want = target > win_hi ? target - win_hi : 32'd0;
     wire [5:0] want16 = want >= 16 ? 6'd16 : 6'(want);
@@ -663,8 +667,14 @@ module ide_disk #(
                                     if (secount != 1) begin
                                         next_sector();
                                         data_lba <= data_lba + 1'b1;
-                                        status <= BSY | DRDY | DSC;
-                                        wait_for(MIN_DELAY);
+                                        if (blockcount != 0) begin
+                                            // Keep DRQ asserted across sectors of the same PIO block.
+                                            blockcount <= blockcount - 1'b1;
+                                            status <= DRQ | DRDY | DSC;
+                                        end else begin
+                                            status <= BSY | DRDY | DSC;
+                                            wait_for(MIN_DELAY);
+                                        end
                                     end else
                                         active_read <= 0;
                                 end
@@ -949,10 +959,9 @@ module ide_disk #(
                         pos <= 0;
                         status <= DRQ | DRDY | DSC;
                         phase <= P_IDLE;
-                        if (!is_dma && (command != READ_MULTIPLE || blockcount == 0))
+                        if (!is_dma)
                             raise_irq();
-                        if (command == READ_MULTIPLE)
-                            blockcount <= blockcount + 1'b1 >= blocksize ? 5'd0 : blockcount + 1'b1;
+                        blockcount <= read_block - 1'b1;
                     end else if (read_fault) begin
                         read_fault <= 0;
                         fail(UNC_ERR);
