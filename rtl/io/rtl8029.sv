@@ -82,7 +82,9 @@ module rtl8029 (
     logic [7:0] par [6], mar [8];
     logic [7:0] eecr, config2, config3;
 
-    wire started = sta && !stp;
+    // RTL8029AS CR (section 5.1.2.1). STA is readback only. A TXP-only
+    // command (04h, used by OS/2 PCIND) must keep reception enabled.
+    wire started = !stp;
     // The 93C46 sees CS, SK and DI while 9346CR selects programming mode.
     logic ee_sk, ee_do, ee_reading;
     logic [3:0] ee_count;
