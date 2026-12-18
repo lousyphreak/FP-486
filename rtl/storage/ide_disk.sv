@@ -26,10 +26,10 @@
 // end. Any write invalidates the ring.
 //
 // Writes collect in a 32-sector buffer and reach the card as one multiple
-// block transfer when it fills or the command's data ends; the command ends
-// once the card has them. Between commits the drive takes the next sector
-// at once, so a PIO write's sectors are reported done (an interrupt, the next
-// DRQ) before they are on the card, as with a drive's write cache. A failed
+// block transfer when the next block would not fit or the data ends. The
+// command finishes once the card has the data. Between commits the drive
+// accepts more data immediately. Like a drive with a write cache, it can
+// report a PIO sector done before it reaches the card. A failed
 // commit ends the command with UNC. A soft reset during a PIO write still
 // commits the sectors already reported done; an aborted WRITE DMA drops its
 // uncommitted ones, since none of them was reported.
@@ -426,8 +426,9 @@ module ide_disk #(
 
     // A PIO write's sector is done: the interrupt (once per block for WRITE
     // MULTIPLE) and the next sector's DRQ.
+    wire write_block_end = command != WRITE_MULTIPLE || blockcount + 1'b1 >= blocksize || secount == 1;
     task automatic sector_written();
-        if (command != WRITE_MULTIPLE || blockcount + 1'b1 >= blocksize || secount == 1) begin
+        if (write_block_end) begin
             raise_irq();
             blockcount <= 0;
         end else
@@ -440,6 +441,28 @@ module ide_disk #(
             next_sector();
         end else
             status <= DRDY | DSC;
+    endtask
+
+    // A PIO block cannot pause for the card between sectors. At its
+    // boundary either reserve space for the next block or flush first.
+    wire [5:0] next_block = command == WRITE_MULTIPLE ? 6'(blocksize) : 6'd1;
+    task automatic buffer_pio_sector();
+        if (wb_count != 0 && (range_bad || cur_lba != wb_lba + 32'(wb_count))) begin
+            // A discontinuity (e.g. CHS sector 0): send the preceding run first.
+            commit_batch(wb_count, wb_lba);
+            wb_recheck <= 1;
+        end else if (command == WRITE_MULTIPLE && blocksize == 0)
+            fail(ABRT_ERR);
+        else if (range_bad)
+            fail(IDNF_ERR);
+        else if (secount == 1 || (write_block_end && wb_count + next_block >= 6'(WRITE_BATCH)))
+            commit_batch(wb_count + 1'b1, wb_count == 0 ? cur_lba : wb_lba);
+        else begin
+            if (wb_count == 0)
+                wb_lba <= cur_lba;
+            wb_count <= wb_count + 1'b1;
+            sector_written();
+        end
     endtask
 
     // Abandon a command step (soft reset, diagnostics). A PIO write's
@@ -521,7 +544,7 @@ module ide_disk #(
                     if (sd_error != 0)
                         fail(UNC_ERR);
                     else
-                        wait_for(1);
+                        buffer_pio_sector();
                 end else if (write_owned && phase == P_WRITE && is_dma) begin
                     write_owned <= 0;
                     phase <= P_IDLE;
@@ -712,8 +735,10 @@ module ide_disk #(
                                         wb_count <= wb_count + 1'b1;
                                         status <= DRQ | DRDY | DSC;
                                     end
-                                end else
-                                    wait_for(MIN_DELAY);
+                                end else if (is_write_cmd)
+                                    buffer_pio_sector();
+                                else
+                                    wait_for(MIN_DELAY); // FORMAT
                             end
                         end
                     end else if (present) begin
@@ -849,26 +874,6 @@ module ide_disk #(
                                               capacity : cur_lba + 32'(count) + 32'(READAHEAD);
                                 end
                                 phase <= P_READ_WAIT;
-                            end
-                        end
-                        // A sector of a PIO write is in the buffer's next
-                        // slot. It joins the buffered ones if it follows
-                        // them (CHS sector 0 does not), else they go first.
-                        WRITE, WRITE_NORETRY, WRITE_MULTIPLE: begin
-                            if (wb_count != 0 && (range_bad || cur_lba != wb_lba + 32'(wb_count))) begin
-                                commit_batch(wb_count, wb_lba);
-                                wb_recheck <= 1;
-                            end else if (command == WRITE_MULTIPLE && blocksize == 0)
-                                fail(ABRT_ERR);
-                            else if (range_bad)
-                                fail(IDNF_ERR);
-                            else if (wb_count == 6'(WRITE_BATCH - 1) || secount == 1)
-                                commit_batch(wb_count + 1'b1, wb_count == 0 ? cur_lba : wb_lba);
-                            else begin
-                                if (wb_count == 0)
-                                    wb_lba <= cur_lba;
-                                wb_count <= wb_count + 1'b1;
-                                sector_written();
                             end
                         end
                         WRITE_DMA, WRITE_DMA_ALT: begin
