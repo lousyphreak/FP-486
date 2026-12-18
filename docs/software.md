@@ -6,12 +6,15 @@ The first POST screen pauses for two seconds. Press **Del** or **F2** for Setup 
 
 Setup uses the [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8f756ad) text interface. Use the arrows to move, **Enter** to open a field, **+** and **−** to cycle choices, and **Esc** to return. **F10** saves changes and restarts immediately. **Exit Without Saving** continues the current boot. Date and time go to the RTC. Other settings share `FP486.CFG` with the guest tools.
 
-- **Standard CMOS Features** sets the clock and startup media. Select a master drive or Drive A and press **Enter** to choose an image. Backspace goes to the parent directory. **Del** on a drive clears its image for the next boot. IDE HDD Auto Detection shows the drives detected during this boot.
-- **Advanced BIOS Features** sets the boot order and NumLock. Selecting a device already in another position swaps the two. A one-time request from the board tool still takes priority.
-- **Integrated Peripherals** sets VGA retrace timing, Sound Blaster resources and a Roland ROM pack.
-- **Wireless LAN** scans for networks and edits the startup connection. Changing the SSID clears the previous key. The key is masked on screen and stored in plain text on the card.
-- **System Information** lists PCI devices, mounted images and the firmware version.
-- **Load Fail-Safe Defaults** selects floppy, hard disk, then CD with NumLock off. **Load Optimized Defaults** selects hard disk, CD, then floppy with NumLock on. Both select 60 Hz and SB16 at IRQ 5 with DMA 1 and 5. They retain the drive images, ROM pack, Wi-Fi and clock settings.
+- **Standard CMOS Features** sets the clock and startup media. Press **Enter** on the HDD, CD or floppy row to browse compatible files. **Backspace** goes up a directory. **Del** on a drive clears its startup image. Use **Floppy Write Protect** for read-only access. To swap media while an OS is running, use the guest tool.
+- On a **Floppy Image List** or **CD-ROM Image List** row, **Enter** browses for an image to append, **F2** edits the comma-separated paths and **Del** clears the list. **+** and **−** on the corresponding drive cycle through the list. Save the selected image with **F10**.
+- **Advanced BIOS Features** sets boot order and NumLock. Selecting a device already in another position swaps the two. A one-time request from the board tool still takes priority.
+- **Integrated Peripherals** previews VGA retrace timing and shows the DOS `SET BLASTER` command for the selected resources. Exiting without saving restores the previous timing. **Enter** on Roland ROM Pack browses for a startup pack. **Load and Start Now** uploads the pack and verifies all 4 MiB by readback. Line volume and **Stop Now** act immediately. The page shows the model, host version, frame or partial counters and faults.
+- **Wireless LAN** scans for networks and displays signal, channel and security. Changing the startup SSID clears the previous key. The key is masked on screen and stored in plain text on the card. **Connect Now** and **Disconnect Now** operate the Pico immediately. **Forget Startup Network** clears the saved network and key on **F10**. Station status and traffic counters refresh while the page is open.
+- **SD Card Utility** manages the card directly. File operations take effect immediately, even if you exit Setup without saving. **Enter** opens directories or shows file allocation details. Drive labels mark mounted files and **Frag** identifies fragmented files. **F2** renames, **F5** creates a folder and **Del** deletes. Renames and deletions update matching configuration paths.
+- In the utility, **F6** creates a contiguous, zero-filled image in the current folder. Choose a 720 KiB, 1.44 MiB or 2.88 MiB floppy, or a hard disk in MiB rounded up to whole 16-head, 63-sector cylinders. Partition and format the image in the guest as needed.
+- **F7** in the utility receives a file from a PC running `tools/sdput.py --serve DIR`. Auto tries Wi-Fi then USB. Network accepts an optional IPv4 address and port. The BIOS verifies the copy by reading it back and comparing CRC-32 with the PC. **Esc** cancels the transfer.
+- **System Information** lists PCI devices, mounted images, SD capacity, free space and clock, the firmware version, and Pico, HDMI, EDID and RTC status.
 
 ## `FP486.CFG`
 
@@ -26,8 +29,10 @@ Setup uses the [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8
 | `BOOT2=` | Second boot device. Remaining devices follow HDD, FDD, CD order with duplicates skipped. |
 | `NUMLOCK=` | `Off` (default) or `On` |
 | `VIDEO=` | `60` (default) or `70` for native VGA retrace in faster modes. HDMI stays at 60 Hz. |
-| `SB_TYPE=` | `3` (SB 2.0), `4` (SB Pro 2) or `6` (SB16). Omitted SB fields retain their current hardware settings. |
+| `SB_TYPE=` | `3` (SB 2.0), `4` (SB Pro 2) or `6` (SB16). Guest tools update the configured SB fields when changing resources. Omitted fields retain their current hardware settings. |
 | `SB_IRQ=` / `SB_DMA=` / `SB_HDMA=` | IRQ 2, 5, 7 or 10. DMA 0, 1 or 3. High DMA 5, 6, 7 or `Shared` for the low channel. |
+| `FDD_RO=On` | Write protect the floppy mounted at startup. Defaults to off. |
+| `SYNTH_VOL=` | Line volume when loading the synth, 0 to 7 (default 6). |
 | `SYNTH=` | SD path to a 4 MiB `.PAK` from `tools/synth_pack.py` to load at startup |
 | `WLAN_SSID=` / `WLAN_KEY=` | 2.4 GHz Wi-Fi network joined by the Pico at power-on (open or WPA2-Personal) |
 | `WLAN_MODE=N` | Allow 802.11n on that network. Omit for 802.11b/g (default). |

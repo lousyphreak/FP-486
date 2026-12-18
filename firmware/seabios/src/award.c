@@ -20,6 +20,7 @@
 #include "util.h"
 #include "x86.h"
 #include "award_logo.h"
+#include "../../dos/fp486/wlan.h"
 
 #define ATTR_NORMAL         0x1f
 #define ATTR_TITLE          0x1f
@@ -302,25 +303,23 @@ award_error(const char *msg)
 }
 
 enum {
-    DATE, TIME, HDD, PRIMARY_SLAVE, CD, SECONDARY_SLAVE, FDD, DRIVE_B,
-    BASE_MEM, EXT_MEM, TOTAL_MEM, FIRST, SECOND, THIRD, NUMLOCK,
-    VIDEO, SOUND, IRQ, DMA8, DMA16, SYNTH, SSID, KEY, RADIO, SCAN
+    DATE, TIME, HDD, CD, FDD, PROTECT, FDDLIST, CDLIST, BASE_MEM, EXT_MEM, TOTAL_MEM,
+    FIRST, SECOND, THIRD, NUMLOCK,
+    VIDEO, SOUND, IRQ, DMA8, DMA16, SYNTH, VOLUME, START_SYNTH, STOP_SYNTH,
+    SSID, KEY, RADIO, SCAN, JOIN, DISCONNECT, FORGET, MANAGER
 };
 
 struct award_field {
     const char *name, *key, *fallback;
-    const char *choices[5];
+    const char *choices[9];
 };
 
 static const struct award_field Fields[] = {
     [DATE] = { "Date (mm:dd:yy)" },
     [TIME] = { "Time (hh:mm:ss)" },
-    [HDD] = { "IDE Primary Master", "HDD", "HDD.IMG" },
-    [PRIMARY_SLAVE] = { "IDE Primary Slave" },
-    [CD] = { "IDE Secondary Master", "CD", "CD.CUE / CD.ISO" },
-    [SECONDARY_SLAVE] = { "IDE Secondary Slave" },
-    [FDD] = { "Drive A", "FDD", "FDD.IMG" },
-    [DRIVE_B] = { "Drive B" },
+    [HDD] = { "IDE Primary Master (HDD)", "HDD" },
+    [CD] = { "IDE Secondary Master (CD)", "CD" },
+    [FDD] = { "Drive A (Floppy)", "FDD" },
     [BASE_MEM] = { "Base Memory" },
     [EXT_MEM] = { "Extended Memory" },
     [TOTAL_MEM] = { "Total Memory" },
@@ -338,6 +337,15 @@ static const struct award_field Fields[] = {
     [KEY] = { "Wireless Key", "WLAN_KEY", "" },
     [RADIO] = { "Wireless Mode", "WLAN_MODE", "G", { "G", "N" } },
     [SCAN] = { "Scan for Networks" },
+    [JOIN] = { "Connect Now" },
+    [DISCONNECT] = { "Disconnect Now" },
+    [FORGET] = { "Forget Startup Network" },
+    [VOLUME] = { "Synth Line Volume", "SYNTH_VOL", "6", { "0", "1", "2", "3", "4", "5", "6", "7" } },
+    [START_SYNTH] = { "Load and Start Now" },
+    [STOP_SYNTH] = { "Stop Now" },
+    [PROTECT] = { "Floppy Write Protect", "FDD_RO", "Off", { "Off", "On" } },
+    [FDDLIST] = { "Floppy Image List", "FDDLIST", "" },
+    [CDLIST] = { "CD-ROM Image List", "CDLIST", "" },
 };
 
 static int
@@ -406,6 +414,8 @@ award_labels(int id)
     }
 }
 
+static void award_volume(int level);
+
 static const char *
 award_choose(int id, int delta, int row)
 {
@@ -425,8 +435,14 @@ award_choose(int id, int delta, int row)
         award_popup(Fields[id].name, labels, n, sel, row);
     if (choice < 0 || choice == sel)
         return NULL;
-    if (!boot)
-        return qmtech_set(Fields[id].key, Fields[id].choices[choice]);
+    if (!boot) {
+        const char *error = qmtech_set(Fields[id].key, Fields[id].choices[choice]);
+        if (!error && id == VIDEO && inl(VIDEO_TIMING) <= 1)
+            outl(choice, VIDEO_TIMING);
+        if (!error && id == VOLUME)
+            award_volume(choice);
+        return error;
+    }
     for (int i = 0; i < 3; i++)
         if (order[i] == choice)
             order[i] = sel;
@@ -556,80 +572,132 @@ award_network(const char *ssid)
     return error ?: qmtech_set("WLAN_KEY", "");
 }
 
-static const char *
-award_input(int id)
+static int
+award_text(const char *title, char *value, int max, int secret)
 {
-    char value[65] = {};
-    int max = id == SSID ? 32 : 64;
-    int n = 0;
+    int n = strlen(value);
     for (;;) {
         award_notice("");
-        award_popup_title(3, 74, 11, Fields[id].name, ATTR_VALUE);
-        for (int i = 0; i < n; i++)
-            award_vga_put(12, 7+i, id == KEY ? '*' : value[i], ATTR_NORMAL);
-        award_vga_put(12, 7+n, '_', ATTR_VALUE);
-        award_popup_title(3, 74, 13, "Enter to replace   Empty to clear   Esc to cancel", ATTR_HELP);
+        award_popup_title(3, 74, 11, title, ATTR_VALUE);
+        int start = n > 64 ? n-64 : 0;
+        for (int i = start; i < n; i++)
+            award_vga_put(12, 7+i-start, secret ? '*' : value[i], ATTR_NORMAL);
+        award_vga_put(12, 7+n-start, '_', ATTR_VALUE);
+        award_popup_title(3, 74, 13, "Enter: Accept    Ctrl-U: Clear    Esc: Cancel", ATTR_HELP);
         int k = award_key(), ch = k & 255;
         if (k >> 8 == 1)
-            return NULL;
+            return 0;
         if (k >> 8 == 0x1c) {
             value[n] = 0;
-            if (n && (value[0] == ' ' || value[n-1] == ' '))
-                return "FP486.CFG trims outer spaces";
-            return id == SSID ? award_network(value) : qmtech_set("WLAN_KEY", value);
+            return 1;
         }
         if (ch == 8 && n)
             n--;
-        if (ch == ';')
-            return "A semicolon starts a comment in FP486.CFG";
+        if (ch == 21)
+            n = 0;
         if (ch >= 32 && ch < 127 && n < max)
             value[n++] = ch;
     }
 }
 
 static const char *
+award_input(int id)
+{
+    char value[CFG_PATH] = "";
+    if (id != KEY)
+        award_value(id, value);
+    int max = id == SSID ? 32 : id == KEY ? 64 : 246;
+    if (!award_text(Fields[id].name, value, max, id == KEY))
+        return NULL;
+    int n = strlen(value);
+    if (strchr(value, ';') || (n && (value[0] == ' ' || value[n-1] == ' ')))
+        return "FP486.CFG cannot store semicolons or outer spaces";
+    if (id == KEY && n && n < 8)
+        return "Enter 8 to 64 characters or leave blank for an open network";
+    return id == SSID ? award_network(value) : qmtech_set(Fields[id].key, value);
+}
+
+static const char *
 award_scan(void)
 {
-    u8 status = inb(WLAN_CONTROL);
-    if (status == 0xff || !(status & QMTECH_PICO_LINK))
-        return "Pico link down";
     award_notice("Scanning for wireless networks...");
-    outb(1, WLAN_CONTROL);
-    outb(4, WLAN_DATA);
-    outb(2, WLAN_CONTROL);
-    u32 end = irqtimer_calc(10000);
-    while (!(inb(WLAN_CONTROL) & 2)) {
-        if (irqtimer_check(end))
-            return "No reply from Pico";
-        yield_toirq();
-    }
-    u8 reply[1024];
-    for (int i = 0; i < 6; i++)
-        reply[i] = inb(WLAN_DATA);
-    int len = reply[2] | (reply[3] << 8);
-    if (reply[4] != 4 || reply[5] || len < 7 || len > sizeof(reply))
-        return "Wireless scan failed";
-    for (int i = 6; i < len; i++)
-        reply[i] = inb(WLAN_DATA);
-    char names[28][33];
+    struct wlan_network networks[28];
+    char names[28][64];
     const char *choices[28];
-    int n = 0;
-    for (int i = 0; i < reply[6] && 7 + 36*(i+1) <= len; i++) {
-        u8 *entry = reply + 7 + 36*i;
-        int size = entry[3];
-        if (!size || size > 32)
+    int count = wlan_scan(networks, ARRAY_SIZE(networks)), n = 0;
+    if (count < 0)
+        return "Wireless scan failed";
+    for (int i = 0; i < count; i++) {
+        struct wlan_network *w = &networks[i];
+        if (!*w->ssid || strchr(w->ssid, ';') || *w->ssid == ' ' || w->ssid[strlen(w->ssid)-1] == ' ')
             continue;
-        memcpy(names[n], entry + 4, size);
-        names[n][size] = 0;
-        if (strchr(names[n], ';') || names[n][0] == ' ' || names[n][size-1] == ' ')
-            continue;
+        snprintf(names[n], sizeof(names[n]), "%s  (%s  Ch %u  %d dBm)",
+                 w->ssid, w->security, w->channel, w->rssi);
         choices[n] = names[n];
-        n++;
+        networks[n++] = *w;
     }
     if (!n)
         return "No wireless networks found";
     int sel = award_popup("Startup Network", choices, n, 0, 3);
-    return sel < 0 ? NULL : award_network(choices[sel]);
+    return sel < 0 ? NULL : award_network(networks[sel].ssid);
+}
+
+static const char *
+award_connect(void)
+{
+    char ssid[CFG_PATH], key[CFG_PATH], mode[CFG_PATH];
+    award_value(SSID, ssid);
+    award_value(KEY, key);
+    award_value(RADIO, mode);
+    if (!*ssid)
+        return "Select a network first";
+    award_notice("Connecting...");
+    qmtech_wlan_connect(ssid, key, mode);
+    u32 end = irqtimer_calc(15000);
+    do {
+        if (get_keystroke(300) == 1)
+            return NULL;
+        struct wlan_info w;
+        if (wlan_query(&w, 36))
+            return "No answer from Pico";
+        if (w.state == W_CONNECTED && !strcmp(ssid, w.ssid))
+            return NULL;
+        if (w.state == W_BAD_AUTH)
+            return "Wrong wireless key";
+        if (w.state == W_NO_NETWORK || w.state == W_FAILED || w.state == W_UNAVAILABLE)
+            return "Could not join network";
+    } while (!irqtimer_check(end));
+    return "Connection timed out";
+}
+
+static void
+award_wireless_status(void)
+{
+    struct wlan_info w;
+    char line[76];
+    if (wlan_query(&w, 18)) {
+        award_vga_write(13, 3, "Pico link unavailable", ATTR_HELP);
+        return;
+    }
+    snprintf(line, sizeof(line), "Radio  802.11%s  %s %s", w.allow_n ? "b/g/n" : "b/g",
+             wlan_state_name(w.state), w.ssid);
+    award_vga_write(13, 3, line, ATTR_VALUE);
+    snprintf(line, sizeof(line), "MAC    %02X:%02X:%02X:%02X:%02X:%02X", w.mac[0], w.mac[1],
+             w.mac[2], w.mac[3], w.mac[4], w.mac[5]);
+    award_vga_write(14, 3, line, ATTR_NORMAL);
+    if (w.state == W_CONNECTED) {
+        snprintf(line, sizeof(line), "Signal  %d dBm", w.rssi);
+        award_vga_write(14, 39, line, ATTR_NORMAL);
+    }
+    snprintf(line, sizeof(line), "RX     %u received, %u dropped", w.rx, w.rx_dropped);
+    award_vga_write(15, 3, line, ATTR_NORMAL);
+    snprintf(line, sizeof(line), "TX     %u sent, %u failed", w.tx, w.tx_failed);
+    award_vga_write(16, 3, line, ATTR_NORMAL);
+    if (w.nic_base) {
+        snprintf(line, sizeof(line), "NIC    RTL8029 at %Xh   IRQ %u   NE2000 0x60 %u 0x%X",
+                 w.nic_base, w.nic_irq, w.nic_irq, w.nic_base);
+        award_vga_write(17, 3, line, ATTR_NORMAL);
+    }
 }
 
 static const char *
@@ -661,14 +729,240 @@ award_file_match(int id, FILINFO *file)
     if (!ext)
         return 0;
     switch (id) {
-    case CD: return qmtech_same(ext, ".ISO") || qmtech_same(ext, ".CUE");
+    case CDLIST: case CD: return qmtech_same(ext, ".ISO") || qmtech_same(ext, ".CUE");
     case SYNTH: return qmtech_same(ext, ".PAK");
-    case FDD: return qmtech_floppy_type(file->fsize/512) > 0 && !(file->fsize % 512);
+    case FDDLIST: case FDD: return qmtech_floppy_type(file->fsize/512) > 0 && !(file->fsize % 512);
     default: return file->fsize >= 16*63*512 && !(file->fsize % 512)
                  && qmtech_floppy_type(file->fsize/512) < 0
                  && (qmtech_same(ext, ".IMG") || qmtech_same(ext, ".HDD")
                      || qmtech_same(ext, ".IMA") || qmtech_same(ext, ".DSK"));
     }
+}
+
+void
+award_transfer_status(char *line)
+{
+    while (*line == '\n')
+        line++;
+    if (!*line)
+        return;
+    char *end = strchr(line, '\n');
+    if (end)
+        *end = 0;
+    award_vga_fill(13, 3, 74, ATTR_NORMAL);
+    award_vga_write(13, 3, line, ATTR_VALUE);
+}
+
+void
+award_transfer_progress(const char *what, u32 done, u32 size, u32 ticks)
+{
+    char line[74];
+    u32 pct = done == size ? 100 : done / ((size-1)/100 + 1);
+    snprintf(line, sizeof(line), "%s %u%%   %u / %u KiB    %u KiB/s", what, pct,
+             done/1024, size/1024, ticks ? (done/1024)*182/10/ticks : 0);
+    award_vga_fill(15, 3, 74, ATTR_NORMAL);
+    award_vga_write(15, 3, line, ATTR_NORMAL);
+    for (int i = 0; i < 70; i++)
+        award_vga_put(17, 5+i, i < pct*70/100 ? 219 : 176, ATTR_VALUE);
+}
+
+static const char *
+award_fetch(const char *dir)
+{
+    static const char *const modes[] = { "Auto (Network, then USB)", "Network", "USB / COM1" };
+    char source[CFG_PATH] = "", path[CFG_PATH], server[22] = "";
+    int mode = award_popup("Transfer from PC", modes, 3, 0, 4);
+    if (mode < 0 || (mode == 1 && !award_text("Server IP[:port] or blank for discovery",
+                                            server, sizeof(server)-1, 0)))
+        return NULL;
+    if (!award_text("File on PC (sdput.py --serve DIR)", source, CFG_PATH-1, 0) || !*source)
+        return NULL;
+    const char *leaf = source;
+    for (char *p = source; *p; p++)
+        if (*p == '/' || *p == '\\')
+            leaf = p+1;
+    if (strlen(dir) + strlen(leaf) >= sizeof(path))
+        return "Path too long";
+    snprintf(path, sizeof(path), "%s%s", dir, leaf);
+    if (!award_text("Destination on SD Card", path, CFG_PATH-1, 0) || !*path)
+        return NULL;
+    if (!f_stat(path, NULL)) {
+        if (qmtech_mounted(path) || qmtech_same(path, CFG_FILE))
+            return "File in use";
+        if (!award_confirm("Replace existing file on SD card?"))
+            return NULL;
+    }
+    award_draw_frame("Transfer from PC", 1);
+    char line[75];
+    award_vga_write(5, 3, "From PC", ATTR_NORMAL);
+    award_vga_write(6, 5, strtcpy(line, source, 71), ATTR_VALUE);
+    award_vga_write(8, 3, "To SD Card", ATTR_NORMAL);
+    award_vga_write(9, 5, strtcpy(line, path, 71), ATTR_VALUE);
+    award_vga_write(13, 3, "Looking for sdput.py...", ATTR_VALUE);
+    award_vga_write(22, 3, "Esc: Cancel", ATTR_NORMAL);
+    const char *error = qmtech_fetch(source, path, mode, server);
+    award_vga_fill(22, 2, 76, ATTR_NORMAL);
+    award_vga_write(22, 3, error ?: "Copied and verified (CRC-32)", ATTR_VALUE);
+    award_vga_write(23, 3, "Press any key to return", ATTR_NORMAL);
+    award_key();
+    return NULL;
+}
+
+static const char *
+award_new_image(const char *path)
+{
+    static const char *const types[] = { "1.44 MB Floppy", "720 KB Floppy", "2.88 MB Floppy", "Hard Disk" };
+    static const u32 floppy[] = { 1474560, 737280, 2949120 };
+    int type = award_popup("Create Blank Image", types, 4, 0, 4);
+    if (type < 0)
+        return NULL;
+    u32 bytes;
+    if (type == 3) {
+        char text[5] = "";
+        if (!award_text("Hard disk size in MiB (1-4095)", text, 4, 0))
+            return NULL;
+        u32 mb = 0;
+        for (char *p = text; *p; p++) {
+            if (*p < '0' || *p > '9')
+                return "Invalid size";
+            mb = mb*10 + *p-'0';
+        }
+        if (!mb || mb > 4095)
+            return "Invalid size";
+        bytes = DIV_ROUND_UP(mb * 2048, 1008) * 1008 * 512;
+    } else {
+        bytes = floppy[type];
+    }
+    FIL f;
+    FRESULT r = f_open(&f, path, FA_WRITE | FA_CREATE_NEW);
+    if (r)
+        return qmtech_fs_error(r);
+    award_notice("Allocating contiguous space...");
+    r = f_expand(&f, bytes, 1);
+    // FatFs allocates without clearing old card data.
+    const char *error = r ? "No contiguous free space of that size" : NULL;
+    if (!error) {
+        u8 *zero = malloc_tmp(16384);
+        memset(zero, 0, 16384);
+        award_draw_frame("Create Blank Image", 1);
+        award_vga_write(22, 3, "Esc: Cancel", ATTR_NORMAL);
+        u32 start = irqtimer_calc(0);
+        for (u32 done = 0; done < bytes; ) {
+            UINT n = bytes-done > 16384 ? 16384 : bytes-done, put;
+            if (f_write(&f, zero, n, &put) || put != n) {
+                error = "Image write failed";
+                break;
+            }
+            done += n;
+            if (!(done % 262144) || done == bytes) {
+                if (get_keystroke(0) == 1) {
+                    error = "Cancelled";
+                    break;
+                }
+                award_transfer_progress("Clearing", done, bytes, irqtimer_calc(0)-start);
+            }
+        }
+        free(zero);
+    }
+    if (f_close(&f) || error) {
+        f_unlink(path);
+        return error ?: "Image write failed";
+    }
+    return NULL;
+}
+
+static const char *
+award_file_action(int scan, const char *dir, const char *selected)
+{
+    if (scan == 0x41)
+        return award_fetch(dir);
+    char old[CFG_PATH], path[CFG_PATH];
+    int pos = strlen(dir);
+    if (scan == 0x3c || scan == 0x53) {
+        if (!*selected)
+            return NULL;
+        if (pos + strlen(selected) >= sizeof(old))
+            return "Path too long";
+        snprintf(old, sizeof(old), "%s%s", dir, selected);
+        if (qmtech_same(old, CFG_FILE) || qmtech_mounted(old))
+            return "File in use. Eject the image first.";
+        if (scan == 0x53)
+            return award_confirm("Delete selected item from the card?") ? qmtech_change_file(old, "") : NULL;
+    }
+    strtcpy(path, dir, sizeof(path));
+    const char *title = scan == 0x3c ? "Rename to" : scan == 0x3f ? "New directory" : "Image filename (include .IMG)";
+    if (!award_text(title, path+pos, sizeof(path)-pos-1, 0) || !path[pos])
+        return NULL;
+    if (strchr(path+pos, '/') || strchr(path+pos, '\\') || strchr(path+pos, ';'))
+        return "Enter a single file or directory name";
+    if (scan == 0x3c)
+        return qmtech_change_file(old, path);
+    if (scan == 0x3f)
+        return qmtech_fs_error(f_mkdir(path));
+    return award_new_image(path);
+}
+
+static const char *
+award_pick(int id, const char *path)
+{
+    const char *error;
+    if (id == SYNTH) {
+        FIL pack;
+        int model;
+        if (f_open(&pack, path, FA_READ))
+            return "Pack not found";
+        error = award_synth_header(&pack, &model);
+        f_close(&pack);
+    } else if (id == CD || id == CDLIST) {
+        error = qmtech_cd_setup(path, 0);
+    } else {
+        u32 bytes, sector;
+        error = qmtech_extent(path, &bytes, &sector);
+        if (!error && id != HDD && (bytes % 512 || qmtech_floppy_type(bytes/512) < 0))
+            return "Expected 720 KB, 1.44 MB or 2.88 MB";
+    }
+    if (error)
+        return error;
+    if (id == CDLIST || id == FDDLIST) {
+        char list[CFG_PATH];
+        award_value(id, list);
+        int n = strlen(list);
+        if (strchr(path, ',') || n + !!n + strlen(path) > 246)
+            return "List full or filename contains a comma";
+        if (n)
+            list[n++] = ',';
+        strtcpy(list+n, path, sizeof(list)-n);
+        return qmtech_set(Fields[id].key, list);
+    }
+    return qmtech_set(Fields[id].key, path);
+}
+
+static const char *
+award_cycle(int id, int delta)
+{
+    char list[CFG_PATH], path[CFG_PATH], *items[16];
+    qmtech_startup_path(id == CD ? SLOT_CD : SLOT_FDD, path);
+    award_value(id == CD ? CDLIST : FDDLIST, list);
+    int n = 0, current = -1;
+    for (char *p = list, *next; p && n < ARRAY_SIZE(items); p = next) {
+        next = strchr(p, ',');
+        if (next)
+            *next++ = 0;
+        while (*p == ' ')
+            p++;
+        char *end = p + strlen(p);
+        while (end > p && end[-1] == ' ')
+            *--end = 0;
+        if (!*p)
+            continue;
+        if (qmtech_same(p, path))
+            current = n;
+        items[n++] = p;
+    }
+    if (!n)
+        return "Image list empty";
+    int index = current < 0 ? (delta > 0 ? 0 : n-1) : (current+n+delta)%n;
+    return award_pick(id, items[index]);
 }
 
 static const char *
@@ -678,19 +972,25 @@ award_browse(int id)
         return QmtechCardError;
     char path[CFG_PATH] = "";
     int pos = 0, sel = 0, top = 0;
+    int manager = id == MANAGER;
     DIR dir;
     FILINFO f;
+    char info[76] = "";
+    const char *markers[15] = {};
+    int refresh = 1;
     for (;;) {
         if (f_opendir(&dir, path))
             return "Cannot open directory";
-        award_draw_frame("Select Image on SD Card", 1);
+        award_draw_frame(manager ? "SD Card Utility" : Fields[id].name, 1);
+        if (manager && refresh)
+            qmtech_card_info(info, sizeof(info));
         award_vga_write(3, 3, pos > 74 ? path + pos - 74 : pos ? path : "/", ATTR_VALUE);
         int count = 0;
         char selected[CFG_PATH] = "";
         int folder = 0;
         FRESULT r;
         while (!(r = f_readdir(&dir, &f)) && *f.fname) {
-            if (!award_file_match(id, &f))
+            if ((f.fattrib & (AM_HID | AM_SYS)) || (!manager && !award_file_match(id, &f)))
                 continue;
             if (count >= top && count < top+15) {
                 int row = 5 + count - top;
@@ -701,7 +1001,21 @@ award_browse(int id)
                     award_vga_fill(row, 2, 76, a);
                 }
                 char line[61];
-                award_vga_write(row, 3, strtcpy(line, f.fname, sizeof(line)), a);
+                if (manager) {
+                    int i = count-top;
+                    if (refresh) {
+                        markers[i] = "";
+                        if (!(f.fattrib & AM_DIR) && f.fsize && pos+strlen(f.fname) < sizeof(path)) {
+                            strtcpy(path+pos, f.fname, sizeof(path)-pos);
+                            u32 bytes, sector;
+                            markers[i] = qmtech_mounted(path) ?:
+                                (qmtech_extent(path, &bytes, &sector) ? "Frag" : "");
+                            path[pos] = 0;
+                        }
+                    }
+                    award_vga_write(row, 58, markers[i], a);
+                }
+                award_vga_write(row, 3, strtcpy(line, f.fname, manager ? 55 : sizeof(line)), a);
                 char size[15];
                 snprintf(size, sizeof(size), "%u KiB", (unsigned)f.fsize/1024);
                 award_vga_write(row, 65, f.fattrib & AM_DIR ? "<DIR>" : size, a);
@@ -712,41 +1026,48 @@ award_browse(int id)
         if (r)
             return "Directory read error";
         if (!count)
-            award_vga_write(5, 3, "No matching files", ATTR_HELP);
-        award_vga_write(22, 3, "Enter Select     Backspace Parent     PgUp/PgDn Scroll     Esc Cancel", ATTR_NORMAL);
+            award_vga_write(5, 3, manager ? "Empty directory" : "No matching files", ATTR_HELP);
+        if (manager) {
+            award_vga_write(20, 3, info, ATTR_VALUE);
+            award_vga_write(20, 48, "Enter:Open   Frag:Fragmented", ATTR_HELP);
+            award_vga_write(22, 2, "F2:Rename  F5:Mkdir  F6:New Image  F7:From PC  Del:Delete  Backspace:Parent", ATTR_NORMAL);
+        } else {
+            award_vga_write(20, 3, id == CDLIST || id == FDDLIST ? "Append image to list" :
+                            "Select startup image", ATTR_HELP);
+            award_vga_write(22, 3, "Enter:Select     Backspace:Parent     PgUp/PgDn:Scroll     Esc:Cancel", ATTR_NORMAL);
+        }
         char line[74];
         award_vga_write(23, 3, strtcpy(line, selected, sizeof(line)), ATTR_VALUE);
         int scan = award_key() >> 8;
         if (scan == 1)
             return NULL;
-        if (scan == 0x0e && pos) {
+        refresh = 1;
+        if (manager && (scan == 0x3c || scan == 0x3f || scan == 0x40 || scan == 0x41 || scan == 0x53)) {
+            const char *error = award_file_action(scan, path, selected);
+            if (error)
+                award_error(error);
+            else if (scan == 0x53 && sel && sel == count-1)
+                top = --sel/15*15;
+        } else if (scan == 0x0e && pos) {
             pos--;
             while (pos && path[pos-1] != '/')
                 pos--;
             path[pos] = 0;
             top = sel = 0;
         } else if (scan == 0x1c && count) {
-            if (pos + strlen(selected) + !!folder >= sizeof(path) || strchr(selected, ';'))
+            if (pos + strlen(selected) + !!folder >= sizeof(path) || (!manager && strchr(selected, ';')))
                 return "That path does not fit in FP486.CFG";
             strtcpy(path+pos, selected, sizeof(path)-pos);
             if (!folder) {
-                const char *error;
-                if (id == SYNTH) {
-                    FIL pack;
-                    int model;
-                    if (f_open(&pack, path, FA_READ))
-                        return "Pack not found";
-                    error = award_synth_header(&pack, &model);
-                    f_close(&pack);
-                } else if (id == CD) {
-                    error = qmtech_cd_setup(path, 0);
-                } else {
-                    u32 bytes, sector;
-                    error = qmtech_extent(path, &bytes, &sector);
-                }
-                if (error)
-                    return error;
-                return qmtech_set(Fields[id].key, path);
+                if (!manager)
+                    return award_pick(id, path);
+                u32 bytes, sector;
+                const char *error = qmtech_extent(path, &bytes, &sector);
+                if (!error)
+                    snprintf(line, sizeof(line), "%u bytes   First sector %u", bytes, sector);
+                award_error(error ?: line);
+                path[pos] = 0;
+                continue;
             }
             pos += strlen(selected);
             path[pos++] = '/';
@@ -755,45 +1076,141 @@ award_browse(int id)
         } else if (count) {
             if (scan == 0x48 || scan == 0x50)
                 sel = (sel + count + (scan == 0x48 ? -1 : 1)) % count;
+            if (scan == 0x47 || scan == 0x4f)
+                sel = scan == 0x47 ? 0 : count-1;
             if (scan == 0x49 || scan == 0x51)
                 sel = scan == 0x49 ? (sel < 15 ? 0 : sel-15) :
                     (sel+15 < count ? sel+15 : count-1);
-            if (sel < top || sel >= top+15)
+            refresh = sel < top || sel >= top+15;
+            if (refresh)
                 top = sel/15*15;
         }
     }
 }
 
 static const char *
-award_synth_start(FIL *f, int model)
+award_synth_stop(void)
 {
-    if (f_lseek(f, 0))
-        return "Seek failed";
+    if (inl(SYNTH_ID) != 0x544e5953)
+        return "Synth host unavailable";
     outl(inl(SYNTH_CONTROL) & 0x0e, SYNTH_CONTROL);
     u32 end = timer_calc(1000);
     while (inl(SYNTH_CONTROL) & 0x30)
         if (timer_check(end))
             return "Synth busy";
+    return NULL;
+}
+
+static void
+award_volume(int level)
+{
+    outb(0x2e, MIXER_INDEX);
+    outb((level << 5) | (level << 1), MIXER_DATA);
+}
+
+static const char *
+award_synth_start(FIL *f, int model)
+{
+    const char *error = award_synth_stop();
+    if (error || f_lseek(f, 0))
+        return error ?: "Seek failed";
     outl(0x80 | (model << 1), SYNTH_CONTROL);
-    outl(0, SYNTH_ADDRESS);
-    u32 *buf = malloc_tmp(16384);
+    u32 *buf = malloc_tmp(32768);
     if (!buf)
         return "Out of memory";
-    while (!f_eof(f)) {
+    for (u32 pos = 0; pos < 0x400000; pos += 16384) {
         UINT got;
         if (f_read(f, buf, 16384, &got) || got != 16384) {
-            free(buf);
-            return "Synth pack read failed";
+            error = "Synth pack read failed";
+            break;
         }
-        outsl(SYNTH_DATA, buf, got/4);
+        outl(pos, SYNTH_ADDRESS);
+        outsl(SYNTH_DATA, buf, 4096);
+        outl(pos, SYNTH_ADDRESS);
+        insl(SYNTH_DATA, buf+4096, 4096);
+        if (memcmp(buf, buf+4096, 16384) || (inl(SYNTH_CONTROL) & 0x40)) {
+            error = "Synth ROM verification failed";
+            break;
+        }
     }
     free(buf);
+    if (error)
+        return error;
+    award_volume(award_choice(VOLUME));
     outl(1 | (model << 1), SYNTH_CONTROL);
-    end = timer_calc(2000);
+    u32 end = timer_calc(2000);
     while (!(inl(SYNTH_CONTROL) & 0x10))
         if (timer_check(end))
             return "Synth did not start";
     return NULL;
+}
+
+static const char *
+award_load_pack(const char *path)
+{
+    FIL f;
+    if (f_open(&f, path, FA_READ))
+        return "Pack not found";
+    int model;
+    const char *error = award_synth_header(&f, &model) ?: award_synth_start(&f, model);
+    f_close(&f);
+    return error;
+}
+
+static u32
+award_synth_info(int index)
+{
+    outl(0x80000000 + 4*index, SYNTH_ADDRESS);
+    return inl(SYNTH_DATA);
+}
+
+static void
+award_synth_details(void)
+{
+    static const char *const names[] = { "SC-55 Mk I", "SC-55 Mk II", "SC-55 ST", "Unknown",
+        "MT-32 (2.0x)", "CM-32L / LAPC-I", "CM-32LN", "MT-32 (1.0x)" };
+    if (inl(SYNTH_ID) != 0x544e5953) {
+        award_vga_write(16, 3, "Synth host unavailable", ATTR_HELP);
+        return;
+    }
+    u32 s = inl(SYNTH_CONTROL);
+    int model = (s >> 1) & 7;
+    char line[75];
+    snprintf(line, sizeof(line), "%s %s   ROM %08Xh   Host v%u%s%s", names[model],
+             s & 16 ? "running" : s & 32 ? "starting" : "stopped",
+             award_synth_info(0), award_synth_info(5),
+             s & 1024 ? "  No SC-55" : "", s & 2048 ? "  No MT-32" : "");
+    award_vga_write(16, 3, line, ATTR_VALUE);
+    snprintf(line, sizeof(line), "%s %u   MIDI bytes refused %u",
+             model < 4 ? "Skipped frames" : "Late partials", award_synth_info(model < 4 ? 3 : 6),
+             award_synth_info(4));
+    award_vga_write(17, 3, line, ATTR_NORMAL);
+    if (s & 0x100) {
+        snprintf(line, sizeof(line), "CPU fault %06X", award_synth_info(1));
+        award_vga_write(18, 3, line, ATTR_VALUE);
+    }
+    if (s & 0x200) {
+        snprintf(line, sizeof(line), "Sub-CPU fault %04X", award_synth_info(2));
+        award_vga_write(18, 25, line, ATTR_VALUE);
+    }
+    if (s & 0x80)
+        award_vga_write(18, 46, "Model mismatch", ATTR_VALUE);
+    if (s & 0x40)
+        award_vga_write(18, 62, "Write refused", ATTR_VALUE);
+}
+
+static int
+award_sb_config(void)
+{
+    int config = 0;
+    for (int id = SOUND; id <= DMA16; id++) {
+        const char *s = Fields[id].choices[award_choice(id)];
+        int n = *s == 'S' ? config >> 8 : 0;
+        while (*s >= '0' && *s <= '9')
+            n = n * 10 + *s++ - '0';
+        config |= n << ((id - SOUND)*4);
+    }
+    return config;
 }
 
 static const char *SynthStatus;
@@ -805,32 +1222,15 @@ qmtech_apply_settings(void)
         SET_BDA(kbd_flag0, GET_BDA(kbd_flag0) | KF0_NUMACTIVE);
     if (inl(VIDEO_TIMING) <= 1)
         outl(award_choice(VIDEO), VIDEO_TIMING);
-    int config = 0;
-    for (int id = SOUND; id <= DMA16; id++) {
-        const char *s = Fields[id].choices[award_choice(id)];
-        int n = *s == 'S' ? config >> 8 : 0;
-        while (*s >= '0' && *s <= '9')
-            n = n * 10 + *s++ - '0';
-        config |= n << ((id - SOUND)*4);
-    }
+    int config = award_sb_config();
     if (config != inw(SB_CONFIG))
         outw(config, SB_CONFIG);
-
     char path[CFG_PATH];
     award_value(SYNTH, path);
-    if (!*path)
-        return;
-    printf("Loading %s...\n", path);
-    FIL f;
-    if (f_open(&f, path, FA_READ)) {
-        SynthStatus = "Pack not found";
-        return;
+    if (*path) {
+        printf("Loading %s...\n", path);
+        SynthStatus = award_load_pack(path) ?: "Running";
     }
-    int model;
-    SynthStatus = award_synth_header(&f, &model);
-    if (!SynthStatus)
-        SynthStatus = award_synth_start(&f, model) ?: "Running";
-    f_close(&f);
 }
 
 static const char *
@@ -840,8 +1240,6 @@ award_display(int id, char *buf)
         award_clock(id, buf);
         return buf;
     }
-    if (id == PRIMARY_SLAVE || id == SECONDARY_SLAVE || id == DRIVE_B)
-        return "None";
     if (id >= BASE_MEM && id <= TOTAL_MEM) {
         // LegacyRamSize excludes the temporary high tables until prepareboot.
         u32 total = QMTECH_DEVICE_MEMORY_BASE / 1024;
@@ -853,12 +1251,17 @@ award_display(int id, char *buf)
         qmtech_boot_order(order);
         return BootLabels[order[id-FIRST]];
     }
-    if (id == SCAN)
+    if (!Fields[id].key)
         return "Press Enter";
     if (Fields[id].choices[0])
         return award_labels(id)[award_choice(id)];
-    if (!award_value(id, buf) && (id == HDD || id == CD || id == FDD))
-        return QmtechMedia[id == HDD ? SLOT_HDD : id == CD ? SLOT_CD : SLOT_FDD] ?: "None";
+    if (id == HDD || id == FDD || id == CD) {
+        if (QmtechCardError)
+            return "None";
+        qmtech_startup_path(id == HDD ? SLOT_HDD : id == CD ? SLOT_CD : SLOT_FDD, buf);
+        return *buf ? buf : "None";
+    }
+    award_value(id, buf);
     if (id == KEY)
         return *buf ? "********" : "Open";
     return *buf ? buf : "None";
@@ -867,54 +1270,65 @@ award_display(int id, char *buf)
 static const char *
 award_edit(int id, int scan, int delta, int row)
 {
-    if (id == PRIMARY_SLAVE || id == SECONDARY_SLAVE || (id >= DRIVE_B && id <= TOTAL_MEM))
+    if (id >= BASE_MEM && id <= TOTAL_MEM)
         return NULL;
     if (id == DATE || id == TIME) {
         award_edit_clock(id);
         return NULL;
     }
+    if (id == STOP_SYNTH)
+        return award_synth_stop();
+    if (id == DISCONNECT)
+        return qmtech_disconnect() ? "Disconnect failed" : NULL;
     if (QmtechCardError)
         return QmtechCardError;
     if (id == SCAN)
         return award_scan();
     if (id == SSID || id == KEY)
         return award_input(id);
-    if (id == HDD || id == FDD || id == CD || id == SYNTH) {
-        static const char *const options[] = { "Select Image...", "None" };
-        int choice = scan == 0x53 ? 1 : award_popup(Fields[id].name, options, 2, 0, row);
-        if (choice < 0)
-            return NULL;
-        return choice ? qmtech_set(Fields[id].key, "") : award_browse(id);
+    if (id == JOIN)
+        return award_connect();
+    if (id == FORGET)
+        return award_network("");
+    if (id == START_SYNTH) {
+        char path[CFG_PATH];
+        award_value(SYNTH, path);
+        if (!*path)
+            return "Select a ROM pack first";
+        award_notice("Uploading and verifying ROM pack...");
+        return award_load_pack(path);
+    }
+    if (id == FDDLIST || id == CDLIST || id == HDD || id == FDD || id == CD || id == SYNTH) {
+        if (scan == 0x53)
+            return qmtech_set(Fields[id].key, "");
+        if (scan == 0x3c)
+            return award_input(id);
+        if (delta)
+            return award_cycle(id, delta);
+        return award_browse(id);
     }
     return award_choose(id, delta, row);
 }
 
+enum {
+    CMOS_PAGE, ADVANCED_PAGE, PERIPHERALS_PAGE, WLAN_PAGE,
+    SD_PAGE, INFO_PAGE, SAVE_SETUP, QUIT_SETUP
+};
+
 static const char *const Pages[] = {
-    "Standard CMOS Features", "Advanced BIOS Features", "Integrated Peripherals",
-    "Wireless LAN", "System Information", "Load Fail-Safe Defaults",
-    "Load Optimized Defaults", "IDE HDD Auto Detection", "Save & Exit Setup",
-    "Exit Without Saving"
+    [CMOS_PAGE] = "Standard CMOS Features",
+    [ADVANCED_PAGE] = "Advanced BIOS Features",
+    [PERIPHERALS_PAGE] = "Integrated Peripherals",
+    [WLAN_PAGE] = "Wireless LAN",
+    [SD_PAGE] = "SD Card Utility",
+    [INFO_PAGE] = "System Information",
+    [SAVE_SETUP] = "Save & Exit Setup",
+    [QUIT_SETUP] = "Exit Without Saving",
 };
 
 static const char *const IdeNames[] = {
     "Primary Master", "Primary Slave", "Secondary Master", "Secondary Slave"
 };
-
-static void
-award_show_ide(void)
-{
-    award_draw_frame(Pages[7], 1);
-    for (int i = 0; i < 4; i++) {
-        char status[57];
-        const char *desc = i & 1 ? "Not detected" :
-            qmtech_drive_description(i ? SLOT_CD : SLOT_HDD) ?: "Not detected";
-        award_vga_write(5 + i*2, 3, IdeNames[i], ATTR_NORMAL);
-        award_vga_put(5 + i*2, 20, ':', ATTR_NORMAL);
-        award_vga_write(5 + i*2, 22, strtcpy(status, desc, sizeof(status)), ATTR_VALUE);
-    }
-    award_vga_write(22, 2, "Press any key to return", ATTR_NORMAL);
-    award_key();
-}
 
 static int
 award_pci(int row, int attr)
@@ -940,13 +1354,24 @@ award_pci(int row, int attr)
 static void
 award_info(void)
 {
-    award_draw_frame(Pages[4], 1);
+    award_draw_frame(Pages[INFO_PAGE], 1);
     award_pci(4, ATTR_NORMAL);
     for (int i = 0; i < 3; i++) {
         award_vga_write(14+i, 3, QmtechBootNames[i], ATTR_NORMAL);
         char buf[64];
         award_vga_write(14+i, 13, strtcpy(buf, QmtechMedia[i] ?: "None", sizeof(buf)), ATTR_VALUE);
     }
+    char line[76];
+    qmtech_card_info(line, sizeof(line));
+    award_vga_write(12, 3, "SD Card", ATTR_NORMAL);
+    award_vga_write(12, 13, line, ATTR_VALUE);
+    u8 status = inb(PICO_STATUS);
+    snprintf(line, sizeof(line), "Pico %s   HDMI %s   EDID %s   RTC %s%s",
+             status & 1 ? "up" : "down", status & 2 ? "connected" : "absent",
+             status & 4 ? "busy" : status & 8 ? "ready" : "idle",
+             status & 32 ? "write error" : status & 16 ? "set" : "not set",
+             status & 64 ? "   Reset pending" : "");
+    award_vga_write(19, 3, status == 255 ? "Pico unavailable" : line, ATTR_VALUE);
     award_vga_write(18, 3, "SeaBIOS", ATTR_NORMAL);
     award_vga_write(18, 13, VERSION, ATTR_VALUE);
     award_vga_write(22, 2, "Press any key to return", ATTR_NORMAL);
@@ -956,13 +1381,12 @@ award_info(void)
 static const char *const FieldHelp[] = {
     [DATE] = "Set the system date",
     [TIME] = "Set the system time",
-    [PRIMARY_SLAVE] = "Not detected",
-    [SECONDARY_SLAVE] = "Not detected",
-    [DRIVE_B] = "Not detected",
     [BASE_MEM] = "Base memory detected during POST",
     [EXT_MEM] = "Extended memory detected during POST",
     [TOTAL_MEM] = "Total memory detected during POST",
-    [FDD] = "Enter: Select 720K, 1.44M or 2.88M floppy image   Del: Empty drive",
+    [HDD] = "Enter: Browse for hard disk image   Del: None",
+    [CD] = "Enter: Browse for ISO or CUE   +/-: Cycle CD list   Del: None",
+    [FDD] = "Enter: Browse for floppy image   +/-: Cycle floppy list   Del: None",
     [FIRST] = "Select the first boot device",
     [SECOND] = "Select the second boot device",
     [THIRD] = "Select the third boot device",
@@ -976,6 +1400,15 @@ static const char *const FieldHelp[] = {
     [SSID] = "Enter the startup SSID. Changing networks clears the saved key.",
     [KEY] = "Enter a new wireless key. Leave blank for an open network.",
     [RADIO] = "Allow 802.11n or use the default 802.11b/g mode",
+    [VOLUME] = "Line input volume, 0 (mute) to 7 (full)",
+    [START_SYNTH] = "Load selected pack now and verify the full ROM by readback",
+    [STOP_SYNTH] = "Stop the running synth without changing the startup pack",
+    [PROTECT] = "Write protect the startup floppy image",
+    [FDDLIST] = "Enter: Append image   F2: Edit comma-separated list   Del: Clear list",
+
+    [JOIN] = "Try the selected network, key and mode now. F10 saves changes.",
+    [DISCONNECT] = "Disconnect the Pico now. Startup settings are unchanged.",
+    [FORGET] = "Clear startup network and key on F10",
     [SCAN] = "Search for 2.4 GHz networks with the Pico",
 };
 
@@ -993,7 +1426,7 @@ award_row(int row, const char *label, const char *value, int selected)
 static int
 award_page(int page)
 {
-    static const int start[] = { DATE, FIRST, VIDEO, SSID, SCAN+1 };
+    static const int start[] = { DATE, FIRST, VIDEO, SSID, MANAGER };
     int begin = start[page], count = start[page+1] - begin;
     int sel = 0;
     for (;;) {
@@ -1017,11 +1450,26 @@ award_page(int page)
             }
             award_row(4+i, Fields[id].name, value, i == sel);
         }
+        if (begin == SSID)
+            award_wireless_status();
+        if (begin == VIDEO) {
+            int sb = award_sb_config();
+            char line[64], hdma[8] = "";
+            if ((sb & 15) == 6)
+                snprintf(hdma, sizeof(hdma), " H%d", sb >> 12);
+            snprintf(line, sizeof(line), "SET BLASTER=A220 I%d D%d%s P330 T%d",
+                     (sb >> 4) & 15, (sb >> 8) & 15, hdma, sb & 15);
+            award_vga_write(14, 3, line, ATTR_VALUE);
+            award_synth_details();
+        }
         int id = begin + sel;
         award_vga_write(22, 2, "Esc:Return  \x18\x19:Select  Enter:Select  +/-:Change  F10:Save&Exit", ATTR_NORMAL);
-        const char *help = FieldHelp[id];
-        if (id == CD || id == HDD)
-            help = qmtech_drive_description(id == CD ? SLOT_CD : SLOT_HDD) ?: "Not detected";
+        const char *help = FieldHelp[id == CDLIST ? FDDLIST : id];
+        if (id == CD || id == HDD) {
+            char desc[74];
+            const char *drive = qmtech_drive_description(id == CD ? SLOT_CD : SLOT_HDD);
+            award_vga_write(17, 3, strtcpy(desc, drive ?: "Not detected", sizeof(desc)), ATTR_HELP);
+        }
         char hint[77];
         award_vga_write(23, 2, strtcpy(hint, help, sizeof(hint)), ATTR_HELP);
         int k;
@@ -1031,6 +1479,12 @@ award_page(int page)
                 award_clock(j, buf);
                 award_vga_write(4+j, 32, buf, sel == j ? ATTR_SELECT : ATTR_VALUE);
             }
+        }
+        while (k < 0 && begin == SSID) {
+            for (int i = 13; i <= 17; i++)
+                award_vga_fill(i, 2, 76, ATTR_NORMAL);
+            award_wireless_status();
+            k = get_keystroke_full(1000);
         }
         if (k < 0)
             k = award_key();
@@ -1044,9 +1498,11 @@ award_page(int page)
         if (scan == 0x4f || scan == 0x51)
             sel = scan == 0x51 && sel+8 < count ? sel+8 : count-1;
         int delta = (k & 255) == '+' ? 1 : (k & 255) == '-' ? -1 : 0;
-        int file = id == HDD || id == CD || id == FDD || id == SYNTH;
-        if (scan == 0x1c || (file && scan == 0x53) ||
-            (delta && (Fields[id].choices[0] || (id >= FIRST && id <= THIRD)))) {
+        int list = id == FDDLIST || id == CDLIST;
+        int removable = id == CD || id == FDD;
+        int file = list || removable || id == HDD || id == SYNTH;
+        if (scan == 0x1c || (file && scan == 0x53) || (list && scan == 0x3c) ||
+            (delta && (removable || Fields[id].choices[0] || (id >= FIRST && id <= THIRD)))) {
             const char *error = award_edit(id, scan, delta, 4+sel);
             if (error)
                 award_error(error);
@@ -1058,11 +1514,13 @@ static void
 award_ui(void)
 {
     int sel = 0;
+    u32 timing = inl(VIDEO_TIMING);
+    const int rows = ARRAY_SIZE(Pages)/2;
     for (;;) {
         award_draw_frame("CMOS SETUP UTILITY - Copyright (C) 2020-2026, MoeRain Software Developments", 0);
         for (int i = 0; i < ARRAY_SIZE(Pages); i++) {
-            int x = i < 5 ? 2 : 41;
-            award_draw_main_item(Pages[i], x, x+1, 4+i%5, i == sel);
+            int x = i < rows ? 2 : 41;
+            award_draw_main_item(Pages[i], x, x+1, 4+i%rows, i == sel);
         }
         award_vga_put(12, 0, 0xcc, ATTR_BOX);
         award_vga_put(12, 79, 0xb9, ATTR_BOX);
@@ -1071,48 +1529,35 @@ award_ui(void)
         award_vga_write(13, 2, "Esc : Quit", ATTR_NORMAL);
         award_vga_write(13, 30, "\x18\x19\x1b\x1a : Select Item", ATTR_NORMAL);
         award_vga_write(15, 2, "F10 : Save & Exit Setup", ATTR_NORMAL);
-        award_vga_write(23, 2, QmtechCardError ?: "FP-486 : FP486.CFG on SD card (persistent)", ATTR_HELP);
+        const char *hint = sel == SD_PAGE ? "Manage files, create disk images and transfer files from a PC" :
+            sel == CMOS_PAGE ? "Set date, time and startup drive images" : "FP-486 : FP486.CFG on SD card (persistent)";
+        award_vga_write(23, 2, QmtechCardError ?: hint, ATTR_HELP);
         int scan = award_key() >> 8;
         if (scan == 0x4b || scan == 0x4d)
-            sel = sel%5 + (scan == 0x4d ? 5 : 0);
+            sel = sel%rows + (scan == 0x4d ? rows : 0);
         if (scan == 0x48 || scan == 0x50)
-            sel = sel/5*5 + (sel + (scan == 0x48 ? 4 : 1)) % 5;
-        int action = scan == 0x44 ? 8 : scan == 1 ? 9 : scan == 0x1c ? sel : -1;
+            sel = sel/rows*rows + (sel + (scan == 0x48 ? rows-1 : 1)) % rows;
+        int action = scan == 0x44 ? SAVE_SETUP : scan == 1 ? QUIT_SETUP : scan == 0x1c ? sel : -1;
         if (action < 0)
             continue;
-        if (action < 4) {
+        if (action < SD_PAGE) {
             if (!award_page(action))
                 continue;
-            action = 8;
+            action = SAVE_SETUP;
         }
-        if (action == 4)
+        if (action == INFO_PAGE)
             award_info();
-        if (action == 5 || action == 6) {
-            int safe = action == 5;
-            if (!award_confirm(safe ? "Load BIOS Defaults (Y/N)?" : "Load Setup Defaults (Y/N)?"))
-                continue;
-            for (int i = FIRST; i < SYNTH; i++) {
-                if (i == THIRD)
-                    continue;
-                const char *value = Fields[i].fallback;
-                if (i == FIRST)
-                    value = safe ? "FDD" : "HDD";
-                if (i == SECOND)
-                    value = safe ? "HDD" : "CD";
-                if (i == NUMLOCK && !safe)
-                    value = "On";
-                const char *error = qmtech_set(Fields[i].key, value);
-                if (error) {
-                    award_error(error);
-                    break;
-                }
-            }
+        if (action == SD_PAGE) {
+            const char *error = award_browse(MANAGER);
+            if (error)
+                award_error(error);
         }
-        if (action == 7)
-            award_show_ide();
-        if (action == 9 && award_confirm("Quit Without Saving (Y/N)?"))
+        if (action == QUIT_SETUP && award_confirm("Quit Without Saving (Y/N)?")) {
+            if (timing <= 1)
+                outl(timing, VIDEO_TIMING);
             return;
-        if (action == 8) {
+        }
+        if (action == SAVE_SETUP) {
             const char *error = qmtech_save();
             if (error) {
                 award_error(error);

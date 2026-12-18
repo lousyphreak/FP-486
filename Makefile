@@ -706,7 +706,7 @@ $(SEABIOS_OUT)/.config: firmware/seabios.config $(SEABIOS)/src/Kconfig $(SEABIOS
 	cp $< $@
 	$(MAKE) -C $(SEABIOS) OUT=$(SEABIOS_OUT)/ KCONFIG_CONFIG=$@ olddefconfig
 
-build/bios/boot.bin build/bios/vga.bin &: $(SEABIOS_OUT)/.config $(FATFS_DIR)/fetched firmware/dos/fp486/ffconf.h $(shell find $(SEABIOS)/src $(SEABIOS)/scripts $(SEABIOS)/vgasrc -type f ! -name '*.pyc') $(SEABIOS)/.version $(SEABIOS)/Makefile
+build/bios/boot.bin build/bios/vga.bin &: $(SEABIOS_OUT)/.config $(FATFS_DIR)/fetched $(addprefix firmware/dos/fp486/,ffconf.h fetch.c netlink.c usblink.c link.h wlan.c wlan.h) $(shell find $(SEABIOS)/src $(SEABIOS)/scripts $(SEABIOS)/vgasrc -type f ! -name '*.pyc') $(SEABIOS)/.version $(SEABIOS)/Makefile
 	$(MAKE) -C $(SEABIOS) OUT=$(SEABIOS_OUT)/ KCONFIG_CONFIG=$(SEABIOS_OUT)/.config FATFS_DIR=$(abspath $(FATFS_DIR)) PYTHON='python3 -B' EXTRAVERSION=-qmtech-486 $(SEABIOS_OUT)/bios.bin $(SEABIOS_OUT)/vgabios.bin
 	mkdir -p $(@D)
 	cp $(SEABIOS_OUT)/bios.bin build/bios/boot.bin

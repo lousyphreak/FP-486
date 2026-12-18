@@ -17,4 +17,14 @@ const char *qmtech_cd_setup(const char *path, int mount);
 const char *qmtech_extent(const char *name, unsigned *bytes, unsigned *sector);
 void qmtech_boot_order(int *order);
 void qmtech_apply_settings(void);
+const char *qmtech_fs_error(int result);
+const char *qmtech_mounted(const char *path);
+const char *qmtech_fetch(const char *source, const char *path, int transport, const char *server);
+void award_transfer_status(char *line);
+void award_transfer_progress(const char *what, unsigned done, unsigned size, unsigned ticks);
+int qmtech_disconnect(void);
+void qmtech_startup_path(int slot, char *path);
+void qmtech_card_info(char *buf, int length);
+void qmtech_wlan_connect(const char *ssid, const char *key, const char *mode);
+const char *qmtech_change_file(const char *path, const char *name);
 #endif

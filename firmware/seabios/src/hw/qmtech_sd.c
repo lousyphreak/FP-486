@@ -77,11 +77,18 @@ disk_read(BYTE drive, BYTE *buf, LBA_t lba, UINT count)
 DRESULT
 disk_write(BYTE drive, const BYTE *buf, LBA_t lba, UINT count)
 {
-    // Configuration writes fit in one transfer.
-    if (!(qmtech_sd_request(SD_WRITE_CARD, lba, count) & SD_WRITE_DATA))
-        return RES_ERROR;
-    outsl(SD_DATA, (u32 *)buf, count * SD_SECTOR_WORDS);
-    return (qmtech_sd_wait() & 0xff00) ? RES_ERROR : RES_OK;
+    while (count) {
+        u32 n = count > SD_MAX_SECTORS ? SD_MAX_SECTORS : count;
+        if (!(qmtech_sd_request(SD_WRITE_CARD, lba, n) & SD_WRITE_DATA))
+            return RES_ERROR;
+        outsl(SD_DATA, (u32 *)buf, n * SD_SECTOR_WORDS);
+        if (qmtech_sd_wait() & 0xff00)
+            return RES_ERROR;
+        buf += n * DISK_SECTOR_SIZE;
+        lba += n;
+        count -= n;
+    }
+    return RES_OK;
 }
 
 DRESULT
@@ -111,6 +118,8 @@ get_fattime(void)
 static char
 qmtech_upper(char c)
 {
+    if (c == '\\')
+        return '/';
     return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
 }
 
@@ -136,7 +145,7 @@ qmtech_extent(const char *name, u32 *bytes, u32 *sector)
     f_close(&f);
     if (!*bytes || first < 2 || first >= Card.n_fatent)
         return "empty file or invalid first cluster";
-    u32 clusters = DIV_ROUND_UP(DIV_ROUND_UP(*bytes, DISK_SECTOR_SIZE), Card.csize);
+    u32 clusters = DIV_ROUND_UP(((*bytes - 1) / DISK_SECTOR_SIZE + 1), Card.csize);
     if (clusters > Card.n_fatent - first)
         return "file extends beyond the FAT32 data area";
     for (u32 cluster = first; clusters;) {
@@ -161,6 +170,52 @@ qmtech_extent(const char *name, u32 *bytes, u32 *sector)
         }
     }
     *sector = Card.database + (first - 2) * Card.csize;
+    return NULL;
+}
+
+const char *
+qmtech_fs_error(int result)
+{
+    switch (result) {
+    case FR_OK: return NULL;
+    case FR_EXIST: return "Name already in use";
+    case FR_INVALID_NAME: return "Invalid file name";
+    case FR_NO_FILE: case FR_NO_PATH: return "File or directory not found";
+    case FR_DENIED: return "Read-only, directory not empty or insufficient space";
+    default: return "SD card operation failed";
+    }
+}
+
+void
+qmtech_card_info(char *buf, int length)
+{
+    FATFS *fs;
+    DWORD clusters;
+    if (QmtechCardError || f_getfree("", &clusters, &fs)) {
+        strtcpy(buf, QmtechCardError ?: "Cannot read free space", length);
+        return;
+    }
+    u32 hz = inl(SD_CLOCK);
+    snprintf(buf, length, "%u MiB free / %u MiB   %u.%u MHz",
+             (u32)(clusters * fs->csize) >> 11, (inl(SD_LAST) >> 11) + 1,
+             hz / 1000000, hz / 100000 % 10);
+}
+
+const char *
+qmtech_mounted(const char *path)
+{
+    FIL f;
+    if (f_open(&f, path, FA_READ))
+        return NULL;
+    u32 start = Card.database + (f.obj.sclust - 2) * Card.csize;
+    int empty = !f_size(&f);
+    f_close(&f);
+    for (int i = 0; i < 3 && !empty; i++) {
+        qmtech_sd_request(SD_QUERY_SLOT | (i << 3), 0, 0);
+        u32 base = inl(SD_LBA), count = inl(SD_COUNT);
+        if (start - base < count || (count && QmtechMedia[i] && qmtech_same(path, QmtechMedia[i])))
+            return QmtechBootNames[i];
+    }
     return NULL;
 }
 
@@ -235,15 +290,8 @@ qmtech_set(const char *key, const char *value)
 }
 
 static const char *
-qmtech_load(void)
+qmtech_read_config(void)
 {
-    if (inl(SD_CONTROL) == 0xffffffff || disk_status(0))
-        return "SD card unavailable";
-    if (f_mount(&Card, "", 1) || Card.fs_type != FS_FAT32)
-        return "FAT32 volume not found";
-    Config = malloc_tmp(CFG_SIZE + 1);
-    if (!Config)
-        return "out of memory";
     Config[0] = 0;
     FIL f;
     FRESULT r = f_open(&f, CFG_FILE, FA_READ);
@@ -257,6 +305,19 @@ qmtech_load(void)
     f_close(&f);
     Config[ok ? got : 0] = 0;
     return ok ? NULL : "Cannot read " CFG_FILE " (max 4096 bytes)";
+}
+
+static const char *
+qmtech_load(void)
+{
+    if (inl(SD_CONTROL) == 0xffffffff || disk_status(0))
+        return "SD card unavailable";
+    if (f_mount(&Card, "", 1) || Card.fs_type != FS_FAT32)
+        return "FAT32 volume not found";
+    Config = malloc_tmp(CFG_SIZE + 1);
+    if (!Config)
+        return "out of memory";
+    return qmtech_read_config();
 }
 
 // Write a fresh contiguous file as the guest tools do. Keep the old
@@ -282,7 +343,7 @@ qmtech_save(void)
 }
 
 static const char *
-qmtech_mount_image(const char *name, u32 slot)
+qmtech_mount_image(const char *name, u32 slot, int ro)
 {
     u32 start, bytes;
     const char *error = qmtech_extent(name, &bytes, &start);
@@ -295,7 +356,7 @@ qmtech_mount_image(const char *name, u32 slot)
         return "expected 720 KB, 1.44 MB or 2.88 MB";
     if (!slot && sectors < 16 * 63)
         return "too small for the IDE drive";
-    if (!(qmtech_sd_request(SD_MOUNT_IMAGE | slot, start, sectors) & SD_MOUNTED))
+    if (!(qmtech_sd_request(SD_MOUNT_IMAGE | slot | (ro ? SD_READ_ONLY : 0), start, sectors) & SD_MOUNTED))
         return "image mount failed";
     if (slot == SD_FLOPPY)
         QmtechFloppyType = qmtech_floppy_type(sectors);
@@ -422,7 +483,7 @@ qmtech_wlan_string(const char *s, int max, u8 flags)
         outb(*s++, WLAN_DATA);
 }
 
-static void
+void
 qmtech_wlan_connect(const char *ssid, const char *key, const char *mode)
 {
     if (!ssid || !*ssid)
@@ -435,6 +496,17 @@ qmtech_wlan_connect(const char *ssid, const char *key, const char *mode)
 }
 
 void
+qmtech_startup_path(int slot, char *path)
+{
+    if (qmtech_get(QmtechBootNames[slot], path, CFG_PATH, ""))
+        return;
+    const char *fallback = slot == SLOT_HDD ? "HDD.IMG" : slot == SLOT_FDD ? "FDD.IMG" :
+        !f_stat("CD.CUE", NULL) ? "CD.CUE" : "CD.ISO";
+    if (!f_stat(fallback, NULL))
+        strtcpy(path, fallback, CFG_PATH);
+}
+
+void
 qmtech_sd_setup(void)
 {
     QmtechCardError = qmtech_load();
@@ -442,20 +514,20 @@ qmtech_sd_setup(void)
         printf("%s\n", QmtechCardError);
         return;
     }
+    char ro[5];
+    qmtech_get("FDD_RO", ro, sizeof(ro), "Off");
     for (int i = 0; i < 3; i++) {
         char path[CFG_PATH];
-        const char *fallback = i == SLOT_HDD ? "HDD.IMG" : i == SLOT_FDD ? "FDD.IMG" :
-            !f_stat("CD.CUE", NULL) ? "CD.CUE" : "CD.ISO";
-        int specified = qmtech_get(QmtechBootNames[i], path, sizeof(path), fallback);
+        qmtech_startup_path(i, path);
         const char *error = i == SLOT_CD ? qmtech_cd_setup(path, 1) :
-            *path ? qmtech_mount_image(path, i << 3) : NULL;
+            *path ? qmtech_mount_image(path, i << 3, i == SLOT_FDD && qmtech_same(ro, "On")) : NULL;
         // The system disk stays locked until a full reset.
         if (i == SLOT_HDD)
             qmtech_sd_request(SD_LOCK_SLOT, 0, 0);
-        if (error && (specified || !f_stat(path, NULL))) {
+        if (error) {
             printf("%s: %s\n", path, error);
             QmtechMedia[i] = error;
-        } else if (*path && !error) {
+        } else if (*path) {
             QmtechMedia[i] = znprintf(CFG_PATH, "%s", path);
             printf("Mounted %s as %s\n", path, QmtechBootNames[i]);
         }
@@ -467,4 +539,77 @@ qmtech_sd_setup(void)
     qmtech_get("WLAN_MODE", mode, sizeof(mode), "");
     qmtech_wlan_connect(ssid, key, mode);
     qmtech_apply_settings();
+}
+
+// A directory rename also changes the prefix of paths below it. Treat the
+// media lists as comma-separated paths, the other keys as one path each.
+static const char *
+qmtech_repath(const char *old, const char *name)
+{
+    static const char *const keys[] = { "HDD", "FDD", "CD", "SYNTH", "FDDLIST", "CDLIST" };
+    for (int i = 0; i < ARRAY_SIZE(keys); i++) {
+        char src[CFG_PATH], dest[CFG_PATH] = "";
+        if (!qmtech_get(keys[i], src, sizeof(src), ""))
+            continue;
+        int changed = 0, pos = 0;
+        for (char *p = src, *next; p; p = next) {
+            next = i >= 4 ? strchr(p, ',') : NULL;
+            if (next)
+                *next++ = 0;
+            while (*p == ' ')
+                p++;
+            int n = 0;
+            while (old[n] && qmtech_upper(old[n]) == qmtech_upper(p[n]))
+                n++;
+            const char *prefix = "";
+            if (!old[n] && (!p[n] || qmtech_upper(p[n]) == '/')) {
+                changed = 1;
+                if (!*name)
+                    continue;
+                prefix = name;
+                p += n;
+            }
+            if (pos + !!pos + strlen(prefix) + strlen(p) >= sizeof(dest))
+                return "New path too long";
+            if (pos)
+                dest[pos++] = ',';
+            strtcpy(dest+pos, prefix, sizeof(dest)-pos);
+            pos += strlen(prefix);
+            strtcpy(dest+pos, p, sizeof(dest)-pos);
+            pos += strlen(p);
+        }
+        if (changed) {
+            const char *error = qmtech_set(keys[i], dest);
+            if (error)
+                return error;
+        }
+    }
+    return NULL;
+}
+
+// File operations take effect immediately. Apply their path changes to
+// both copies without committing other pending Setup edits.
+const char *
+qmtech_change_file(const char *path, const char *name)
+{
+    char *pending = Config;
+    int dirty = ConfigChanged;
+    char *saved = malloc_tmp(CFG_SIZE + 1);
+    if (!saved)
+        return "Out of memory";
+    Config = saved;
+    ConfigChanged = 0;
+    const char *error = qmtech_read_config() ?: qmtech_repath(path, name);
+    if (!error)
+        error = qmtech_fs_error(*name ? f_rename(path, name) : f_unlink(path));
+    if (!error)
+        error = qmtech_save();
+    if (!error && !dirty)
+        memcpy(pending, saved, strlen(saved)+1);
+    free(saved);
+    Config = pending;
+    ConfigChanged = dirty;
+    if (!error && dirty)
+        error = qmtech_repath(path, name);
+    return error;
 }
