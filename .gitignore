@@ -1,5 +1,7 @@
 /build/
+/vivado_featurestore.json
 /media/windows/
+/media/os2/
 /tools/s3dos/
 /result.json
 __pycache__/
