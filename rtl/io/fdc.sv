@@ -175,7 +175,8 @@ module fdc #(
 
     // The drives, by physical unit.
     logic [7:0] d_head [2], d_track [2], d_sect [2], d_last [2], d_max [2];
-    logic d_dbl [2], d_ro [2], d_changed [2], d_inserted [2];
+    logic d_dbl [2], d_ro [2], d_inserted [2];
+    logic disk_changed;
     logic [1:0] d_rate [2];
     logic [3:0] d_perp [2];
     logic [31:0] sectors;
@@ -365,6 +366,7 @@ module fdc #(
             timer0 <= 0;
             timer1 <= 0;
             sectors <= 0;
+            disk_changed <= 1;
             for (int d = 0; d < 2; d++) begin
                 d_head[d] <= 0;
                 d_track[d] <= 0;
@@ -373,7 +375,6 @@ module fdc #(
                 d_max[d] <= d == 0 ? 8'hff : 8'h00;
                 d_dbl[d] <= 0;
                 d_ro[d] <= 1;
-                d_changed[d] <= 1;
                 d_inserted[d] <= 0;
                 d_rate[d] <= 0;
                 d_perp[d] <= 0;
@@ -392,7 +393,7 @@ module fdc #(
                     if (mount_pending) begin
                         // fd_change_cb(): a new medium, or none.
                         mount_pending <= 0;
-                        d_changed[0] <= 1;
+                        disk_changed <= 1;
                         sectors <= image_sectors;
                         if (image_sectors == 0) begin
                             d_inserted[0] <= 0;
@@ -407,6 +408,9 @@ module fdc #(
                             d_max[0] <= g.max_track;
                             d_dbl[0] <= g.double_sided;
                             d_rate[0] <= g.rate;
+                            // A seek must not depend on a sector from the previous disk.
+                            d_sect[0] <= 1;
+                            d_head[0] <= 0;
                         end
                     end else if (acc_pending) begin
                         in_lane <= 1;
@@ -455,7 +459,10 @@ module fdc #(
                                         state <= phase == PH_EXECUTION ? S_PIO_READ : S_RESULT_READ;
                                 end
                                 7: begin
-                                    rb <= d_changed[phys] ? 8'h80 : 8'h00;
+                                    // Only the selected, motor-enabled drive can assert
+                                    // DISK CHANGE. OS/2 probes its polarity with motors off.
+                                    rb <= {dor[1:0] == {1'b0, boot_select} &&
+                                           (boot_select ? dor[5] : dor[4]) && disk_changed, 7'b0};
                                 end
                                 default: ;
                             endcase
@@ -975,7 +982,7 @@ module fdc #(
                     end
                 end
                 S_READID: begin
-                    if (dsr[1:0] != d_rate[phys])
+                    if (!d_inserted[phys] || dsr[1:0] != d_rate[phys])
                         stop(SR0_ABNTERM, SR1_MA, 8'h00, 0, S_YIELD);
                     else
                         stop(8'h00, 8'h00, 8'h00, 0, S_YIELD);
@@ -1034,8 +1041,8 @@ module fdc #(
                     if (lin_new != lin_cur) begin
                         d_head[seek_drive] <= seek_head;
                         if (d_track[seek_drive] != seek_track) begin
-                            if (d_inserted[seek_drive])
-                                d_changed[seek_drive] <= 0;
+                            if (d_inserted[seek_drive] && seek_ret != S_RESET_DRIVE1)
+                                disk_changed <= 0;
                             r = 1;
                         end
                         d_track[seek_drive] <= seek_track;

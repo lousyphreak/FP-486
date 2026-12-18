@@ -6,10 +6,11 @@
 // when the testbench calls fref_dma_run() with the channel's byte count
 // and a memory buffer that stands for the channel's address range.
 //
-// One change from QEMU: a controller reset drops DREQ, as the board's
+// A controller reset drops DREQ, as the board's
 // controller does. QEMU keeps it held and ignores the DMA controller's calls
 // until the next transfer. fdctrl_reset() is fdc.c's only caller of
-// timer_del(), which drops it here.
+// timer_del(), which drops it here. Model the board's drive-select wiring
+// and removable media below, outside QEMU's controller implementation.
 #include "qemu/osdep.h"
 #include "fdc.c"
 #include "fdc_ref.h"
@@ -105,6 +106,8 @@ void fref_init(void) {
     pick_drive_type(drive);
     fd_revalidate(drive);
     fdctrl_reset(&controller, 0);
+    // No data rate can produce a valid READ ID on an empty drive.
+    controller.drives[0].media_rate = controller.drives[1].media_rate = 0xff;
     dreq = false;
 }
 
@@ -114,23 +117,38 @@ void fref_insert(uint8_t *image, uint32_t sectors, int read_only) {
     disk.inserted = true;
     disk.read_only = read_only;
     fd_change_cb(&controller.drives[0], true, NULL);
+    controller.drives[0].head = 0;
+    controller.drives[0].sect = 1;
 }
 
 void fref_eject(void) {
     disk.inserted = false;
     fd_change_cb(&controller.drives[0], false, NULL);
+    controller.drives[0].media_rate = 0xff;
 }
 
 uint8_t fref_read(int reg) {
     reg &= 7;
     // isa-fdc maps 3F1h-3F5h and 3F7h.
     if (reg == 0 || reg == 6) return 0xff;
+    if (reg == 7) {
+        // Only physical drive 0 is wired. DOR selects it independently
+        // of the unit in the last command sent to the FIFO.
+        int unit = (controller.tdr & FD_TDR_BOOTSEL) >> 2;
+        if ((controller.dor & 3) != unit || !(controller.dor & (0x10 << unit)))
+            return 0;
+        return controller.drives[0].media_changed ? FD_DIR_DSKCHG : 0;
+    }
     return fdctrl_read(&controller, reg);
 }
 void fref_write(int reg, uint8_t value) {
     reg &= 7;
     if (reg == 0 || reg == 6) return;
+    // QEMU recalibrates on controller reset. No step pulse reaches the
+    // physical drive when writing DOR or DSR.
+    bool changed = controller.drives[0].media_changed;
     fdctrl_write(&controller, reg, value);
+    if (reg == 2 || reg == 4) controller.drives[0].media_changed = changed;
 }
 int fref_irq(void) { return irq_line.level; }
 int fref_dreq(void) { return dreq; }

@@ -34,9 +34,8 @@ MUTATIONS = [
      "                                    dor[2] <= 1;\n", "                                    rb <= msr;\n"
      "                                    dsr[6] <= 0;\n"),
     ("DOR read without the selected drive", "rb <= dor | 8'(cur_drv);", "rb <= dor;"),
-    ("DIR shows drive 0", "rb <= d_changed[phys] ? 8'h80 : 8'h00;", "rb <= d_changed[0] ? 8'h80 : 8'h00;"),
-    ("seek keeps the disk change flag", "                            if (d_inserted[seek_drive])\n"
-     "                                d_changed[seek_drive] <= 0;\n", ""),
+    ("DIR ignores motor enable", "(boot_select ? dor[5] : dor[4]) && disk_changed", "disk_changed"),
+    ("seek keeps the disk change flag", "disk_changed <= 0;", "disk_changed <= 1;"),
     ("reset SENSE INTERRUPT counts from C1", "8'hc0 + 8'd4 - 8'(reset_sensei)", "8'hc0 + 8'd3 - 8'(reset_sensei)"),
     ("result status 0 without the head", "{status0[7:3], d_head[phys] != 0, 1'b0, cur_drv}",
      "{status0[7:3], 1'b0, 1'b0, cur_drv}"),

@@ -508,7 +508,15 @@ floppy_media_sense(struct drive_s *drive_gf)
 int
 floppy_media_changed(void)
 {
-    return CONFIG_QMTECH_486 && (inb(PORT_FD_DIR) & 0x80);
+    if (!CONFIG_QMTECH_486)
+        return 0;
+    // DIR is driven only while A is selected with its motor enabled.
+    // Sample it without changing the BIOS motor timeout or reset state.
+    u8 dor = inb(PORT_FD_DOR);
+    outb((dor & ~FLOPPY_DOR_DSEL_MASK) | FLOPPY_DOR_MOTOR_A, PORT_FD_DOR);
+    u8 change = inb(PORT_FD_DIR) & 0x80;
+    outb(dor, PORT_FD_DOR);
+    return change;
 }
 
 // The media type for a floppy image: 720 KB, 1.44 MB or 2.88 MB 3.5".
