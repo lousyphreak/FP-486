@@ -303,8 +303,10 @@ int cmd_fdd(int argc, char **argv)
             out("%s: %s\n", path, error);
             return 1;
         }
-        if (save)
+        if (save) {
             cfg_set("FDD", path);
+            cfg_set("FDD_RO", read_only ? "On" : NULL);
+        }
     } else {
         struct slot s;
         const char *name;

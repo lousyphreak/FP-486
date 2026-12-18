@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "card.h"
+#include "cfg.h"
 #include "fp486.h"
 
 /* ---- Sound Blaster -------------------------------------------------------- */
@@ -62,6 +63,36 @@ void show_sound(void)
     show_blaster(inpw(SB_CONFIG), 0);
 }
 
+/* Setup can override individual resources at POST. Keep just those
+ * overrides in sync. Without a startup file the FPGA retains the choice. */
+int sb_configure(unsigned config)
+{
+    static const char *const keys[] = { "SB_TYPE", "SB_IRQ", "SB_DMA", "SB_HDMA" };
+    int i;
+    const char *error = cfg_load();
+    if (!error) {
+        for (i = 0; i < 4; i++) {
+            unsigned n = config >> (4 * i) & 15;
+            char text[8];
+            const char *value, *saved = cfg_get(keys[i]);
+            if (!saved)
+                continue;
+            sprintf(text, "%u", n);
+            value = i == 3 && n < 4 ? "Shared" : text;
+            if (stricmp(saved, value))
+                cfg_set(keys[i], value);
+        }
+        error = cfg_save();
+        if (error) {
+            cfg_forget();
+            out("%s: %s\n", CFG_NAME, error);
+            return 1;
+        }
+    }
+    outpw(SB_CONFIG, config);
+    return 0;
+}
+
 int cmd_sb(int argc, char **argv)
 {
     unsigned config = inpw(SB_CONFIG);
@@ -85,7 +116,8 @@ int cmd_sb(int argc, char **argv)
         changed = 1;
     }
     if (changed) {
-        outpw(SB_CONFIG, config);
+        if (sb_configure(config))
+            return 1;
         config = inpw(SB_CONFIG);
         if (!reset_dsp())
             outs("The DSP did not answer its reset.");

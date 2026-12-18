@@ -660,13 +660,13 @@ static void sound_show(void)
 
 static void work_sb(struct job *job)
 {
-    outpw(SB_CONFIG, (unsigned)job->n);
+    job->rc = sb_configure((unsigned)job->n);
 }
 
 static void sb_done(struct job *job)
 {
-    (void)job;
-    ExitWindowsEx(EWX_REBOOT, 0);
+    if (!job->rc)
+        ExitWindowsEx(EWX_REBOOT, 0);
 }
 
 static void sb_apply(void)

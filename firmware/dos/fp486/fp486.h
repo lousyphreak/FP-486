@@ -94,6 +94,7 @@ int cmd_put(int argc, char **argv);
 int cmd_get(int argc, char **argv);
 int cmd_fetch(int argc, char **argv);
 int cmd_cfg(int argc, char **argv);
+int sb_configure(unsigned config);
 int cmd_sb(int argc, char **argv);
 int cmd_synth(int argc, char **argv);
 int cmd_video(int argc, char **argv);
