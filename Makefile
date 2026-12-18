@@ -105,7 +105,7 @@ bitstream: $(BITSTREAM)
 WATCOM ?= /opt/watcom
 dos: build/dos/FP486.EXE
 
-# FP486.EXE reads the SD card's FAT32 volume with ChaN's FatFs R0.15a
+# SeaBIOS and the board tools read the SD card's FAT32 volume with ChaN's FatFs R0.15a
 # (BSD-1-clause style), fetched and checked; its configuration is ours.
 # One fix: R0.15a looks for FSInfo's trail signature at offset 498, where the
 # FAT32 specification (and every formatter) puts it at 508, so it ignored the
@@ -114,7 +114,7 @@ FATFS_URL := http://elm-chan.org/fsw/ff/arc/ff15a.zip
 FATFS_SHA256 := 74737b1cafa1a67a3f722dd0d1a44767c5b54d37b6300ad3825a904cbe88fc3c
 FATFS_DIR := build/fatfs
 FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c video.c card.c cfg.c wlan.c fetch.c netlink.c usblink.c ui.c setup.c dosdir.c)
-FP486_HDR := $(wildcard firmware/dos/fp486/*.h) firmware/seabios/src/hw/qmtech_cue.h
+FP486_HDR := $(wildcard firmware/dos/fp486/*.h) firmware/seabios/src/hw/qmtech_cue.h firmware/seabios/src/hw/fp486_ports.h
 
 $(FATFS_DIR)/fetched:
 	rm -rf $(@D) && mkdir -p $(@D)
@@ -706,15 +706,15 @@ $(SEABIOS_OUT)/.config: firmware/seabios.config $(SEABIOS)/src/Kconfig $(SEABIOS
 	cp $< $@
 	$(MAKE) -C $(SEABIOS) OUT=$(SEABIOS_OUT)/ KCONFIG_CONFIG=$@ olddefconfig
 
-build/bios/boot.bin build/bios/vga.bin &: $(SEABIOS_OUT)/.config $(shell find $(SEABIOS)/src $(SEABIOS)/scripts $(SEABIOS)/vgasrc -type f ! -name '*.pyc') $(SEABIOS)/.version $(SEABIOS)/Makefile
-	$(MAKE) -C $(SEABIOS) OUT=$(SEABIOS_OUT)/ KCONFIG_CONFIG=$(SEABIOS_OUT)/.config PYTHON='python3 -B' EXTRAVERSION=-qmtech-486 $(SEABIOS_OUT)/bios.bin $(SEABIOS_OUT)/vgabios.bin
+build/bios/boot.bin build/bios/vga.bin &: $(SEABIOS_OUT)/.config $(FATFS_DIR)/fetched firmware/dos/fp486/ffconf.h $(shell find $(SEABIOS)/src $(SEABIOS)/scripts $(SEABIOS)/vgasrc -type f ! -name '*.pyc') $(SEABIOS)/.version $(SEABIOS)/Makefile
+	$(MAKE) -C $(SEABIOS) OUT=$(SEABIOS_OUT)/ KCONFIG_CONFIG=$(SEABIOS_OUT)/.config FATFS_DIR=$(abspath $(FATFS_DIR)) PYTHON='python3 -B' EXTRAVERSION=-qmtech-486 $(SEABIOS_OUT)/bios.bin $(SEABIOS_OUT)/vgabios.bin
 	mkdir -p $(@D)
 	cp $(SEABIOS_OUT)/bios.bin build/bios/boot.bin
 	python3 -c 'from pathlib import Path; Path("build/bios/vga.bin").write_bytes(Path("$(SEABIOS_OUT)/vgabios.bin").read_bytes().ljust(65536, b"\xff"))'
 
 # The VGA BIOS fills C0000-CFFFF, so the option ROM scan finds nothing after it.
 build/bios/firmware-vga.bin: build/bios/boot.bin build/bios/vga.bin tools/flash_image.py
-	python3 tools/flash_image.py $@ 0xf0000:build/bios/boot.bin 0xc0000:build/bios/vga.bin
+	python3 tools/flash_image.py $@ bios:build/bios/boot.bin 0xc0000:build/bios/vga.bin
 
 # The S3 BIOS (32 KiB) is padded to fill C0000-CFFFF as well. The rule
 # always runs and rewrites the file only when its contents change, so naming
@@ -727,7 +727,7 @@ build/bios/virge.bin: FORCE
 FORCE:
 
 build/bios/firmware.bin: build/bios/boot.bin build/bios/virge.bin tools/flash_image.py
-	python3 tools/flash_image.py $@ 0xf0000:build/bios/boot.bin 0xc0000:build/bios/virge.bin
+	python3 tools/flash_image.py $@ bios:build/bios/boot.bin 0xc0000:build/bios/virge.bin
 
 OPENFPGALOADER ?= openFPGALoader
 JTAG_CABLE ?= dirtyJtag

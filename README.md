@@ -6,7 +6,7 @@ FP-486 is a Kintex-7 FPGA motherboard, PCI chipset, and peripheral suite for a r
 
 ## Features
 
-- **CPU, Memory & Chipset:** Real 3.3 V PGA-169 486 at 33.3 MHz (or 40 MHz overclock), 224 MiB DDR3 RAM behind a 2-way 256 KiB write-back/write-combining cache, dual AT 8237A ISA DMA with hardware cache snooping, Intel i440FX + PIIX3 PCI chipset, and SeaBIOS loaded from quad-SPI flash at reset.
+- **CPU, Memory & Chipset:** Real 3.3 V PGA-169 486 at 33.3 MHz (or 40 MHz overclock), 224 MiB DDR3 RAM behind a 2-way 256 KiB write-back/write-combining cache, dual AT 8237A ISA DMA with hardware cache snooping, Intel i440FX + PIIX3 PCI chipset, and SeaBIOS loaded from quad-SPI flash at reset. Press **Del** or **F2** for [BIOS Setup](docs/software.md#bios-setup).
 - **Video:** S3 ViRGE/DX (`86C375`) 2D/3D PCI accelerator (`VIDEO=virge`, default, runs S3's video BIOS) or standalone VGA/VESA (`VIDEO=vga`, SeaVGABIOS), scaled to 1280×720 60 Hz HDMI.
 - **Storage:** Primary IDE ATA-4 hard disk + SFF-8038i bus-master DMA (`HDD.IMG`), secondary IDE ATAPI CD-ROM with streaming Red Book CD-DA audio (`CD.CUE`/`CD.ISO`, PicoRV32 firmware), and 82077AA floppy controller (`FDD.IMG`), all backed by contiguous images on a FAT32 microSD card.
 - **Sound & MIDI:** Switchable Sound Blaster 16 / Pro 2 / 2.0 DSP + CT1745 mixer + OPL3, intelligent-mode MPU-401, PC speaker, PS/2 keyboard volume keys, and cycle-accurate Roland SC-55 (Mk I/Mk II/ST) and MT-32 / CM-32L / LAPC-I synths (from user-supplied ROM dumps), resampled and mixed into 48 kHz HDMI audio.
@@ -42,7 +42,7 @@ git submodule update --init --recursive --depth 1
 
 ### Prerequisites
 
-- **BIOS (`make bios`):** GNU Make 4.3+ (grouped targets), x86-targeting GCC & GNU binutils, Python 3.
+- **BIOS (`make bios`):** GNU Make 4.3+ (grouped targets), x86-targeting GCC & GNU binutils, Python 3, `curl`, `unzip` and `sha256sum` for FatFs.
 - **FPGA bitstream (`make bitstream`):** Above plus RISC-V `clang`, `ld.lld`, `llvm-objcopy`, `llvm-size` (for `firmware/cdrom/`), and AMD Vivado 2026.1+ (built with 2026.2; the free Basic tier supports `xc7k325tffg676-1`, whereas Vivado 2025.2 and earlier require a paid/voucher license).
 - **Flashing (`make program`, `make flash`):** `openFPGALoader`.
 - **Pico 2 W firmware (`make pico`):** CMake, Arm GNU toolchain (`arm-none-eabi-gcc`), host C++ compiler, USB-enabled `picotool`.
@@ -141,6 +141,7 @@ FP-486 is licensed under the **GNU General Public License v3.0** ([LICENSE](LICE
 | Roland SC-55 & MT-32 cores | `rtl/audio/sc55/`, `rtl/audio/mt32/` | GPL-2.0-or-later |
 | ATAPI CD-ROM firmware (86Box port) | `firmware/cdrom/` | GPL-2.0-or-later |
 | SeaBIOS & SeaVGABIOS | `firmware/seabios/` | LGPL-3.0 / GPL-3.0 |
+| [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8f756ad) POST and Setup | `firmware/seabios/src/award.c`, `award_logo.h` | LGPL-3.0 |
 | HDMI transmitter (`hdl-util/hdmi`) | `rtl/video/hdmi/` | MIT / Apache-2.0 |
 | PicoRV32 | `rtl/cpu/picorv32.v` | ISC |
 | Pico SDK & `picotool` | `firmware/pico/pico-sdk/`, `picotool/` (submodules) | BSD-3-Clause |

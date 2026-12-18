@@ -11,7 +11,6 @@
 #include "blockcmd.h" // CDB_CMD_READ_10
 #include "byteorder.h" // be16_to_cpu
 #include "malloc.h" // malloc_fseg
-#include "fw/qmtech486.h" // QmtechBootFirst
 #include "output.h" // dprintf
 #include "pci.h" // pci_config_readb
 #include "pcidevice.h" // foreachpci
@@ -790,8 +789,6 @@ init_drive_atapi(struct atadrive_s *dummy, u16 *buffer)
                                   adrive->chan_gf->chanid,
                                   adrive->slave,
                                   &(adrive->drive.lchs));
-        if (CONFIG_QMTECH_486 && QmtechBootFirst == QMTECH_BOOT_CD)
-            prio = 99;
         boot_add_cd(&adrive->drive, desc, prio);
     }
 
@@ -844,9 +841,6 @@ init_drive_ata(struct atadrive_s *dummy, u16 *buffer)
     int prio = bootprio_find_ata_device(adrive->chan_gf->pci_tmp,
                                         adrive->chan_gf->chanid,
                                         adrive->slave);
-    // The QMTECH 486 board boots its hard disk before the floppy.
-    if (CONFIG_QMTECH_486 && prio < 0)
-        prio = 100;
     boot_lchs_find_ata_device(adrive->chan_gf->pci_tmp,
                               adrive->chan_gf->chanid,
                               adrive->slave,

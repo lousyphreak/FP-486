@@ -8,6 +8,8 @@
 #include "block.h" // struct drive_s
 #include "bregs.h" // struct bregs
 #include "config.h" // CONFIG_*
+#include "fw/qmtech486.h"
+#include "hw/qmtech_sd.h"
 #include "fw/paravirt.h" // qemu_cfg_show_boot_menu
 #include "hw/pci.h" // pci_bdf_to_*
 #include "hw/pcidevice.h" // struct pci_device
@@ -462,6 +464,23 @@ static int DefaultCDPrio     = 102;
 static int DefaultHDPrio     = 103;
 static int DefaultBEVPrio    = 104;
 
+// BOOT and BOOT2 store the first two devices. The third is implicit.
+// A one-shot boot changes only this invocation's order.
+void
+qmtech_boot_setup(void)
+{
+    int *prio[] = { &DefaultHDPrio, &DefaultFloppyPrio, &DefaultCDPrio };
+    int order[3];
+    qmtech_boot_order(order);
+    for (int i = 0; i < 3; i++)
+        *prio[order[i]] = 100 + i;
+    u32 once = inl(SD_BOOT);
+    if (once >= BOOT_HDD && once <= BOOT_CD) {
+        *prio[once - 1] = 99;
+        outl(0, SD_BOOT);
+    }
+}
+
 void
 boot_init(void)
 {
@@ -521,6 +540,19 @@ static struct hlist_head BootList VARVERIFY32INIT;
 #define IPL_TYPE_BEV         0x80
 #define IPL_TYPE_BCV         0x81
 #define IPL_TYPE_HALT        0xf0
+
+// The board has one drive of each type. Show the same IDENTIFY result
+// in Setup as in the one-shot menu.
+const char *
+qmtech_drive_description(int slot)
+{
+    static const int types[] = { IPL_TYPE_HARDDISK, IPL_TYPE_FLOPPY, IPL_TYPE_CDROM };
+    struct bootentry_s *entry;
+    hlist_for_each_entry(entry, &BootList, node)
+        if (entry->type == types[slot])
+            return entry->description;
+    return NULL;
+}
 
 static void
 bootentry_add(int type, int prio, u32 data, const char *desc)
@@ -697,8 +729,9 @@ interactive_bootmenu(void)
 {
     if (! CONFIG_BOOTMENU)
         return;
-    int show_boot_menu = romfile_loadint("etc/show-boot-menu",
-                                        CONFIG_QMTECH_486 ? 2 : 1);
+    if (CONFIG_QMTECH_486 && !award_post())
+        return;
+    int show_boot_menu = romfile_loadint("etc/show-boot-menu", 1);
     if (!show_boot_menu)
         return;
 
@@ -713,7 +746,7 @@ interactive_bootmenu(void)
     int menutime = romfile_loadint("etc/boot-menu-wait", DEFAULT_BOOTMENU_WAIT);
     int menukey = romfile_loadint("etc/boot-menu-key", 1);
     int scan_code;
-    if (menutime >= 0) {
+    if (!CONFIG_QMTECH_486 && menutime >= 0) {
         while (get_keystroke(0) >= 0)
             ;
 

@@ -508,8 +508,10 @@ fill_edd(struct segoff_s edd, struct drive_s *drive_fl)
 void
 block_setup(void)
 {
-    if (CONFIG_QMTECH_486)
+    if (CONFIG_QMTECH_486) {
         qmtech_sd_setup();
+        qmtech_boot_setup();
+    }
     floppy_setup();
     ata_setup();
     ahci_setup();

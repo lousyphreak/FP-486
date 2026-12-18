@@ -96,7 +96,9 @@ endif
 -include $(KCONFIG_CONFIG)
 
 ifeq ($(CONFIG_QMTECH_486),y)
-SRC32FLAT += fw/qmtech486.c hw/qmtech_sd.c
+FATFS_DIR ?= ../../build/fatfs
+CFLAGS32FLAT += -I$(FATFS_DIR)
+SRC32FLAT += fw/qmtech486.c hw/qmtech_sd.c award.c hw/qmtech_fat.c
 endif
 
 target-y :=

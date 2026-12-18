@@ -143,8 +143,6 @@ addFloppy(int floppyid, int ftype)
     char *desc = znprintf(MAXDESCSIZE, "Floppy [drive %c]", 'A' + floppyid);
     struct pci_device *pci = pci_find_class(PCI_CLASS_BRIDGE_ISA); /* isa-to-pci bridge */
     int prio = bootprio_find_fdc_device(pci, PORT_FD_BASE, floppyid);
-    if (CONFIG_QMTECH_486 && QmtechBootFirst == QMTECH_BOOT_FDD)
-        prio = 99;
     boot_add_floppy(drive, desc, prio);
 }
 
