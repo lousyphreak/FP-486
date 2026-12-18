@@ -191,10 +191,10 @@ build/os2/FP486PM.EXE build/os2/FP486IO.DLL &: $(WIN_DIR)/icons.py $(wildcard $(
 	        file entry.o $(addprefix file ,$(notdir $(PM_SRC:.c=.o)) ff.o ffunicode.o) import BOARDIO FP486IO.1 && \
 	    wrc -q -bt=os2 -i=. -i=$(abspath $(PM_DIR)) -fo=fp486.res $(abspath $(PM_DIR)/fp486.rc) ../FP486PM.EXE
 
-build/os2/FP486PM.IMG: build/os2/FP486PM.EXE build/os2/FP486IO.DLL $(PM_DIR)/INSTALL.CMD
+build/os2/FP486PM.IMG: build/os2/FP486PM.EXE build/os2/FP486IO.DLL $(PM_DIR)/INSTALL.CMD $(PM_DIR)/S3720.CMD
 	mkfs.fat -C $@.new 1440 -n FP486PM > /dev/null
 	mcopy -i $@.new $(filter build/%,$^) ::
-	mcopy -t -i $@.new $(PM_DIR)/INSTALL.CMD ::
+	mcopy -t -i $@.new $(filter %.CMD,$^) ::
 	mv $@.new $@
 
 pico:

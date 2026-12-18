@@ -99,7 +99,23 @@ The board runs one Roland synth at a time from user-owned ROM dumps:
    ```
    (Optionally add it to `AUTOEXEC.BAT`.)
 
-## 1280×720 S3 Drivers for Windows 3.1 and Windows 95
+## 1280×720 S3 drivers
 
 - [`tools/s3virge_720p.py`](../tools/s3virge_720p.py) patches S3's Windows 3.1 `S3VIRGE.DRV` (1.05.09) to offer native 1280×720 in place of 1280×1024.
 - [`tools/s3w95_720p.py`](../tools/s3w95_720p.py) patches S3's Windows 95 `S3_3.DRV` (3.42.02) to add 1280×720 and packages it with an HDMI monitor INF (`FP486MON.INF`) into a 1.44 MB driver floppy image.
+
+### OS/2 Warp
+
+[`S3720.CMD`](../firmware/os2/S3720.CMD) replaces the 1280×1024 desktop entries in S3 ViRGE/DX+GX 2.00.01 with native 1280×720 at 8, 16 and 24 bits per pixel. It patches the installed driver and adds an **FP-486 HDMI** monitor profile. The Board Manager installer leaves the display driver alone.
+
+1. Install S3's driver and start Warp in a lower resolution such as 800×600. Copy `S3720.CMD` from the `make os2` floppy to the boot drive.
+2. Restart and press **Alt+F1** when the white OS/2 block appears. Press **C** for the command prompt, run `S3720.CMD` from the directory where you copied it, then restart with **Ctrl+Alt+Del**.
+3. Open **System Setup → System → Screen**. Select **FP-486 HDMI** on page 2. On page 1 select 1280×720 with 256, 65,536 or 16,777,216 colors. Close the notebook and restart.
+
+To revert, select 800×600 and the **DEFAULT** monitor, then return to the **Alt+F1** command prompt. From `\OS2` on the boot drive run
+
+```bat
+copy DLL\IBMS332.720 DLL\IBMS332.DLL
+copy SVGADATA.720 SVGADATA.PMI
+copy PRIVATE.720 PRIVATE.DIF
+```
