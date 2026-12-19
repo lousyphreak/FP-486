@@ -134,13 +134,13 @@ static void refresh_drives(void)
 {
     int i;
     char text[320];
-    const char *hdd, *error = fs_open();
+    const char *hdd, *error = cfg_load();
     u32 once;
     if (error) {
         outs(error);
         return;
     }
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < SLOT_COUNT; i++) {
         struct slot slot;
         const char *name;
         slot_query(i, &slot);
@@ -151,7 +151,7 @@ static void refresh_drives(void)
             snprintf(text, sizeof(text), "%s%s", name, slot.read_only && i == SLOT_FDD ? " (read only)" : "");
         else
             snprintf(text, sizeof(text), "Sector %u", slot.base);
-        WinSetDlgItemText(drives, HDD + i, text);
+        WinSetDlgItemText(drives, i == SLOT_HDD2 ? HDD2 : HDD + i, text);
     }
     i = boot_first() - 1;
     once = in32(SD_BOOT);
@@ -159,8 +159,10 @@ static void refresh_drives(void)
         once = 0;
     WinCheckButton(system_page, ONCE, once != 0);
     select_item(system_page, BOOT, once ? (int)once - 1 : i);
-    hdd = cfg_get("HDD");
-    WinSetDlgItemText(system_page, NEXTBOOT, !hdd ? "HDD.IMG" : *hdd ? hdd : "(disabled)");
+    hdd = next_hdd(SLOT_HDD);
+    WinSetDlgItemText(system_page, NEXTBOOT, *hdd ? hdd : "(disabled)");
+    hdd = next_hdd(SLOT_HDD2);
+    WinSetDlgItemText(system_page, NEXTBOOT2, *hdd ? hdd : "(disabled)");
 }
 
 static void refresh_network(void)
@@ -238,7 +240,7 @@ static void worker(void *unused)
     else if (!scanning)
         fs_forget();
     memset(args, 0, sizeof(args));
-    if (!scanning && (!command || command == cmd_hdd || command == cmd_boot ||
+    if (!scanning && (!command || command == cmd_hdd || command == cmd_hdd2 || command == cmd_boot ||
                       command == cmd_cd || command == cmd_fdd || command == cmd_ren))
         refresh_drives();
     if (!scanning && (!command || command == cmd_put || command == cmd_fetch || command == cmd_del ||
@@ -320,6 +322,15 @@ static void media(Command cmd, const char *path)
     start(cmd, n);
 }
 
+static MRESULT EXPENTRY select_disk(HWND wnd, ULONG msg, MPARAM a, MPARAM b)
+{
+    if (msg == WM_COMMAND) {
+        WinDismissDlg(wnd, SHORT1FROMMP(a));
+        return 0;
+    }
+    return WinDefDlgProc(wnd, msg, a, b);
+}
+
 static void file_action(int id)
 {
     char name[320] = "", question[360];
@@ -354,9 +365,9 @@ static void file_action(int id)
         } else if (kind == KIND_FLOPPY || kind == KIND_CD) {
             media(kind == KIND_CD ? cmd_cd : cmd_fdd, args[0]);
         } else if (kind == KIND_HDD) {
-            snprintf(question, sizeof(question), "Use %s as the hard disk at the next startup?", name);
-            if (confirm(question))
-                start(cmd_hdd, 1);
+            ULONG choice = WinDlgBox(HWND_DESKTOP, dialog, select_disk, 0, SELECTDISK, NULL);
+            if (choice == HDD || choice == HDD2)
+                start(choice == HDD ? cmd_hdd : cmd_hdd2, 1);
         } else if (!stricmp(extension(name), ".PAK")) {
             if (confirm("Load this file into the MIDI synthesizer?"))
                 start(cmd_synth, 1);
@@ -407,10 +418,10 @@ static void action(int id)
     case BROWSE: WinSendMsg(book, BKM_TURNTOPAGE, MPFROMLONG(file_page), 0); break;
     case EJECTF: case NEXTDISK: media(cmd_fdd, id == EJECTF ? "/E" : "/NEXT"); break;
     case EJECTC: case NEXTCD: media(cmd_cd, id == EJECTC ? "/E" : "/NEXT"); break;
-    case NOHDD:
-        if (confirm("Start without a hard disk at the next boot?")) {
+    case NOHDD: case NOHDD2:
+        if (confirm(id == NOHDD ? "Disable the primary master at startup?" : "Disable the primary slave at startup?")) {
             strcpy(args[0], "/NONE");
-            start(cmd_hdd, 1);
+            start(id == NOHDD ? cmd_hdd : cmd_hdd2, 1);
         }
         break;
     case SCAN: scanning = 1; start(NULL, 0); break;

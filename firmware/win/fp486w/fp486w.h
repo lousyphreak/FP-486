@@ -37,8 +37,8 @@ struct board {
     char trouble[80];           /* why not */
     u32 sectors, hz;
     unsigned long long room, size;      /* bytes free, and all */
-    struct drive drive[3];              /* SLOT_HDD, SLOT_FDD, SLOT_CD */
-    char hdd_next[PATH_LEN];            /* the hard disk at the next boot */
+    struct drive drive[SLOT_COUNT];
+    char hdd_next[2][PATH_LEN];         /* primary master, slave at next boot */
     int boot_first;
     u32 boot_once;
     unsigned sb;                        /* 52Ch */
@@ -176,7 +176,7 @@ void card_drop(HDROP drop);
 /* Actions, from the pages and the tray menu. */
 void insert_floppy(const char *path, int read_only);
 void insert_disc(const char *path);
-void set_hard_disk(const char *path);
+void set_hard_disk(int slot, const char *path);
 void eject(int slot);
 void browse_drive(int slot);
 void load_synth(const char *path);

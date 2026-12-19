@@ -16,7 +16,7 @@ u32 card_clock_hz(void);
 int card_read(u32 lba, u32 count, void *buffer);
 int card_write(u32 lba, u32 count, const void *buffer);
 
-/* An image slot (SLOT_HDD, SLOT_FDD, SLOT_CD). */
+/* An image slot (SLOT_HDD, SLOT_FDD, SLOT_CD, SLOT_HDD2). */
 struct slot {
     u32 base, count;    /* count 0: empty */
     int read_only, locked;

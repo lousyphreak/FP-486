@@ -136,7 +136,7 @@ int usage_error(const char *arg)
 
 /* ---- The board's state ------------------------------------------------------------ */
 
-static struct { u32 base; char name[PATH_LEN]; } known[3];
+static struct { u32 base; char name[PATH_LEN]; } known[SLOT_COUNT];
 
 static void forget_names(void)
 {
@@ -152,7 +152,6 @@ static void slashes(char *path)
 
 static void look(struct board *b)
 {
-    static const char *const keys[] = { "HDD", "FDD", "CD" };
     const char *trouble = NULL, *text;
     DWORD clusters;
     FATFS *fs;
@@ -170,7 +169,7 @@ static void look(struct board *b)
         b->size = (unsigned long long)(card_fs.n_fatent - 2) * card_fs.csize * 512;
         if (f_getfree("", &clusters, &fs) == FR_OK)
             b->room = (unsigned long long)clusters * fs->csize * 512;
-        for (i = 0; i < 3; i++) {
+        for (i = 0; i < SLOT_COUNT; i++) {
             struct slot s;
             slot_query(i, &s);
             b->drive[i].base = s.base;
@@ -182,7 +181,7 @@ static void look(struct board *b)
                 struct extent e;
                 known[i].base = s.base;
                 known[i].name[0] = 0;
-                text = cfg_get(keys[i]);
+                text = cfg_get(slot_keys[i]);
                 if (!text || !*text || file_extent(text, &e) || (e.sector != s.base && e.sector != s.base + 1))
                     text = slot_name(i, &s);
                 if (text)
@@ -191,9 +190,10 @@ static void look(struct board *b)
             }
             strcpy(b->drive[i].name, known[i].name);
         }
-        text = cfg_get("HDD");
-        _snprintf(b->hdd_next, sizeof(b->hdd_next) - 1, "%s", text ? text : "HDD.IMG");
-        slashes(b->hdd_next);
+        for (i = 0; i < 2; i++) {
+            _snprintf(b->hdd_next[i], PATH_LEN - 1, "%s", next_hdd(i ? SLOT_HDD2 : SLOT_HDD));
+            slashes(b->hdd_next[i]);
+        }
         b->boot_first = boot_first();
         text = cfg_get("WLAN_SSID");
         if (text)
@@ -319,7 +319,7 @@ void work_list(struct job *job)
 {
     static FILINFO info;
     static FIL f;
-    struct slot slots[3];
+    struct slot slots[SLOT_COUNT];
     DIR d;
     FRESULT r;
     int i, room = 0;
@@ -329,7 +329,7 @@ void work_list(struct job *job)
         job->rc = RC_FAILED;
         return;
     }
-    for (i = 0; i < 3; i++)
+    for (i = 0; i < SLOT_COUNT; i++)
         slot_query(i, &slots[i]);
     r = f_opendir(&d, job->args[0]);
     if (r != FR_OK) {
@@ -365,7 +365,7 @@ void work_list(struct job *job)
             u32 sector = f.obj.sclust < 2 ? 0 :
                          (u32)(card_fs.database + (LBA_t)card_fs.csize * (f.obj.sclust - 2));
             f_close(&f);
-            for (i = 0; i < 3; i++)
+            for (i = 0; i < SLOT_COUNT; i++)
                 if (sector && sector >= slots[i].base && sector < slots[i].base + slots[i].count)
                     e->slot = (signed char)i;
         }
@@ -477,7 +477,6 @@ void work_join(struct job *job)
 
 void work_keep(struct job *job)
 {
-    static const char *const keys[] = { "HDD", "FDD", "CD" };
     const char *error = fs_open();
     int i;
     if (!error)
@@ -488,7 +487,7 @@ void work_keep(struct job *job)
         slot_query(i, &s);
         name = s.count ? slot_name(i, &s) : "";
         if (name)
-            cfg_set(keys[i], name);
+            cfg_set(slot_keys[i], name);
     }
     if (!error)
         error = cfg_save();

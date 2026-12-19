@@ -58,3 +58,7 @@
 #define NOHDD 174
 #define NEXTBOOT 175
 #define BROWSE 176
+#define HDD2 177
+#define NOHDD2 178
+#define NEXTBOOT2 179
+#define SELECTDISK 180

@@ -158,8 +158,8 @@ static void list_done(struct job *job)
         }
         ListView_SetItemText(b->list, n, 2, (char *)type_of(e));
         if (b->full && e->slot >= 0)
-            ListView_SetItemText(b->list, n, 3, e->slot == SLOT_HDD ? "Hard disk" : e->slot == SLOT_FDD ? "Drive A" :
-                                 "CD-ROM");
+            ListView_SetItemText(b->list, n, 3, e->slot == SLOT_HDD ? "Master" : e->slot == SLOT_HDD2 ? "Slave" :
+                                 e->slot == SLOT_FDD ? "Drive A" : "CD-ROM");
         if (b->select[0] && !stricmp(b->select, e->name))
             select = n;
         n++;
@@ -561,9 +561,18 @@ static void open_entry(const struct entry *e)
         insert_floppy(path, 0);
     else if (e->kind == KIND_CD)
         insert_disc(path);
-    else if (e->kind == KIND_HDD)
-        set_hard_disk(path);
-    else if (e->kind == KIND_SYNTH)
+    else if (e->kind == KIND_HDD) {
+        POINT at;
+        HMENU menu = CreatePopupMenu();
+        int id;
+        AppendMenu(menu, MF_STRING, 1, "Use as primary &master");
+        AppendMenu(menu, MF_STRING, 2, "Use as primary &slave");
+        GetCursorPos(&at);
+        id = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, main_window, NULL);
+        DestroyMenu(menu);
+        if (id)
+            set_hard_disk(id == 1 ? SLOT_HDD : SLOT_HDD2, path);
+    } else if (e->kind == KIND_SYNTH)
         load_synth(path);
 }
 
@@ -592,7 +601,7 @@ static void card_menu(POINT at)
         join_path(path, sizeof(path), card.dir, copy.name);
         what = copy.dir ? "&Open" : copy.kind == KIND_FLOPPY ? "&Insert in drive A" :
                copy.kind == KIND_CD ? "&Insert in the CD-ROM drive" :
-               copy.kind == KIND_HDD ? "&Use as the hard disk..." : copy.kind == KIND_SYNTH ? "&Load into the synth" : NULL;
+               copy.kind == KIND_HDD ? "&Use as hard disk..." : copy.kind == KIND_SYNTH ? "&Load into the synth" : NULL;
         if (what) {
             AppendMenu(menu, MF_STRING, C_OPEN, what);
             SetMenuDefaultItem(menu, C_OPEN, FALSE);

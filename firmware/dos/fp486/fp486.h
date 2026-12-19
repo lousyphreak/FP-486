@@ -25,6 +25,8 @@ void show_sound(void);
 void show_synth(void);
 void show_video(void);
 void show_wlan(void);
+extern const char *const slot_keys[SLOT_COUNT], *const slot_marks[SLOT_COUNT];
+const char *next_hdd(int slot);
 const char *slot_name(int slot, const struct slot *s);
 
 /* Whether the user has stopped a copy: the GUI Cancel button. */
@@ -61,6 +63,7 @@ int cmd_dir(int argc, char **argv);
 int cmd_fdd(int argc, char **argv);
 int cmd_cd(int argc, char **argv);
 int cmd_hdd(int argc, char **argv);
+int cmd_hdd2(int argc, char **argv);
 int cmd_boot(int argc, char **argv);
 int cmd_new(int argc, char **argv);
 int cmd_del(int argc, char **argv);

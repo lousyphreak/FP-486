@@ -144,7 +144,7 @@ static int keep(void)
 void drive_text(int slot, char *text, size_t size)
 {
     const struct drive *d = &board.drive[slot];
-    _snprintf(text, size - 1, "%s", !d->sectors ? slot == SLOT_HDD ? "(none)" : "(empty)" :
+    _snprintf(text, size - 1, "%s", !d->sectors ? (slot == SLOT_HDD || slot == SLOT_HDD2) ? "(none)" : "(empty)" :
               d->name[0] ? d->name : "(an image)");
     text[size - 1] = 0;
 }
@@ -209,9 +209,10 @@ static void hard_disk_done(struct job *job)
         restart_windows("The hard disk changes when the PC restarts. Restart now?");
 }
 
-void set_hard_disk(const char *path)
+void set_hard_disk(int slot, const char *path)
 {
-    struct job *job = job_command("Hard disk", "Choosing the hard disk", cmd_hdd, path, NULL);
+    struct job *job = job_command(slot == SLOT_HDD ? "Primary master" : "Primary slave",
+                                  "Choosing the hard disk", slot == SLOT_HDD ? cmd_hdd : cmd_hdd2, path, NULL);
     job->done = hard_disk_done;
     job_start(job);
 }
@@ -219,13 +220,14 @@ void set_hard_disk(const char *path)
 void browse_drive(int slot)
 {
     char path[PATH_LEN];
-    const char *now = slot == SLOT_HDD ? board.hdd_next : board.drive[slot].name;
-    if (!pick_file(main_window, slot == SLOT_HDD ? "Hard disk" : slot == SLOT_FDD ? "Insert in drive A" :
-                   "Insert in the CD-ROM drive",
-                   1u << (slot == SLOT_HDD ? KIND_HDD : slot == SLOT_FDD ? KIND_FLOPPY : KIND_CD), now, path))
+    int hdd = slot == SLOT_HDD || slot == SLOT_HDD2;
+    const char *now = hdd ? board.hdd_next[slot == SLOT_HDD2] : board.drive[slot].name;
+    const char *title = slot == SLOT_HDD ? "Primary master" : slot == SLOT_HDD2 ? "Primary slave" :
+                        slot == SLOT_FDD ? "Insert in drive A" : "Insert in the CD-ROM drive";
+    if (!pick_file(main_window, title, 1u << (hdd ? KIND_HDD : slot == SLOT_FDD ? KIND_FLOPPY : KIND_CD), now, path))
         return;
-    if (slot == SLOT_HDD)
-        set_hard_disk(path);
+    if (hdd)
+        set_hard_disk(slot, path);
     else if (slot == SLOT_FDD)
         insert_floppy(path, 0);
     else
@@ -311,6 +313,24 @@ void wlan_text(char *text, size_t size)
 
 /* ---- Drives -------------------------------------------------------------------------------- */
 
+static void show_hdd(int slot)
+{
+    int slave = slot == SLOT_HDD2;
+    const struct drive *d = &board.drive[slot];
+    const char *next = board.hdd_next[slave];
+    char text[PATH_LEN + 60], size[24] = "";
+    drive_text(slot, text, sizeof(text));
+    set_text(item(PAGE_DRIVES, slave ? IDC_HDD2 : IDC_HDD), text);
+    if (d->sectors)
+        format_size(size, sizeof(size), d->sectors * 512ull);
+    if (board.ready && stricmp(next, d->name))
+        sprintf(text, "%s%sNext boot: %s", size, *size ? "    " : "", *next ? next : "none");
+    else
+        strcpy(text, size);
+    set_text(item(PAGE_DRIVES, slave ? IDC_HDD2_INFO : IDC_HDD_INFO), text);
+    enable(item(PAGE_DRIVES, slave ? IDC_HDD2_OFF : IDC_HDD_OFF), *next != 0);
+}
+
 static void drives_show(void)
 {
     char text[PATH_LEN + 60], size[24];
@@ -334,19 +354,8 @@ static void drives_show(void)
     set_text(item(PAGE_DRIVES, IDC_CD_INFO), size);
     enable(item(PAGE_DRIVES, IDC_CD_EJECT), d->sectors);
 
-    d = &board.drive[SLOT_HDD];
-    drive_text(SLOT_HDD, text, sizeof(text));
-    set_text(item(PAGE_DRIVES, IDC_HDD), text);
-    text[0] = 0;
-    if (d->sectors) {
-        format_size(size, sizeof(size), d->sectors * 512ull);
-        if (board.ready && d->name[0] && stricmp(board.hdd_next, d->name))
-            _snprintf(text, sizeof(text) - 1, "%s.  After the next restart: %s", size,
-                      board.hdd_next[0] ? board.hdd_next : "none");
-        else
-            sprintf(text, "%s, in use. A change waits for the next restart.", size);
-    }
-    set_text(item(PAGE_DRIVES, IDC_HDD_INFO), text);
+    show_hdd(SLOT_HDD);
+    show_hdd(SLOT_HDD2);
 }
 
 /* The letter of the CD-ROM drive, in its box's title. */
@@ -397,6 +406,9 @@ INT_PTR CALLBACK drives_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM lparam
         case IDC_CD_BROWSE: browse_drive(SLOT_CD); break;
         case IDC_CD_EJECT: eject(SLOT_CD); break;
         case IDC_HDD_CHANGE: browse_drive(SLOT_HDD); break;
+        case IDC_HDD2_CHANGE: browse_drive(SLOT_HDD2); break;
+        case IDC_HDD_OFF: set_hard_disk(SLOT_HDD, "/NONE"); break;
+        case IDC_HDD2_OFF: set_hard_disk(SLOT_HDD2, "/NONE"); break;
         case IDC_KEEP:
             set_setting("Keep", checked(dialog, IDC_KEEP));
             if (keep())

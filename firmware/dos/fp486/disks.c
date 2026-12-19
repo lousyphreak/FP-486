@@ -145,18 +145,27 @@ static int find_at(const char *dir, u32 sector, char *out, size_t size, int dept
     return found;
 }
 
+const char *const slot_keys[SLOT_COUNT] = { "HDD", "FDD", "CD", "HDD2" };
+
+const char *const slot_marks[SLOT_COUNT] = { "[master]", "[drive A]", "[CD-ROM]", "[slave]" };
+
+const char *next_hdd(int slot)
+{
+    const char *path = cfg_get(slot_keys[slot]);
+    return path ? path : slot == SLOT_HDD ? "HDD.IMG" : "";
+}
+
 /* The name of what a slot holds, or NULL. */
 const char *slot_name(int slot, const struct slot *s)
 {
     static char name[260];
-    static const char *const keys[] = { "HDD", "FDD", "CD" };
     const char *configured;
     struct extent e;
     if (!s->count || fs_open() || cfg_load())
         return NULL;
-    configured = cfg_get(keys[slot]);
-    if (!configured)
-        configured = slot == SLOT_HDD ? "HDD.IMG" : slot == SLOT_FDD ? "FDD.IMG" : NULL;
+    configured = slot == SLOT_HDD || slot == SLOT_HDD2 ? next_hdd(slot) : cfg_get(slot_keys[slot]);
+    if (!configured && slot == SLOT_FDD)
+        configured = "FDD.IMG";
     if (configured && *configured && slot != SLOT_CD && !file_extent(configured, &e) && e.sector == s->base) {
         snprintf(name, sizeof(name), "%s", configured);
         return name;
@@ -168,15 +177,15 @@ const char *slot_name(int slot, const struct slot *s)
 
 void show_drives(void)
 {
-    static const char *const labels[] = { "Hard disk", "Floppy A ", "CD-ROM   " };
+    static const char *const labels[] = { "IDE master", "Floppy A  ", "CD-ROM    ", "IDE slave " };
     int i;
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < SLOT_COUNT; i++) {
         struct slot s;
         const char *name;
         slot_query(i, &s);
         out("%s  ", labels[i]);
         if (!s.count) {
-            out(i == SLOT_HDD ? "none\n" : "empty\n");
+            out(i == SLOT_HDD || i == SLOT_HDD2 ? "none\n" : "empty\n");
             continue;
         }
         name = slot_name(i, &s);
@@ -507,19 +516,19 @@ int cmd_cd(int argc, char **argv)
 
 /* ---- Hard disk and boot ------------------------------------------------------ */
 
-int cmd_hdd(int argc, char **argv)
+static int select_hdd(int slot, int argc, char **argv)
 {
     const char *error;
     struct extent e;
     if (need_fs() || cfg_load())
         return 1;
     if (argc != 1) {
-        const char *hdd = cfg_get("HDD");
-        out("Hard disk at the next boot: %s\n", !hdd ? "HDD.IMG" : *hdd ? hdd : "none");
+        const char *hdd = next_hdd(slot);
+        out("%s at the next boot: %s\n", slot_keys[slot], *hdd ? hdd : "none");
         return argc ? usage_error(argv[1]) : 0;
     }
     if (!stricmp(argv[0], "/NONE"))
-        cfg_set("HDD", "");
+        cfg_set(slot_keys[slot], "");
     else {
         error = file_extent(argv[0], &e);
         if (!error && !e.contiguous)
@@ -530,7 +539,7 @@ int cmd_hdd(int argc, char **argv)
             out("%s: %s\n", argv[0], error);
             return 1;
         }
-        cfg_set("HDD", argv[0]);
+        cfg_set(slot_keys[slot], argv[0]);
     }
     if ((error = cfg_save()) != NULL) {
         out("%s: %s\n", CFG_NAME, error);
@@ -538,6 +547,16 @@ int cmd_hdd(int argc, char **argv)
     }
     out("The hard disk changes at the next boot (FP486 BOOT /R restarts now).\n");
     return 0;
+}
+
+int cmd_hdd(int argc, char **argv)
+{
+    return select_hdd(SLOT_HDD, argc, argv);
+}
+
+int cmd_hdd2(int argc, char **argv)
+{
+    return select_hdd(SLOT_HDD2, argc, argv);
 }
 
 static int boot_code(const char *name)
@@ -655,7 +674,7 @@ int cmd_dir(int argc, char **argv)
                 if (!e.contiguous)
                     out(" fragmented");
                 else if (extent_mounted(&e, &slot))
-                    out(" %s", slot == SLOT_HDD ? "[IDE disk]" : slot == SLOT_FDD ? "[drive A]" : "[CD-ROM]");
+                    out(" %s", slot_marks[slot]);
             }
             /* The long name, cut to stay on an 80-column line. */
             if (info.altname[0] && strcmp(info.altname, info.fname)) {
@@ -756,9 +775,9 @@ int not_mounted(const char *path)
     struct extent e;
     int slot;
     if (!file_extent(path, &e) && extent_mounted(&e, &slot)) {
-        out("%s is in %s; %s first.\n", path,
-               slot == SLOT_HDD ? "the hard disk" : slot == SLOT_FDD ? "drive A" : "the CD-ROM drive",
-               slot == SLOT_HDD ? "choose another hard disk and reboot" : "eject it");
+        static const char *const drives[] = { "the primary master", "drive A", "the CD-ROM drive", "the primary slave" };
+        out("%s is in %s; %s first.\n", path, drives[slot],
+            slot == SLOT_HDD || slot == SLOT_HDD2 ? "choose another hard disk and reboot" : "eject it");
         return 0;
     }
     return 1;
@@ -781,7 +800,6 @@ int cmd_del(int argc, char **argv)
 
 int cmd_ren(int argc, char **argv)
 {
-    static const char *const keys[] = { "HDD", "FDD", "CD" };
     const char *error;
     FRESULT r;
     int i, updated = 0;
@@ -794,10 +812,10 @@ int cmd_ren(int argc, char **argv)
         out("%s: %s\n", argv[0], fs_error(r));
         return 1;
     }
-    for (i = 0; i < 3; i++) {
-        const char *v = cfg_get(keys[i]);
+    for (i = 0; i < SLOT_COUNT; i++) {
+        const char *v = cfg_get(slot_keys[i]);
         if (v && !stricmp(v, argv[0])) {
-            cfg_set(keys[i], argv[1]);
+            cfg_set(slot_keys[i], argv[1]);
             updated = 1;
         }
     }

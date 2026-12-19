@@ -40,6 +40,11 @@
 #define IDC_HDD_INFO 232
 #define IDC_HDD_CHANGE 233
 #define IDC_KEEP 234
+#define IDC_HDD_OFF 235
+#define IDC_HDD2 236
+#define IDC_HDD2_INFO 237
+#define IDC_HDD2_CHANGE 238
+#define IDC_HDD2_OFF 239
 
 #define IDC_PATH 240
 #define IDC_UP 241

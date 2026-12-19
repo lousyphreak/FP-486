@@ -266,7 +266,7 @@ int extent_mounted(const struct extent *e, int *slot)
     /* A fragmented file is in no drive: its first cluster is enough. */
     u32 end = e->sector + (e->contiguous ? (e->bytes + 511) / 512 : card_fs.csize);
     int i;
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < SLOT_COUNT; i++) {
         struct slot s;
         slot_query(i, &s);
         if (s.count && e->sector < s.base + s.count && s.base < end) {

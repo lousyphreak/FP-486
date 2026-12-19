@@ -200,7 +200,7 @@ static const char *mounted_mark(const char *path)
     int slot;
     if (file_extent(path, &e) || !extent_mounted(&e, &slot))
         return "";
-    return slot == SLOT_HDD ? "[IDE disk]" : slot == SLOT_FDD ? "[drive A]" : "[CD-ROM]";
+    return slot_marks[slot];
 }
 
 static void card_items(const char *dir, int marks)
@@ -341,10 +341,10 @@ static int pick_dos(const char *title, char *path, size_t size)
 
 /* ---- Drives ---------------------------------------------------------------------- */
 
-enum { D_HDD = 1, D_HDD_NEXT, D_FDD, D_FDD_RO, D_CD, D_KEEP };
+enum { D_HDD = 1, D_HDD2, D_FDD, D_FDD_RO, D_CD, D_KEEP };
 static int keep_drives = 1;
 
-static void slot_text(char *text, size_t size, int slot, int empty_is_none)
+static const char *slot_text(char *text, size_t size, int slot, int empty_is_none)
 {
     struct slot s;
     const char *name;
@@ -352,32 +352,30 @@ static void slot_text(char *text, size_t size, int slot, int empty_is_none)
     slot_query(slot, &s);
     if (!s.count) {
         snprintf(text, size, "%s", empty_is_none ? "none" : "empty");
-        return;
+        return "";
     }
     name = slot_name(slot, &s);
     format_size(bytes, sizeof(bytes), s.count * 512ull);
     snprintf(text, size, "%s  (%s)", name ? name : "an image", bytes);
+    return name;
 }
 
 static void drives_build(void)
 {
     char text[64];
     struct slot fdd;
-    const char *hdd_next = NULL;
-    slot_text(text, sizeof(text), SLOT_HDD, 1);
+    int id;
     heading("Drives the PC sees");
-    add(D_HDD, "Hard disk (IDE)", "The image the IDE disk uses from the next boot on.\n\nEnter: choose\nDel: none", "%s",
-        text);
-    if (!fs_open() && !cfg_load()) {
-        struct slot s;
-        const char *now;
-        hdd_next = cfg_get("HDD");
-        if (!hdd_next)
-            hdd_next = "HDD.IMG";
-        slot_query(SLOT_HDD, &s);
-        now = s.count ? slot_name(SLOT_HDD, &s) : "";
-        if (!now || stricmp(now, hdd_next))
-            add(0, "  at the next boot", NULL, "%s", *hdd_next ? hdd_next : "none")->attr = A_HEAD;
+    for (id = D_HDD; id <= D_HDD2; id++) {
+        int slot = id == D_HDD ? SLOT_HDD : SLOT_HDD2;
+        const char *next, *now = slot_text(text, sizeof(text), slot, 1);
+        add(id, id == D_HDD ? "Primary master" : "Primary slave",
+            "The image this IDE disk uses from the next boot on.\n\nEnter: choose\nDel: none", "%s", text);
+        if (cfg_load())
+            continue;
+        next = next_hdd(slot);
+        if (!now || stricmp(now, next))
+            add(0, "  at the next boot", NULL, "%s", *next ? next : "none")->attr = A_HEAD;
     }
     slot_text(text, sizeof(text), SLOT_FDD, 0);
     add(D_FDD, "Floppy drive A", "The floppy in drive A. Changes at once; DOS sees the new disk at its next access.\n\nEnter: insert\nDel: eject",
@@ -399,19 +397,24 @@ static void drives_act(int id, int key)
     char path[300], dir[300];
     struct slot s;
     const char *name;
-    int slot = id == D_HDD ? SLOT_HDD : id == D_CD ? SLOT_CD : SLOT_FDD;
+    int slot = id == D_HDD ? SLOT_HDD : id == D_HDD2 ? SLOT_HDD2 : id == D_CD ? SLOT_CD : SLOT_FDD;
     const char *save = keep_drives ? " /S" : "";
     slot_query(slot, &s);
     name = s.count ? slot_name(slot, &s) : NULL;
     parent_of(dir, sizeof(dir), name ? name : "");
     switch (id) {
     case D_HDD:
+    case D_HDD2: {
+        const char *title = id == D_HDD ? "Primary master" : "Primary slave";
         if (key == K_DEL) {
-            if (ui_confirm("Hard disk", "Boot without a hard disk image from the next boot on?"))
-                run("Hard disk", cmd_hdd, "/NONE");
-        } else if (pick_card("Hard disk image", 1u << KIND_HDD, dir, path, sizeof(path)))
-            run("Hard disk", cmd_hdd, "%s", word(path));
+            if (!ui_confirm(title, "Leave this drive empty from the next boot on?"))
+                break;
+            strcpy(path, "/NONE");
+        } else if (!pick_card(title, 1u << KIND_HDD, dir, path, sizeof(path)))
+            break;
+        run(title, id == D_HDD ? cmd_hdd : cmd_hdd2, "%s", word(path));
         break;
+    }
     case D_FDD:
         if (key == K_DEL)
             run("Floppy drive A", cmd_fdd, "/E%s", save);
@@ -837,29 +840,29 @@ static void card_new_image(void)
 static int card_open(int index, const char *path)
 {
     static const char *const drives[] = {
-        NULL, "Insert in floppy drive A", "Use as the hard disk (next boot)", "Insert in the CD-ROM drive"
+        NULL, "Insert in floppy drive A", "Use as primary master (next boot)", "Insert in the CD-ROM drive"
     };
     static const int keys[] = { K_F5, K_F2, K_DEL };
-    const char *actions[4];
+    const char *actions[5];
     int kind = image_kind(entries[index].name, entries[index].bytes), count = 0, choice;
     if (drives[kind])
         actions[count++] = drives[kind];
+    if (kind == KIND_HDD)
+        actions[count++] = "Use as primary slave (next boot)";
     actions[count++] = "Copy to DOS...";
     actions[count++] = "Rename...";
     actions[count++] = "Delete";
     choice = ui_list(entries[index].name, NULL, actions, count, 0, NULL, NULL);
     if (choice < 0)
         return 0;
-    if (!drives[kind])
-        return keys[choice];
-    if (choice > 0)
-        return keys[choice - 1];
+    if (choice >= count - 3)
+        return keys[choice - (count - 3)];
     if (kind == KIND_FLOPPY)
         run("Floppy drive A", cmd_fdd, "%s%s", word(path), keep_drives ? " /S" : "");
     else if (kind == KIND_CD)
         run("CD-ROM drive", cmd_cd, "%s%s", word(path), keep_drives ? " /S" : "");
     else
-        run("Hard disk", cmd_hdd, "%s", word(path));
+        run("Hard disk", choice ? cmd_hdd2 : cmd_hdd, "%s", word(path));
     return K_ENTER;
 }
 
@@ -1113,11 +1116,10 @@ int ui_setup(void)
 {
     static int selected_id[PAGES];
     int page = 0, selected = -1, first = 0, rebuild = 1, i;
-    char hdd_before[260] = "";
-    {
-        const char *h;
-        if (card_ready() && !fs_open() && !cfg_load() && (h = cfg_get("HDD")) != NULL)
-            snprintf(hdd_before, sizeof(hdd_before), "%s", h);
+    char master[260] = "", slave[260] = "";
+    if (card_ready() && !cfg_load()) {
+        snprintf(master, sizeof(master), "%s", next_hdd(SLOT_HDD));
+        snprintf(slave, sizeof(slave), "%s", next_hdd(SLOT_HDD2));
     }
     if (ui_open())
         return 1;
@@ -1237,17 +1239,11 @@ int ui_setup(void)
             continue;
         rebuild = 1;
     }
-    /* A new hard disk needs a restart. */
-    {
-        const char *h;
-        char hdd_after[260] = "";
-        if (card_ready() && !fs_open() && !cfg_load() && (h = cfg_get("HDD")) != NULL)
-            snprintf(hdd_after, sizeof(hdd_after), "%s", h);
-        if (stricmp(hdd_before, hdd_after) &&
-            ui_confirm("Hard disk", "The hard disk changes at the next boot. Restart the PC now?")) {
-            ui_close();
-            reboot();
-        }
+    if (card_ready() && !cfg_load() &&
+        (stricmp(master, next_hdd(SLOT_HDD)) || stricmp(slave, next_hdd(SLOT_HDD2))) &&
+        ui_confirm("Hard disks", "Drive changes take effect at the next boot. Restart the PC now?")) {
+        ui_close();
+        reboot();
     }
     ui_close();
     return 0;

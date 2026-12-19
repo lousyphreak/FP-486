@@ -1,6 +1,7 @@
 /* FP486.CFG in the SD card's root: the boot list SeaBIOS reads.
  *
- *   HDD=path    the hard disk image (default HDD.IMG); empty: none
+ *   HDD=path    primary master (default HDD.IMG); empty: none
+ *   HDD2=path   primary slave (default none)
  *   FDD=path    the floppy image in drive A (default FDD.IMG); empty: none
  *   CD=path     the disc: a .CUE sheet or an ISO image (default CD.CUE or
  *               CD.ISO); empty: none

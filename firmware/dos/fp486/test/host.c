@@ -31,7 +31,7 @@
 static FILE *card;
 static u32 card_sectors_;
 static struct {
-    u32 base[3], count[3], read_only[3], locked[3], boot, sb_config;
+    u32 base[SLOT_COUNT], count[SLOT_COUNT], read_only[SLOT_COUNT], locked[SLOT_COUNT], boot, sb_config;
     u32 wlan_state, video_timing;
     u8 wlan_ssid[33], wlan_allow_n;
 } state = { .sb_config = 0x5156 };
@@ -94,7 +94,7 @@ static void run(u32 control)
             return;
         }
         if (cmd == SD_WRITE_CARD)
-            for (s = 0; s < 3; s++)
+            for (s = 0; s < SLOT_COUNT; s++)
                 if (state.count[s] && reg_lba < state.base[s] + state.count[s] && state.base[s] < end) {
                     if (getenv("FP486_TRACE"))
                         fprintf(stderr, "host: refused %u+%u, slot %u at %u+%u\n", reg_lba, reg_count, s,
@@ -113,10 +113,6 @@ static void run(u32 control)
             status = SD_READY | SD_WRITE_DATA;
         return;
     case SD_MOUNT_IMAGE:
-        if (slot == 3) {
-            finish(SD_E_INVALID);
-            return;
-        }
         if (state.locked[slot]) {
             finish(SD_E_LOCKED);
             return;

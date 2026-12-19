@@ -84,17 +84,21 @@ fp DEL GAME.ISO
 fp CD /E
 fp DEL CDS/DATA.BIN
 fails_with CD CDS/GAME.CUE
-# Hard disk and boot.
+# Primary master, slave and boot.
 fails_with HDD P1
-fails_with HDD MISSING.IMG
+fails_with HDD2 MISSING.IMG
 fp HDD HDD.IMG
+fp NEW HDD2.IMG 8M
+fp HDD2 HDD2.IMG
 fp BOOT FDD
 fp BOOT CD /ONCE
-check '[ "$(od -An -tu4 -j 48 -N 4 "$FP486_STATE" | tr -d " ")" = 3 ]'
+check '[ "$(od -An -tu4 -j 64 -N 4 "$FP486_STATE" | tr -d " ")" = 3 ]'
 fp BOOT
 fp REN HDD.IMG DOS.IMG
+fp REN HDD2.IMG DATA.IMG
 read_cfg
 expect 'HDD=DOS.IMG' "$work/cfg.txt"
+expect 'HDD2=DATA.IMG' "$work/cfg.txt"
 expect 'BOOT=FDD' "$work/cfg.txt"
 fp BOOT HDD
 fp CFG
@@ -127,12 +131,12 @@ fails_with WLAN a b c
 # what it changed through the commands' own effects.
 ui() { step "(setup) $1"; FP486_KEYS="$1" "$work/fp486" > "$work/ui.txt" 2>&1 || { echo "FAIL: setup exit"; fails=$((fails + 1)); }; cat "$work/ui.txt"; }
 # Drives: floppy from a subdirectory, by first letters in the picker; kept in FP486.CFG.
-ui "down enter t:G enter t:D enter snap esc"
+ui "down down enter t:G enter t:D enter snap esc"
 read_cfg
 expect 'FDD=GAMES.DISK1.IMG' "$work/cfg.txt"
 expect 'Drive A: GAMES.DISK1.IMG' "$work/ui.txt"
 # A fragmented image: the error comes up in a dialog.
-ui "down enter t:. enter t:F enter snap enter esc"
+ui "down down enter t:. enter t:F enter snap enter esc"
 expect 'not contiguous' "$work/ui.txt"
 # Boot first from the CD-ROM, chosen from a list.
 ui "tab enter down down enter esc"
@@ -142,7 +146,7 @@ expect 'BOOT=CD' "$work/cfg.txt"
 ui "c:34,0 snap enter up enter esc"
 expect 'Sound Blaster at 220h' "$work/ui.txt"
 fp SB
-check '[ "$(od -An -tu4 -j 52 -N 4 "$FP486_STATE" | tr -d " ")" = $((0x5176)) ]'
+check '[ "$(od -An -tu4 -j 68 -N 4 "$FP486_STATE" | tr -d " ")" = $((0x5176)) ]'
 # Display: 70 Hz, from a list.
 ui "tab tab tab enter down enter snap esc"
 expect '70 Hz, emulated' "$work/ui.txt"

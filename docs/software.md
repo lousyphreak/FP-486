@@ -6,7 +6,7 @@ The first POST screen pauses for two seconds. Press **Del** or **F2** for Setup 
 
 Setup uses the [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8f756ad) text interface. Use the arrows to move, **Enter** to open a field, **+** and **−** to cycle choices, and **Esc** to return. **F10** saves changes and restarts immediately. **Exit Without Saving** continues the current boot. Date and time go to the RTC. Other settings share `FP486.CFG` with the guest tools.
 
-- **Standard CMOS Features** sets the clock and startup media. Press **Enter** on the HDD, CD or floppy row to browse compatible files. **Backspace** goes up a directory. **Del** on a drive clears its startup image. Use **Floppy Write Protect** for read-only access. To swap media while an OS is running, use the guest tool.
+- **Standard CMOS Features** sets the clock and startup media. Press **Enter** on **IDE Primary Master**, **IDE Primary Slave**, **IDE Secondary Master** (CD-ROM) or **Drive A** to browse compatible files. **Backspace** goes up a directory. **Del** on a drive clears its startup image. Use **Floppy Write Protect** for read-only access. To swap media while an OS is running, use the guest tool.
 - On a **Floppy Image List** or **CD-ROM Image List** row, **Enter** browses for an image to append, **F2** edits the comma-separated paths and **Del** clears the list. **+** and **−** on the corresponding drive cycle through the list. Save the selected image with **F10**.
 - **Advanced BIOS Features** sets boot order and NumLock. Selecting a device already in another position swaps the two. A one-time request from the board tool still takes priority.
 - **Integrated Peripherals** previews VGA retrace timing and shows the DOS `SET BLASTER` command for the selected resources. Exiting without saving restores the previous timing. **Enter** on Roland ROM Pack browses for a startup pack. **Load and Start Now** uploads the pack and verifies all 4 MiB by readback. Line volume and **Stop Now** act immediately. The page shows the model, host version, frame or partial counters and faults.
@@ -22,7 +22,8 @@ Setup uses the [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8
 
 | Key | Description |
 | --- | --- |
-| `HDD=` | Path on the SD card (`\` or `/`, 8.3 or LFN) for the primary hard disk (default `HDD.IMG`, empty leaves drive absent) |
+| `HDD=` | Path on the SD card (`\` or `/`, 8.3 or LFN) for the primary master (default `HDD.IMG`, empty leaves drive absent) |
+| `HDD2=` | Primary slave image path. Omit or leave empty to disable the second disk. |
 | `FDD=` | Floppy image for drive A (default `FDD.IMG`; empty leaves drive A present as an empty 2.88 MB drive) |
 | `CD=` | CD-ROM image: `.CUE` cue sheet or `.ISO` (default `CD.CUE` or `CD.ISO`) |
 | `BOOT=` | First boot device: `HDD` (default), `FDD`, or `CD` |
@@ -38,7 +39,7 @@ Setup uses the [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8
 | `WLAN_MODE=N` | Allow 802.11n on that network. Omit for 802.11b/g (default). |
 | `FDDLIST=` / `CDLIST=` | Comma-separated image lists cycled by `FP486 FDD /NEXT` and `FP486 CD /NEXT` |
 
-All mounted disk images must be contiguous on the FAT32 volume.
+All mounted disk images must be contiguous on the FAT32 volume. To add a data disk to a card using the default master, set `HDD2=DATA.IMG`. Use a separate image for each disk. If both paths point to the same image, SeaBIOS leaves the slave empty. Both hard disk selections take effect at restart. The boot order groups them under **Hard Disk**. Press **Esc** at POST to select a specific disk for one boot.
 
 ## `FP486.EXE` (DOS Control Utility)
 
@@ -53,7 +54,8 @@ CLI commands (`FP486 /?`):
 - `INFO` — print card, drives, boot setting, Sound Blaster, synth, and Pico link status.
 - `DIR [dir]` — list files on the SD card, marking image types, mounted slots, and fragmented files.
 - `FDD path [/RO] [/S]` / `CD path [/S]` — swap floppy or CD live (`/E` ejects, `/S` saves to `FP486.CFG`, `/NEXT` steps through `FDDLIST=`/`CDLIST=`). `CD` waits 8 s by default for UDVD2/SHSUCDX media-change polling (`/NW` skips the wait).
-- `HDD path` — set the hard disk for the next boot; `BOOT HDD|FDD|CD [/ONCE] [/R]` sets the boot device and optionally restarts.
+- `HDD path` and `HDD2 path` select the primary master and slave for the next boot. Use `/NONE` instead of a path to disable either drive. Omit the argument to display its startup setting.
+- `BOOT HDD|FDD|CD [/ONCE] [/R]` sets the boot device and optionally restarts.
 - `NEW path size` — create a contiguous, unformatted floppy (`720K`, `1.44M`, `2.88M`, etc.) or hard disk image (rounded to whole cylinders); format it in DOS after mounting.
 - `PUT` / `GET` / `DEL` / `REN` / `MD` — copy files to/from the SD card (contiguous) and manage files (`DEL` refuses mounted images; `REN` updates `FP486.CFG`).
 - `FETCH name [cardpath]` — pull a file from a host PC running `tools/sdput.py` (`/Y` overwrite, `/M` mount & save, `/V` read back and verify, `/NET` or `/USB` to force transport).
@@ -72,6 +74,7 @@ CLI commands (`FP486 /?`):
 - `make win` builds `build/win/FP486W.EXE` and a 1.44 MB floppy image `build/win/FP486W.IMG`.
 - Mount `FP486W.IMG` as drive A and run `A:\FP486W.EXE` to install it to the hard disk and optionally start with Windows.
 - Because it drives board I/O ports directly (sharing core code with `FP486.EXE`), it runs on Windows 95/98 and not Windows NT. Both programs coordinate via a lock file in the Windows directory.
+- On **Drives**, use **Change** or **None** on the master or slave row. A pending change appears under the current image.
 - Prompts before swapping a floppy with open files; hard disk and Sound Blaster changes take effect on the next restart. **From PC...** fetches files served by `tools/sdput.py --serve DIR` (~770 KB/s over Wi-Fi, ~280 KB/s over USB).
 - `make win-sim` builds against the host port model for testing under Wine.
 
@@ -79,7 +82,7 @@ CLI commands (`FP486 /?`):
 
 `make os2` builds the [Presentation Manager application](../firmware/os2/) with Open Watcom and packages it in `build/os2/FP486PM.IMG`. Run `INSTALL.CMD` from the distribution directory or floppy to copy the program to `\\FP486PM` on the OS/2 boot drive and create a Workplace Shell desktop object. For a manual install, keep `FP486PM.EXE` and `FP486IO.DLL` together in a directory on `LIBPATH` (the current directory works with the usual `.` entry). The DLL needs I/O privilege under OS/2's `IOPL` setting.
 
-- **Drives** displays the live images. Set read-only and startup preferences here before opening removable media on **SD card**. Close files on the affected drive before swapping disks. Selecting a hard disk changes the next startup configuration. Shut down from the OS/2 desktop before restarting.
+- **Drives** displays the live images. Set read-only and startup preferences here before opening removable media on **SD card**. Close files on the affected drive before swapping disks. Open a hard disk image on **SD card** and select **Master** or **Slave**. Review or clear either startup path on **System**. Shut down from the OS/2 desktop before restarting.
 - **SD card** opens folders, disk images and synthesizer packs. **Add file** copies from an OS/2 drive, **Save as** copies to one, and **From PC** requests a file from `tools/sdput.py --serve DIR` and verifies the copy. TCP/IP is optional. USB uses the OS/2 COM1 driver.
 - **Network** manages the Pico's radio and saved credentials. OS/2's TCP/IP stack owns IP configuration. **Sound** sets the Sound Blaster resources and shows the synthesizer state. **System** selects the boot device and video refresh.
 

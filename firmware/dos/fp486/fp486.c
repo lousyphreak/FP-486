@@ -7,7 +7,8 @@
  *   FP486 DIR [dir]            files on the card, images marked
  *   FP486 FDD [path] [/RO] [/S] | /E | /NEXT    drive A's floppy
  *   FP486 CD [path] [/S] [/NW] | /E | /NEXT     the CD-ROM's disc
- *   FP486 HDD path | /NONE     the hard disk image from the next boot on
+ *   FP486 HDD path | /NONE     primary master from the next boot on
+ *   FP486 HDD2 path | /NONE    primary slave from the next boot on
  *   FP486 BOOT [HDD|FDD|CD] [/ONCE] [/R]        the boot drive
  *   FP486 NEW path size        a new image (not formatted)
  *   FP486 PUT dosfile [cardpath]                copy to the card
@@ -51,7 +52,8 @@ static const struct command {
     { "CD", cmd_cd, "CD [path] [/S] [/NW]       insert a disc: a .CUE sheet or an ISO image\n"
                     "CD /E [/S] | CD /NEXT      eject it, or step through CDLIST\n"
                     "                           (waits 8 s for DOS to see it; /NW: no wait)" },
-    { "HDD", cmd_hdd, "HDD path | /NONE           the hard disk image from the next boot on" },
+    { "HDD", cmd_hdd, "HDD path | /NONE           primary master from the next boot on" },
+    { "HDD2", cmd_hdd2, "HDD2 path | /NONE          primary slave from the next boot on" },
     { "BOOT", cmd_boot, "BOOT [HDD|FDD|CD] [/ONCE] [/R]  boot drive; /ONCE: next boot only, /R: restart" },
     { "NEW", cmd_new, "NEW path size              a new image: 720K, 1.44M, 2.88M or e.g. 500M, 2G" },
     { "PUT", cmd_put, "PUT dosfile [cardpath]     copy a file to the card (contiguous)" },
@@ -88,7 +90,7 @@ static void help(void)
         out("  %s\n", h);
     }
     outs("\nPaths on the card use \\ or /, 8.3 or long names. Images must be contiguous;\n"
-         "PUT and NEW make them so. Settings saved with /S, HDD and BOOT go to FP486.CFG\n"
+         "PUT and NEW make them so. Settings saved with /S, HDD, HDD2 and BOOT go to FP486.CFG\n"
          "in the card's root, which the BIOS reads at power-on.");
 }
 
