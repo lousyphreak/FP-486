@@ -39,7 +39,7 @@ qmtech_uart_setup(void)
 }
 
 // The board presents an i440FX and a PIIX3 whose IDE function (00:01.1)
-// fronts the primary channel's drive, an RTL8029AS (00:03.0) for the WLAN,
+// fronts the primary channel's drives, an RTL8029AS (00:03.0) for the WLAN,
 // and, in a bitstream with it, an S3 ViRGE/DX (00:02.0) as the display. The
 // legacy ports are always decoded; the bus master's block, the NIC's and the
 // ViRGE's windows need places, the NIC its IRQ through PIRQC and the ViRGE
@@ -113,17 +113,24 @@ qmtech_cmos_setup(void)
     rtc_write(CMOS_MEM_BASE_HIGH, (BUILD_LOWRAM_END / 1024) >> 8);
     rtc_write(CMOS_MEM_EXTMEM_SETUP_LOW, ext);
     rtc_write(CMOS_MEM_EXTMEM_SETUP_HIGH, ext >> 8);
-    struct drive_s *hd = getDrive(EXTTYPE_HD, 0);
-    if (hd) {
+    u8 types = 0;
+    for (int n = 0; n < 2; n++) {
+        struct drive_s *hd = getDrive(EXTTYPE_HD, n);
+        if (!hd)
+            break;
+        int slave = hd->cntl_id & 1;
+        types |= slave ? 0x0f : 0xf0;
+        u8 base = slave ? CMOS_DISK_DRIVE2_CYL : CMOS_DISK_DRIVE1_CYL;
         u16 cyl = hd->pchs.cylinder;
         u8 params[] = { cyl, cyl >> 8, hd->pchs.head, 0xff, 0xff
                         , 0xc0 | ((hd->pchs.head > 8) << 3)
                         , cyl, cyl >> 8, hd->pchs.sector };
         for (i = 0; i < sizeof(params); i++)
-            rtc_write(CMOS_DISK_DRIVE1_CYL + i, params[i]);
+            rtc_write(base + i, params[i]);
     }
-    rtc_write(CMOS_DISK_DATA, hd ? 0xf0 : 0);
-    rtc_write(CMOS_DISK_DRIVE1_TYPE, hd ? 47 : 0);
+    rtc_write(CMOS_DISK_DATA, types);
+    rtc_write(CMOS_DISK_DRIVE1_TYPE, types & 0xf0 ? 47 : 0);
+    rtc_write(CMOS_DISK_DRIVE2_TYPE, types & 0x0f ? 47 : 0);
     u16 sum = 0;
     for (i = CMOS_FLOPPY_DRIVE_TYPE; i < CMOS_CHECKSUM_HIGH; i++)
         sum += rtc_read(i);

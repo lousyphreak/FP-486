@@ -319,7 +319,7 @@ static const struct award_field Fields[] = {
     [DATE] = { "Date (mm:dd:yy)" },
     [TIME] = { "Time (hh:mm:ss)" },
     [HDD] = { "IDE Primary Master", "HDD" },
-    [PRIMARY_SLAVE] = { "IDE Primary Slave" },
+    [PRIMARY_SLAVE] = { "IDE Primary Slave", "HDD2" },
     [CD] = { "IDE Secondary Master", "CD" },
     [SECONDARY_SLAVE] = { "IDE Secondary Slave" },
     [FDD] = { "Drive A (Floppy)", "FDD" },
@@ -350,6 +350,8 @@ static const struct award_field Fields[] = {
     [FDDLIST] = { "Floppy Image List", "FDDLIST", "" },
     [CDLIST] = { "CD-ROM Image List", "CDLIST", "" },
 };
+
+static const int IdeSlots[] = { SLOT_HDD, SLOT_HDD2, SLOT_CD };
 
 static int
 award_value(int id, char *buf)
@@ -921,7 +923,7 @@ award_pick(int id, const char *path)
     } else {
         u32 bytes, sector;
         error = qmtech_extent(path, &bytes, &sector);
-        if (!error && id != HDD && (bytes % 512 || qmtech_floppy_type(bytes/512) < 0))
+        if (!error && (id == FDD || id == FDDLIST) && (bytes % 512 || qmtech_floppy_type(bytes/512) < 0))
             return "Expected 720 KB, 1.44 MB or 2.88 MB";
     }
     if (error)
@@ -1243,7 +1245,7 @@ award_display(int id, char *buf)
         award_clock(id, buf);
         return buf;
     }
-    if (id == PRIMARY_SLAVE || id == SECONDARY_SLAVE)
+    if (id == SECONDARY_SLAVE)
         return "None";
     if (id >= BASE_MEM && id <= TOTAL_MEM) {
         // LegacyRamSize excludes the temporary high tables until prepareboot.
@@ -1260,10 +1262,10 @@ award_display(int id, char *buf)
         return "Press Enter";
     if (Fields[id].choices[0])
         return award_labels(id)[award_choice(id)];
-    if (id == HDD || id == FDD || id == CD) {
+    if ((id >= HDD && id <= CD) || id == FDD) {
         if (QmtechCardError)
             return "None";
-        qmtech_startup_path(id == HDD ? SLOT_HDD : id == CD ? SLOT_CD : SLOT_FDD, buf);
+        qmtech_startup_path(id == FDD ? SLOT_FDD : IdeSlots[id-HDD], buf);
         return *buf ? buf : "None";
     }
     award_value(id, buf);
@@ -1275,7 +1277,7 @@ award_display(int id, char *buf)
 static const char *
 award_edit(int id, int scan, int delta, int row)
 {
-    if (id == PRIMARY_SLAVE || id == SECONDARY_SLAVE || (id >= BASE_MEM && id <= TOTAL_MEM))
+    if (id == SECONDARY_SLAVE || (id >= BASE_MEM && id <= TOTAL_MEM))
         return NULL;
     if (id == DATE || id == TIME) {
         award_edit_clock(id);
@@ -1303,7 +1305,7 @@ award_edit(int id, int scan, int delta, int row)
         award_notice("Uploading and verifying ROM pack...");
         return award_load_pack(path);
     }
-    if (id == FDDLIST || id == CDLIST || id == HDD || id == FDD || id == CD || id == SYNTH) {
+    if (id == FDDLIST || id == CDLIST || (id >= HDD && id <= CD) || id == FDD || id == SYNTH) {
         if (scan == 0x53)
             return qmtech_set(Fields[id].key, "");
         if (scan == 0x3c)
@@ -1361,7 +1363,7 @@ award_info(void)
 {
     award_draw_frame(Pages[INFO_PAGE], 1);
     award_pci(4, ATTR_NORMAL);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < SLOT_COUNT; i++) {
         award_vga_write(14+i, 3, QmtechBootNames[i], ATTR_NORMAL);
         char buf[64];
         award_vga_write(14+i, 13, strtcpy(buf, QmtechMedia[i] ?: "None", sizeof(buf)), ATTR_VALUE);
@@ -1389,8 +1391,7 @@ static const char *const FieldHelp[] = {
     [BASE_MEM] = "Base memory detected during POST",
     [EXT_MEM] = "Extended memory detected during POST",
     [TOTAL_MEM] = "Total memory detected during POST",
-    [HDD] = "Enter: Browse for hard disk image   Del: None",
-    [PRIMARY_SLAVE] = "Not detected",
+    [HDD ... PRIMARY_SLAVE] = "Enter: Browse for hard disk image   Del: None",
     [CD] = "Enter: Browse for ISO or CUE   +/-: Cycle CD list   Del: None",
     [SECONDARY_SLAVE] = "Not detected",
     [FDD] = "Enter: Browse for floppy image   +/-: Cycle floppy list   Del: None",
@@ -1472,9 +1473,9 @@ award_page(int page)
         int id = begin + sel;
         award_vga_write(22, 2, "Esc:Return  \x18\x19:Select  Enter:Select  +/-:Change  F10:Save&Exit", ATTR_NORMAL);
         const char *help = FieldHelp[id == CDLIST ? FDDLIST : id];
-        if (id == CD || id == HDD) {
+        if (id >= HDD && id <= CD) {
             char desc[74];
-            const char *drive = qmtech_drive_description(id == CD ? SLOT_CD : SLOT_HDD);
+            const char *drive = qmtech_drive_description(IdeSlots[id-HDD]);
             award_vga_write(18, 3, strtcpy(desc, drive ?: "Not detected", sizeof(desc)), ATTR_HELP);
         }
         char hint[77];
@@ -1507,7 +1508,7 @@ award_page(int page)
         int delta = (k & 255) == '+' ? 1 : (k & 255) == '-' ? -1 : 0;
         int list = id == FDDLIST || id == CDLIST;
         int removable = id == CD || id == FDD;
-        int file = list || removable || id == HDD || id == SYNTH;
+        int file = list || removable || id == HDD || id == PRIMARY_SLAVE || id == SYNTH;
         if (scan == 0x1c || (file && scan == 0x53) || (list && scan == 0x3c) ||
             (delta && (removable || Fields[id].choices[0] || (id >= FIRST && id <= THIRD)))) {
             const char *error = award_edit(id, scan, delta, 4+sel);
@@ -1594,8 +1595,10 @@ award_summary(void)
     award_vga_write(5, 2, "Floppy Drive B:  : None", ATTR_POST);
     award_vga_write(6, 2, "Primary Master   : ", ATTR_POST);
     award_vga_write(6, 21, qmtech_drive_description(SLOT_HDD) ? "Hard Disk" : "None", ATTR_POST);
-    award_vga_write(7, 2, "Secondary Master : ", ATTR_POST);
-    award_vga_write(7, 21, qmtech_drive_description(SLOT_CD) ? "CD-ROM" : "None", ATTR_POST);
+    award_vga_write(7, 2, "Primary Slave    : ", ATTR_POST);
+    award_vga_write(7, 21, qmtech_drive_description(SLOT_HDD2) ? "Hard Disk" : "None", ATTR_POST);
+    award_vga_write(8, 2, "Secondary Master : ", ATTR_POST);
+    award_vga_write(8, 21, qmtech_drive_description(SLOT_CD) ? "CD-ROM" : "None", ATTR_POST);
     award_vga_write(4, 43, "Base Memory Size : 640KB", ATTR_POST);
     char line[72];
     snprintf(line, sizeof(line), "Ext. Memory Size : %uKB", QMTECH_DEVICE_MEMORY_BASE/1024-1024);
@@ -1628,7 +1631,7 @@ award_post(void)
     for (int i = 0; i < 4; i++) {
         award_vga_write(14+i, 0, IdeNames[i], ATTR_POST);
         award_vga_write(14+i, i < 2 ? 15 : 17, ": ", ATTR_POST);
-        const char *name = i & 1 ? NULL : QmtechMedia[i ? SLOT_CD : SLOT_HDD];
+        const char *name = i < ARRAY_SIZE(IdeSlots) ? QmtechMedia[IdeSlots[i]] : NULL;
         award_vga_write(14+i, i < 2 ? 17 : 19, strtcpy(line, name ?: "None", 61), ATTR_POST);
     }
     award_vga_write(18, 0, "Floppy Drive A : ", ATTR_POST);

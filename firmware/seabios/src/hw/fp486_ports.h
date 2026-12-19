@@ -32,7 +32,7 @@ enum {
     SD_E_INVALID = 8, SD_E_PROTECTED = 9, SD_E_LOCKED = 10, SD_E_READ_ONLY = 11,
     SD_MAX_SECTORS = 32
 };
-enum { SLOT_HDD = 0, SLOT_FDD = 1, SLOT_CD = 2 };
+enum { SLOT_HDD = 0, SLOT_FDD = 1, SLOT_CD = 2, SLOT_HDD2 = 3, SLOT_COUNT };
 /* The boot word (518h) and FP486.CFG's BOOT=, as SeaBIOS reads them. */
 enum { BOOT_DEFAULT = 0, BOOT_HDD = 1, BOOT_FDD = 2, BOOT_CD = 3 };
 

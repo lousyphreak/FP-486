@@ -2,13 +2,15 @@
 #ifndef QMTECH_SD_H
 #define QMTECH_SD_H
 
+#include "fp486_ports.h"
+
 #define CFG_FILE "FP486.CFG"
 #define CFG_SIZE 4096
 #define CFG_PATH 256
 
 extern const char *QmtechCardError;
-extern const char *QmtechMedia[3];
-extern const char *const QmtechBootNames[3];
+extern const char *QmtechMedia[SLOT_COUNT];
+extern const char *const QmtechBootNames[SLOT_COUNT];
 int qmtech_same(const char *a, const char *b);
 int qmtech_get(const char *key, char *dest, int size, const char *fallback);
 const char *qmtech_set(const char *key, const char *value);

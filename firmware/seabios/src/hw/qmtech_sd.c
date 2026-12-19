@@ -24,8 +24,8 @@ static FATFS Card;
 static char *Config;
 static int ConfigChanged;
 const char *QmtechCardError;
-const char *QmtechMedia[3];
-const char *const QmtechBootNames[] = { "HDD", "FDD", "CD" };
+const char *QmtechMedia[SLOT_COUNT];
+const char *const QmtechBootNames[] = { "HDD", "FDD", "CD", "HDD2" };
 int QmtechFloppyType;
 
 static u32
@@ -210,7 +210,7 @@ qmtech_mounted(const char *path)
     u32 start = Card.database + (f.obj.sclust - 2) * Card.csize;
     int empty = !f_size(&f);
     f_close(&f);
-    for (int i = 0; i < 3 && !empty; i++) {
+    for (int i = 0; i < SLOT_COUNT && !empty; i++) {
         qmtech_sd_request(SD_QUERY_SLOT | (i << 3), 0, 0);
         u32 base = inl(SD_LBA), count = inl(SD_COUNT);
         if (start - base < count || (count && QmtechMedia[i] && qmtech_same(path, QmtechMedia[i])))
@@ -354,8 +354,11 @@ qmtech_mount_image(const char *name, u32 slot, int ro)
     u32 sectors = bytes / DISK_SECTOR_SIZE;
     if (slot == SD_FLOPPY && qmtech_floppy_type(sectors) < 0)
         return "expected 720 KB, 1.44 MB or 2.88 MB";
-    if (!slot && sectors < 16 * 63)
+    if (slot != SD_FLOPPY && sectors < 16 * 63)
         return "too small for the IDE drive";
+    if (slot == (SLOT_HDD2 << 3)
+        && (qmtech_sd_request(SD_QUERY_SLOT, 0, 0) & SD_MOUNTED) && inl(SD_LBA) == start)
+        return "Image already mounted as primary master";
     if (!(qmtech_sd_request(SD_MOUNT_IMAGE | slot | (ro ? SD_READ_ONLY : 0), start, sectors) & SD_MOUNTED))
         return "image mount failed";
     if (slot == SD_FLOPPY)
@@ -498,7 +501,7 @@ qmtech_wlan_connect(const char *ssid, const char *key, const char *mode)
 void
 qmtech_startup_path(int slot, char *path)
 {
-    if (qmtech_get(QmtechBootNames[slot], path, CFG_PATH, ""))
+    if (qmtech_get(QmtechBootNames[slot], path, CFG_PATH, "") || slot == SLOT_HDD2)
         return;
     const char *fallback = slot == SLOT_HDD ? "HDD.IMG" : slot == SLOT_FDD ? "FDD.IMG" :
         !f_stat("CD.CUE", NULL) ? "CD.CUE" : "CD.ISO";
@@ -516,14 +519,14 @@ qmtech_sd_setup(void)
     }
     char ro[5];
     qmtech_get("FDD_RO", ro, sizeof(ro), "Off");
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < SLOT_COUNT; i++) {
         char path[CFG_PATH];
         qmtech_startup_path(i, path);
         const char *error = i == SLOT_CD ? qmtech_cd_setup(path, 1) :
             *path ? qmtech_mount_image(path, i << 3, i == SLOT_FDD && qmtech_same(ro, "On")) : NULL;
-        // The system disk stays locked until a full reset.
-        if (i == SLOT_HDD)
-            qmtech_sd_request(SD_LOCK_SLOT, 0, 0);
+        // Both hard disks keep their boot-time mapping until reset.
+        if (i == SLOT_HDD || i == SLOT_HDD2)
+            qmtech_sd_request(SD_LOCK_SLOT | (i << 3), 0, 0);
         if (error) {
             printf("%s: %s\n", path, error);
             QmtechMedia[i] = error;
@@ -546,14 +549,14 @@ qmtech_sd_setup(void)
 static const char *
 qmtech_repath(const char *old, const char *name)
 {
-    static const char *const keys[] = { "HDD", "FDD", "CD", "SYNTH", "FDDLIST", "CDLIST" };
+    static const char *const keys[] = { "HDD", "FDD", "CD", "HDD2", "SYNTH", "FDDLIST", "CDLIST" };
     for (int i = 0; i < ARRAY_SIZE(keys); i++) {
         char src[CFG_PATH], dest[CFG_PATH] = "";
         if (!qmtech_get(keys[i], src, sizeof(src), ""))
             continue;
         int changed = 0, pos = 0;
         for (char *p = src, *next; p; p = next) {
-            next = i >= 4 ? strchr(p, ',') : NULL;
+            next = i >= 5 ? strchr(p, ',') : NULL;
             if (next)
                 *next++ = 0;
             while (*p == ' ')

@@ -541,15 +541,15 @@ static struct hlist_head BootList VARVERIFY32INIT;
 #define IPL_TYPE_BCV         0x81
 #define IPL_TYPE_HALT        0xf0
 
-// The board has one drive of each type. Show the same IDENTIFY result
-// in Setup as in the one-shot menu.
+// Match the physical IDE position even when the boot menu reorders drives.
 const char *
 qmtech_drive_description(int slot)
 {
-    static const int types[] = { IPL_TYPE_HARDDISK, IPL_TYPE_FLOPPY, IPL_TYPE_CDROM };
+    static const int types[] = { IPL_TYPE_HARDDISK, IPL_TYPE_FLOPPY, IPL_TYPE_CDROM, IPL_TYPE_HARDDISK };
     struct bootentry_s *entry;
     hlist_for_each_entry(entry, &BootList, node)
-        if (entry->type == types[slot])
+        if (entry->type == types[slot]
+            && (entry->type != IPL_TYPE_HARDDISK || (entry->drive->cntl_id & 1) == (slot == SLOT_HDD2)))
             return entry->description;
     return NULL;
 }
