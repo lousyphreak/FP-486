@@ -47,7 +47,7 @@ module ide_tb #(
     wire [31:0] dma_wdata;
     ide_disk #(.CLOCK_HZ(CLOCK_HZ)) dut (
         .clk, .reset, .cmd_cyc, .ctrl_cyc, .stb, .we, .addr, .sel, .wdata, .ack, .rdata, .irq,
-        .mount, .invalidate, .image_sectors, .sd_req, .sd_write, .sd_lba, .sd_count, .sd_accept, .sd_done,
+        .mount, .mount_slave(1'b0), .sd_slave(), .invalidate, .image_sectors, .sd_req, .sd_write, .sd_lba, .sd_count, .sd_accept, .sd_done,
         .sd_error, .sd_buf_addr, .sd_buf_we, .sd_buf_wdata, .sd_buf_rdata,
         .dmarq, .dma_to_drive, .dma_last_word, .dma_pending, .dma_stb, .dma_wide, .dma_abort, .dma_flushed,
         .dma_wdata, .dma_ack, .irq_event, .busy, .resetting
@@ -66,7 +66,7 @@ module ide_tb #(
     assign phase = dut.phase;
     assign reset_count = dut.reset_count;
     assign delay = dut.delay;
-    assign status = dut.status;
+    assign status = dut.d.status;
     assign srst = dut.srst;
     assign bm_state = bm.state;
     assign bm_count = bm.count;

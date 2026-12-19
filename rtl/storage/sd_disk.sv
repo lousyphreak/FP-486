@@ -19,7 +19,7 @@
 //   2 READ_IMAGE   1-32 sectors of the slot's image from LBA
 //   3 MOUNT_IMAGE  the slot's image: COUNT sectors from card sector LBA, or
 //                  none with COUNT 0; read-only with CONTROL[5]
-//   4 WRITE_IMAGE  1-32 sectors into the slot's image (slots 0 and 1)
+//   4 WRITE_IMAGE  1-32 sectors into the slot's image (slots 0, 1 and 3)
 //   5 WRITE_CARD   1-32 sectors of the card from LBA, outside every mounted
 //                  image
 //   6 QUERY_SLOT   loads LBA and COUNT with the slot's image (COUNT 0: none)
@@ -40,11 +40,10 @@ module sd_disk #(
     output logic [31:0] rdata,
     output wire         sd_clk,
     inout  wire         sd_cmd, sd_dat0,
-    // The IDE drive (ide_disk) shares the card: its transfers address slot 0
-    // (HDD.IMG) relative to the image and wait while the BIOS engine has the
-    // card. Mounting slot 0 pulses ide_mount with ide_sectors; a BIOS write to
-    // slot 0 pulses ide_invalidate. An IDE write drops the BIOS read cache.
-    input  wire         ide_req, ide_write,
+    // IDE master and slave use slots 0 and 3. The drive holds ide_slave
+    // with the request, independent of subsequent device selection.
+    input  wire         ide_req, ide_write, ide_slave, ide_busy,
+    output wire         ide_mount_slave,
     input  wire [31:0]  ide_lba,
     input  wire [5:0]   ide_count,
     output logic        ide_accept, ide_done,
@@ -102,12 +101,12 @@ module sd_disk #(
                            QUERY_SLOT = 6, LOCK_SLOT = 7;
     localparam logic [7:0] E_INVALID = 8, E_PROTECTED = 9, E_LOCKED = 10, E_READ_ONLY = 11;
 
-    typedef enum logic [2:0] {IDLE, DISPATCH, LOOKUP, FETCH, LOAD_WRITE, PROGRAM} state_t;
+    typedef enum logic [2:0] {IDLE, DISPATCH, LOOKUP, FETCH, LOAD_WRITE, PROGRAM, MOUNT_IDE} state_t;
     state_t state;
     logic [2:0] command;
     logic [1:0] image_slot;
     logic mount_read_only;
-    logic [2:0] read_only, locked;
+    logic [3:0] read_only, locked;
     logic [31:0] boot_word;
     logic [31:0] lba, count, physical_lba, cache_base;
     logic [31:0] image_base [0:3], image_count [0:3];
@@ -134,8 +133,8 @@ module sd_disk #(
     wire access = cyc && stb && !reset && (&sel);
     wire busy = (!card_ready && host_error == 0) || (state != IDLE && state != LOAD_WRITE);
     wire mounted = image_count[image_slot] != 0;
-    wire slot_read_only = image_slot != 3 && read_only[image_slot];
-    wire slot_locked = image_slot != 3 && locked[image_slot];
+    wire slot_read_only = read_only[image_slot];
+    wire slot_locked = locked[image_slot];
 
     wire [32:0] request_end = {1'b0, lba} + {1'b0, count};
     wire card_range = request_end <= {1'b0, last_lba} + 33'd1;
@@ -143,8 +142,8 @@ module sd_disk #(
     // COUNT are written in earlier bus cycles than the command, and the
     // images change only in DISPATCH.
     logic touches_image;
-    wire [2:0] touches_slot;
-    for (genvar s = 0; s < 3; s++) begin : guard
+    wire [3:0] touches_slot;
+    for (genvar s = 0; s < 4; s++) begin : guard
         assign touches_slot[s] = image_count[s] != 0 &&
                                  {1'b0, lba} < {1'b0, image_base[s]} + {1'b0, image_count[s]} &&
                                  {1'b0, image_base[s]} < request_end;
@@ -155,9 +154,10 @@ module sd_disk #(
     wire [31:0] cache_offset = physical_lba - cache_base;
     wire [6:0] cache_end = {2'b0, cache_offset[4:0]} + {1'b0, transfer_count};
     wire cache_hit = cache_count != 0 && cache_offset[31:5] == 0 && cache_end <= {1'b0, cache_count};
+    wire [1:0] ide_slot = {2{ide_slave}};
     wire [32:0] ide_end = {1'b0, ide_lba} + 33'(ide_count);
     wire ide_valid = ide_count != 0 && ide_count <= 32 &&
-                     ide_end <= {1'b0, image_count[0]};
+                     ide_end <= {1'b0, image_count[ide_slot]} && !(ide_write && read_only[ide_slot]);
     wire fdc_valid = fdc_lba < image_count[1];
     wire [32:0] cd_end = {1'b0, cd_lba} + 33'(cd_count);
     wire cd_valid = cd_count != 0 && cd_count <= 32 && cd_end <= {1'b0, image_count[2]};
@@ -166,7 +166,8 @@ module sd_disk #(
     wire bios_want = (state == FETCH || state == PROGRAM) && !bios_started;
     wire host_drive = host_ide || host_fdc || host_cd || host_audio;
     wire drive_req = ide_req || fdc_req || cd_req;
-    assign ide_sectors = image_count[0];
+    assign ide_mount_slave = image_slot[0];
+    assign ide_sectors = image_count[image_slot];
     assign ide_buf_addr = card_ptr;
     assign ide_buf_we = card_buffer_we && host_ide;
     assign ide_buf_wdata = card_buffer_wdata;
@@ -373,7 +374,7 @@ module sd_disk #(
                 if (!card_ready || !ide_valid)
                     ide_reject <= 1;
                 else begin
-                    ide_physical <= image_base[0] + ide_lba;
+                    ide_physical <= image_base[ide_slot] + ide_lba;
                     ide_transfer_count <= ide_count;
                     ide_write_r <= ide_write;
                     host_start <= 1;
@@ -410,7 +411,7 @@ module sd_disk #(
                 bios_started <= 0;
                 state <= IDLE;
                 error <= host_error;
-                if (state == PROGRAM && command == WRITE_IMAGE && image_slot == 0)
+                if (state == PROGRAM && command == WRITE_IMAGE && image_slot == ide_slot)
                     ide_invalidate <= 1;
                 if (state == FETCH && host_error == 0) begin
                     cache_base <= physical_lba;
@@ -419,13 +420,14 @@ module sd_disk #(
                     read_words <= {transfer_count, 7'b0};
                 end
             end
+            // The one divider must finish sizing this disk before another mount.
+            if (state == MOUNT_IDE && !ide_mount && !ide_busy)
+                state <= IDLE;
             if (state == DISPATCH) begin
                 state <= IDLE;
                 case (command)
                     MOUNT_IMAGE: begin
-                        if (image_slot == 3)
-                            error <= E_INVALID;
-                        else if (locked[image_slot])
+                        if (locked[image_slot])
                             error <= E_LOCKED;
                         else begin
                             // COUNT 0 ejects; a range past the card's end
@@ -441,7 +443,10 @@ module sd_disk #(
                                     error <= E_INVALID;
                             end
                             case (image_slot)
-                                0: ide_mount <= 1;
+                                0, 3: begin
+                                    ide_mount <= 1;
+                                    state <= MOUNT_IDE;
+                                end
                                 1: fdc_mount <= 1;
                                 default: cd_mount <= 1;
                             endcase
@@ -458,7 +463,7 @@ module sd_disk #(
                     end
                     WRITE_IMAGE, WRITE_CARD: begin
                         if (count == 0 || count > 32 ||
-                            (command == WRITE_CARD ? !card_range : !image_range || image_slot[1]))
+                            (command == WRITE_CARD ? !card_range : !image_range || image_slot == 2))
                             error <= E_INVALID;
                         else if (command == WRITE_CARD && touches_image)
                             error <= E_PROTECTED;
@@ -476,12 +481,7 @@ module sd_disk #(
                         lba <= image_base[image_slot];
                         count <= image_count[image_slot];
                     end
-                    LOCK_SLOT: begin
-                        if (image_slot == 3)
-                            error <= E_INVALID;
-                        else
-                            locked[image_slot] <= 1;
-                    end
+                    LOCK_SLOT: locked[image_slot] <= 1;
                     default: error <= E_INVALID;
                 endcase
             end

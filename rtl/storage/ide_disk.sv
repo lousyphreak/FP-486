@@ -1,5 +1,6 @@
-// An ATA hard disk on the primary IDE channel, backed by the SD card image
-// that sd_disk mounts in slot 0 (HDD.IMG).
+// Primary ATA channel. Slots 0 and 3 supply the master and slave. Each has
+// its own task file and geometry. Both use the same command engine, DMA
+// interface and 16 KiB dual-port RAM.
 //
 // Ports: the task file at 1F0h-1F7h (cmd_cyc, dwords 1F0h and 1F4h) and the
 // device control / alternate status register at 3F6h (ctrl_cyc, lane 2 of the
@@ -7,8 +8,8 @@
 //
 // The drive behaves like 86Box's IDE hard disk on a 32-bit channel with an
 // SFF-8038i bus master (hdc_ide.c and hdc_ide_sff8038i.c at v6.0), which
-// rtl/storage/sim/ide_tb.cpp compares it against: the master is the image,
-// and an absent slave reads as the master's shadow (status 00h, data FF7Fh).
+// rtl/storage/sim/ide_tb.cpp compares it against. With one disk, the absent
+// device reads as a shadow (status 00h, data FF7Fh).
 // Without an image every register reads 7Fh. The test bench lists where the
 // drive deliberately differs from 86Box. With the bus master the drive is an
 // ATA-4 device: IDENTIFY offers multiword DMA 0-2 and Ultra DMA 0-5, and
@@ -25,7 +26,7 @@
 // and the fetch engine reads ahead up to READAHEAD sectors past a command's
 // end. Any write invalidates the ring.
 //
-// Writes collect in a 32-sector buffer and reach the card as one multiple
+// Writes reuse the same 32-sector ring and reach the card as one multiple
 // block transfer when the next block would not fit or the data ends. The
 // command finishes once the card has the data. Between commits the drive
 // accepts more data immediately. Like a drive with a write cache, it can
@@ -47,13 +48,13 @@ module ide_disk #(
     output wire         irq,
     // The image: mount samples image_sectors (0 = none); invalidate drops the
     // read cache after the image changed behind the drive's back.
-    input  wire         mount, invalidate,
+    input  wire         mount, mount_slave, invalidate,
     input  wire [31:0]  image_sectors,
     // Card transfers (see sd_disk): sd_req stays up until sd_accept; then
     // sd_done ends the transfer. lba is relative to the image. The card side
     // addresses the transfer's dwords with sd_buf_addr; sd_buf_rdata follows
     // one cycle after the address.
-    output logic        sd_req, sd_write,
+    output logic        sd_req, sd_write, sd_slave,
     output logic [31:0] sd_lba,
     output logic [5:0]  sd_count,
     input  wire         sd_accept, sd_done,
@@ -77,7 +78,7 @@ module ide_disk #(
     // An interrupt update as 86Box makes them: a raise, nIEN cleared, or the
     // other drive selected. The bus master samples irq with it.
     output logic        irq_event,
-    // For the test bench: a command step is pending, or a reset is running.
+    // busy also covers the shared geometry divider during a mount.
     output wire         busy, resetting
 );
     localparam logic [7:0] ERR = 8'h01, DRQ = 8'h08, DSC = 8'h10, DRDY = 8'h40, BSY = 8'h80;
@@ -99,28 +100,39 @@ module ide_disk #(
     localparam int SRST_DELAY = int'(64'(CLOCK_HZ) * 10_004 / 10_000_000);
     localparam int DIAG_DELAY = CLOCK_HZ / 500;
     localparam logic [8*40-1:0] MODEL = {"FP-486 SD HDD.IMG", {23{" "}}};
+    localparam logic [8*40-1:0] SLAVE_MODEL = {"FP-486 SD HDD2.IMG", {22{" "}}};
     localparam logic [8*8-1:0] FIRMWARE = {"FP486", {3{" "}}};
 
     // ---- Drive state ---------------------------------------------------
-    logic present;                    // an image is mounted (master present)
-    logic [31:0] capacity;            // image sectors
-    logic [15:0] tracks;
-    logic [26:0] full_size;           // tracks x 1008
-    logic [7:0] features, secount, sector, status, error, command;
-    logic [15:0] cylinder;
-    logic [3:0] head;
+    typedef struct packed {
+        logic [31:0] capacity;
+        logic [15:0] tracks;
+        logic [26:0] full_size;
+        logic [7:0] secount, sector, status, error;
+        logic [15:0] cylinder;
+        logic [3:0] head;
+        logic [27:0] lba_addr;
+        logic irqstat;
+        logic [1:0] xfer_mode;
+        logic [2:0] xfer_sub;
+        logic [4:0] blocksize;
+        logic [8:0] cfg_spt;
+        logic [4:0] cfg_hpc;
+        logic params_specified;
+        logic [15:0] spec_cyl;
+        logic [27:0] spec_cap;
+    } disk_t;
+    disk_t disk [0:1];
+    logic [1:0] mounted;
+    logic cur_dev, nien, srst, diag, reset_pending;
+    logic [7:0] command, features, pos;
+    logic [4:0] blockcount;
     logic lba_mode;
-    logic [27:0] lba_addr;
-    logic cur_dev, irqstat, nien, srst, diag, reset_pending;
-    logic [7:0] pos;                  // word in the sector
-    logic [1:0] xfer_mode;            // SET FEATURES transfer mode: PIO, -, multiword DMA, Ultra DMA
-    logic [2:0] xfer_sub;
-    logic [4:0] blocksize, blockcount;
-    logic [8:0] cfg_spt;
-    logic [4:0] cfg_hpc;
-    logic params_specified;
-    logic [15:0] spec_cyl;
-    logic [27:0] spec_cap;
+    wire present = |mounted;
+    wire selected = mounted[cur_dev];
+    // An absent device shadows the populated device's task file.
+    wire unit = mounted[1] && (cur_dev || !mounted[0]);
+    wire disk_t d = disk[unit];
 
     // Command steps.
     typedef enum logic [2:0] {P_IDLE, P_DELAY, P_READ_WAIT, P_WRITE, P_FORMAT, P_DIVIDE, P_MOUNT,
@@ -133,7 +145,7 @@ module ide_disk #(
     logic [7:0] cmd_value;
     assign busy = phase != P_IDLE || cmd_pending;
     assign resetting = reset_count != 0;
-    assign irq = present && !cur_dev && irqstat && !nien;
+    assign irq = selected && d.irqstat && !nien;
 
     wire is_read_cmd = command == READ || command == READ_NORETRY || command == READ_MULTIPLE;
     wire is_write_cmd = command == WRITE || command == WRITE_NORETRY || command == WRITE_MULTIPLE;
@@ -143,12 +155,13 @@ module ide_disk #(
     // whether words remain.
     logic [8:0] dma_left;
     logic dma_phase;
-    assign dmarq = present && status[3] && is_dma && dma_phase && phase == P_IDLE && !cmd_pending;
+    assign dmarq = present && d.status[3] && is_dma && dma_phase && phase == P_IDLE && !cmd_pending;
     assign dma_to_drive = is_dma_write;
     assign dma_pending = dma_phase;
-    wire read_drq = present && !cur_dev && status[3] && (is_read_cmd || command == IDENTIFY);
-    wire write_drq = present && !cur_dev && status[3] && (is_write_cmd || command == FORMAT);
-    wire regs_writable = present && !status[7] && !status[3];
+    wire read_drq = selected && d.status[3] && (is_read_cmd || command == IDENTIFY);
+    wire write_drq = selected && d.status[3] && (is_write_cmd || command == FORMAT);
+    wire draining;
+    wire regs_writable = present && !d.status[7] && !d.status[3] && !draining;
 
     // ---- Sector address ------------------------------------------------
     // ((cylinder x heads + head) x sectors + sector - 1), or the LBA register,
@@ -160,95 +173,87 @@ module ide_disk #(
     logic [27:0] lba_q, lba_qq;
     logic [31:0] cur_lba, track_lba;
     always_ff @(posedge clk) begin
-        chs_cyl_heads <= cylinder * cfg_hpc + 21'(head);
-        sector_offset_q <= sector == 0 ? 8'd0 : sector - 8'd1;
+        chs_cyl_heads <= d.cylinder * d.cfg_hpc + 21'(d.head);
+        sector_offset_q <= d.sector == 0 ? 8'd0 : d.sector - 8'd1;
         lba_mode_q <= lba_mode;
-        lba_q <= lba_addr;
-        chs_track <= chs_cyl_heads * cfg_spt;
+        lba_q <= d.lba_addr;
+        chs_track <= chs_cyl_heads * d.cfg_spt;
         lba_mode_qq <= lba_mode_q;
         lba_qq <= lba_q;
         cur_lba <= lba_mode_qq ? {4'b0, lba_qq} : {2'b0, chs_track} + 32'(sector_offset_q);
         track_lba <= lba_mode_qq ? {4'b0, lba_qq} : {2'b0, chs_track};
     end
-    wire [8:0] count = secount == 0 ? 9'd256 : {1'b0, secount};
-    wire range_bad = {1'b0, cur_lba} + 33'(count) > {1'b0, capacity};
+    wire [8:0] count = d.secount == 0 ? 9'd256 : {1'b0, d.secount};
+    wire range_bad = {1'b0, cur_lba} + 33'(count) > {1'b0, d.capacity};
 
     // ---- Divider (cylinders at mount and after SPECIFY) -----------------
-    logic [31:0] div_quotient, div_remainder;
+    logic [31:0] div_quotient;
+    logic [11:0] div_remainder;
     logic [12:0] div_divisor;
     logic [5:0] div_step;
-    wire [32:0] div_trial = {div_remainder, div_quotient[31]} - {20'b0, div_divisor};
+    wire [13:0] div_trial = {1'b0, div_remainder, div_quotient[31]} - {1'b0, div_divisor};
 
     // ---- Ring and write buffer ------------------------------------------
     // Two 16-bit banks so that a 32-bit access may start on any word.
     (* ram_style = "block" *) logic [15:0] ring_even [0:4095];
     (* ram_style = "block" *) logic [15:0] ring_odd [0:4095];
     logic [15:0] ring_even_q, ring_odd_q;
-    // The write buffer is a ring of 32 sectors too: the sectors waiting
-    // for the card are wb_count from slot wb_lo on, for LBA wb_lba on, and
-    // the host writes the slot after them.
-    (* ram_style = "block" *) logic [15:0] wbuf_even [0:4095];
-    (* ram_style = "block" *) logic [15:0] wbuf_odd [0:4095];
     logic [4:0] wb_lo, write_from;
     logic [5:0] wb_count, write_count;
     logic [31:0] wb_lba;
     logic wb_recheck;
     logic [31:0] data_lba;            // sector the host transfers
-    logic [31:0] win_lo, win_hi, target;
-    // win_hi - win_lo, at most 32, kept separately to spare the window
-    // checks their 32-bit subtractions.
+    logic [31:0] win_hi, target;
+    // The start of the window is win_hi - win_size.
     logic [5:0] win_size;
     logic [4:0] fetch_lo;
     logic [4:0] fetch_k;
     logic inflight, stale, read_fault, active_read, drop_pending;
     logic [31:0] drop_at;
     logic port_busy, port_write, write_owned, write_want, write_zero;
-    logic [31:0] write_lba, format_lba;
+    // A soft reset can leave acknowledged PIO data waiting for the card.
+    // Keep its destination even when the channel reselects the master.
+    logic write_slave;
+    logic [31:0] write_lba;
     logic [8:0] format_left;
     logic format_failed;
     logic [1:0] div_post;
-    wire [31:0] into_window = data_lba - win_lo;
     // READ MULTIPLE commits a whole block to the host on one DRQ. A
     // partial cache hit must wait for the rest before raising IRQ14.
-    wire [31:0] ahead = win_hi - data_lba;
+    wire [32:0] ahead = {1'b0, win_hi} - {1'b0, data_lba};
+    wire in_window = ahead <= 33'(win_size);
     wire [4:0] read_block = command != READ_MULTIPLE ? 5'd1 :
-                            count < 9'(blocksize) ? count[4:0] : blocksize;
-    wire available = into_window < 32'(win_size) && ahead[5:0] >= 6'(read_block);
-    wire in_reach = into_window <= 32'(win_size) + (inflight && !stale ? 32'(fetch_k) : 32'd0);
+                            count < 9'(d.blocksize) ? count[4:0] : d.blocksize;
+    wire available = in_window && ahead[5:0] >= 6'(read_block);
+    wire in_reach = in_window || (inflight && !stale && ahead >= -33'(fetch_k));
 
-    // Host side: read the word at pos and the one after it.
+    // The host and card use opposite ports of the same RAM.
     wire [6:0] host_index = pos[7:1];
-    wire [11:0] ring_even_addr = {data_lba[4:0], host_index + 7'(pos[0])};
-    wire [11:0] ring_odd_addr = {data_lba[4:0], host_index};
-    always_ff @(posedge clk) begin
-        ring_even_q <= ring_even[ring_even_addr];
-        ring_odd_q <= ring_odd[ring_odd_addr];
-    end
     // Card side: fetch_lo is the first slot of the transfer, read or write.
     wire [11:0] ring_fill_addr = {fetch_lo, 7'b0} + sd_buf_addr;
     always_ff @(posedge clk) begin
-        if (sd_buf_we && port_busy && !port_write) begin
+        if (sd_buf_we && port_busy && !port_write && !stale && !drop_pending) begin
             ring_even[ring_fill_addr] <= sd_buf_wdata[15:0];
             ring_odd[ring_fill_addr] <= sd_buf_wdata[31:16];
         end
         if (write_zero)
             sd_buf_rdata <= 32'd0;
         else
-            sd_buf_rdata <= {wbuf_odd[ring_fill_addr], wbuf_even[ring_fill_addr]};
+            sd_buf_rdata <= {ring_odd[ring_fill_addr], ring_even[ring_fill_addr]};
     end
 
     // ---- Fetch engine --------------------------------------------------
     wire [5:0] room = !active_read ? 6'd32 : ahead <= 32 ? 6'd32 - 6'(ahead) : 6'd0;
-    wire [31:0] want = target > win_hi ? target - win_hi : 32'd0;
-    wire [5:0] want16 = want >= 16 ? 6'd16 : 6'(want);
+    wire [32:0] want = {1'b0, target} - {1'b0, win_hi};
+    wire [5:0] want16 = want[32] ? 6'd0 : want >= 16 ? 6'd16 : 6'(want);
     wire [5:0] fetch_now = room < want16 ? room : want16;
     // Fetch as much as wanted, up to 16 sectors, once the ring has room for
     // it. (A read waiting for win_hi always finds room: nothing is ahead.)
     wire fetch_go = !port_busy && !write_want && !read_fault && fetch_now != 0 && fetch_now == want16;
 
     // ---- Identify ------------------------------------------------------
-    wire [15:0] default_cyl = full_size <= CHS_LIMIT ? tracks : 16'd16383;
-    wire [26:0] default_cap = full_size <= CHS_LIMIT ? full_size : CHS_LIMIT;
+    wire [15:0] default_cyl = d.full_size <= CHS_LIMIT ? d.tracks : 16'd16383;
+    wire [26:0] default_cap = d.full_size <= CHS_LIMIT ? d.full_size : CHS_LIMIT;
     function automatic logic [15:0] identify_word(input logic [7:0] w);
         case (w)
             0: return 16'h0040;
@@ -260,7 +265,7 @@ module ide_disk #(
             21: return 16'd32;
             23, 24, 25, 26: return FIRMWARE[16*(26 - w) +: 16];
             27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46:
-                return MODEL[16*(46 - w) +: 16];
+                return unit ? SLAVE_MODEL[16*(46 - w) +: 16] : MODEL[16*(46 - w) +: 16];
             47: return 16'h8000 | 16'(MAX_MULTIPLE);
             48: return 16'h0001;
             49: return 16'h0f00;
@@ -268,38 +273,40 @@ module ide_disk #(
             51: return 16'h0200;
             52: return 16'd120;
             53: return 16'h0007;
-            54: return params_specified ? spec_cyl : default_cyl;
-            55: return params_specified ? 16'(cfg_hpc) : 16'd16;
-            56: return params_specified ? 16'(cfg_spt) : 16'd63;
-            57: return params_specified ? spec_cap[15:0] : default_cap[15:0];
-            58: return params_specified ? {4'b0, spec_cap[27:16]} : {5'b0, default_cap[26:16]};
-            59: return blocksize != 0 ? 16'h0100 | 16'(blocksize) : 16'h0000;
-            60: return full_size[15:0];
-            61: return {5'b0, full_size[26:16]};
-            63: return {xfer_mode == 2'd2 ? 8'(1 << xfer_sub) : 8'h00, 8'h07};
+            54: return d.params_specified ? d.spec_cyl : default_cyl;
+            55: return d.params_specified ? 16'(d.cfg_hpc) : 16'd16;
+            56: return d.params_specified ? 16'(d.cfg_spt) : 16'd63;
+            57: return d.params_specified ? d.spec_cap[15:0] : default_cap[15:0];
+            58: return d.params_specified ? {4'b0, d.spec_cap[27:16]} : {5'b0, default_cap[26:16]};
+            59: return d.blocksize != 0 ? 16'h0100 | 16'(d.blocksize) : 16'h0000;
+            60: return d.full_size[15:0];
+            61: return {5'b0, d.full_size[26:16]};
+            63: return {d.xfer_mode == 2'd2 ? 8'(1 << d.xfer_sub) : 8'h00, 8'h07};
             64: return 16'h0003;
             65, 66, 67, 68: return 16'd120;
             80: return 16'h007e;
             81: return 16'h0019;
             83, 84, 87: return 16'h4000;
-            88: return {xfer_mode == 2'd3 ? 8'(1 << xfer_sub) : 8'h00, 8'h3f};
-            93: return 16'h601b;
+            88: return {d.xfer_mode == 2'd3 ? 8'(1 << d.xfer_sub) : 8'h00, 8'h3f};
+            93: return unit ? 16'h6b00 : 16'h601b;
             default: return 16'h0000;
         endcase
     endfunction
 
     // ---- Register reads ------------------------------------------------
-    wire [7:0] drive_head = {1'b1, lba_mode, 1'b1, cur_dev, head};
-    wire [7:0] shown_status = !present ? 8'h7f : cur_dev ? 8'h00 : status;
+    wire [7:0] drive_head = {1'b1, lba_mode, 1'b1, cur_dev, d.head};
+    assign draining = !write_owned && (write_want || (port_busy && port_write));
+    wire [7:0] shown_status = !present ? 8'h7f : !selected ? 8'h00 :
+                              draining ? BSY : d.status;
     function automatic logic [7:0] register_byte(input logic [2:0] r);
         if (!present)
             return 8'h7f;
         case (r)
-            1: return error;
-            2: return secount;
-            3: return sector;
-            4: return cylinder[7:0];
-            5: return cylinder[15:8];
+            1: return d.error;
+            2: return d.secount;
+            3: return d.sector;
+            4: return d.cylinder[7:0];
+            5: return d.cylinder[15:8];
             6: return drive_head;
             7: return shown_status;
             default: return 8'hff;
@@ -338,14 +345,19 @@ module ide_disk #(
                       data_access && (write_drq || dma_go);
     wire [4:0] wb_slot = wb_lo + wb_count[4:0];
     wire [15:0] wb_word = data_lanes[1] ? host_wdata[15:0] : {2{host_wdata[7:0]}};
-    wire [6:0] wb_even_index = two_words && pos[0] ? host_index + 1'b1 : host_index;
+    wire to_disk = is_write_cmd || is_dma_write || command == FORMAT;
+    wire [4:0] host_slot = to_disk ? wb_slot : data_lba[4:0];
+    wire [11:0] even_addr = {host_slot, host_index + 7'(pos[0])};
+    wire [11:0] odd_addr = {host_slot, host_index};
     always_ff @(posedge clk) begin
+        ring_even_q <= ring_even[even_addr];
+        ring_odd_q <= ring_odd[odd_addr];
         if (wbuf_write && (two_words || !pos[0]))
-            wbuf_even[{wb_slot, wb_even_index}] <= two_words && pos[0] ? host_wdata[31:16] :
-                                                   two_words ? host_wdata[15:0] : wb_word;
+            ring_even[even_addr] <= two_words && pos[0] ? host_wdata[31:16] :
+                                            two_words ? host_wdata[15:0] : wb_word;
         if (wbuf_write && (two_words || pos[0]))
-            wbuf_odd[{wb_slot, host_index}] <= two_words && !pos[0] ? host_wdata[31:16] :
-                                               two_words ? host_wdata[15:0] : wb_word;
+            ring_odd[odd_addr] <= two_words && !pos[0] ? host_wdata[31:16] :
+                                             two_words ? host_wdata[15:0] : wb_word;
     end
 
     // Next CHS or LBA sector after a transfer.
@@ -353,31 +365,31 @@ module ide_disk #(
         logic [8:0] s;
         logic [4:0] h;
         if (lba_mode)
-            lba_addr <= lba_addr + 1'b1;
+            disk[unit].lba_addr <= d.lba_addr + 1'b1;
         else begin
-            s = {1'b0, sector} + 9'd1;
-            h = {1'b0, head} + 5'd1;
-            if ({1'b0, s} == {1'b0, cfg_spt} + 10'd1) begin
-                sector <= 8'd1;
-                if (h == cfg_hpc) begin
-                    head <= 4'd0;
-                    cylinder <= cylinder + 1'b1;
+            s = {1'b0, d.sector} + 9'd1;
+            h = {1'b0, d.head} + 5'd1;
+            if ({1'b0, s} == {1'b0, d.cfg_spt} + 10'd1) begin
+                disk[unit].sector <= 8'd1;
+                if (h == d.cfg_hpc) begin
+                    disk[unit].head <= 4'd0;
+                    disk[unit].cylinder <= d.cylinder + 1'b1;
                 end else
-                    head <= h[3:0];
+                    disk[unit].head <= h[3:0];
             end else
-                sector <= s[7:0];
+                disk[unit].sector <= s[7:0];
         end
     endtask
 
     // 86Box updates the bus master's interrupt bit on each raise.
     task automatic raise_irq();
-        irqstat <= 1;
+        disk[unit].irqstat <= 1;
         irq_event <= 1;
     endtask
 
     task automatic fail(input logic [7:0] code);
-        status <= DRDY | ERR | DSC;
-        error <= code;
+        disk[unit].status <= DRDY | ERR | DSC;
+        disk[unit].error <= code;
         pos <= 0;
         raise_irq();
         phase <= P_IDLE;
@@ -386,16 +398,16 @@ module ide_disk #(
     endtask
 
     task automatic finish();
-        status <= DRDY | DSC;
+        disk[unit].status <= DRDY | DSC;
         raise_irq();
         phase <= P_IDLE;
     endtask
 
-    task automatic signature();
-        secount <= 8'd1;
-        sector <= 8'd1;
-        cylinder <= 16'd0;
-        head <= 4'd0;
+    task automatic signature(input logic dev);
+        disk[dev].secount <= 8'd1;
+        disk[dev].sector <= 8'd1;
+        disk[dev].cylinder <= 16'd0;
+        disk[dev].head <= 4'd0;
     endtask
 
     task automatic wait_for(input int cycles);
@@ -409,9 +421,22 @@ module ide_disk #(
         drop_at <= at;
     endtask
 
+    task automatic reset_drives(input logic [7:0] new_status);
+        for (int i = 0; i < 2; i++) begin
+            signature(1'(i));
+            disk[i].status <= new_status;
+            disk[i].error <= 8'd1;
+            if (&mounted)
+                disk[i].irqstat <= 0;
+        end
+        if (&mounted)
+            drop_window(target);
+    endtask
+
     // Send n sectors of the write buffer from wb_lo on to the card, for lba
     // on. The command waits in P_WRITE.
     task automatic commit_batch(input logic [5:0] n, input logic [31:0] lba);
+        write_slave <= unit;
         write_lba <= lba;
         write_count <= n;
         write_from <= wb_lo;
@@ -426,36 +451,36 @@ module ide_disk #(
 
     // A PIO write's sector is done: the interrupt (once per block for WRITE
     // MULTIPLE) and the next sector's DRQ.
-    wire write_block_end = command != WRITE_MULTIPLE || blockcount + 1'b1 >= blocksize || secount == 1;
+    wire write_block_end = command != WRITE_MULTIPLE || blockcount + 1'b1 >= d.blocksize || d.secount == 1;
     task automatic sector_written();
         if (write_block_end) begin
             raise_irq();
             blockcount <= 0;
         end else
             blockcount <= blockcount + 1'b1;
-        secount <= secount - 1'b1;
+        disk[unit].secount <= d.secount - 1'b1;
         phase <= P_IDLE;
-        if (secount != 1) begin
-            status <= DRQ | DRDY | DSC;
+        if (d.secount != 1) begin
+            disk[unit].status <= DRQ | DRDY | DSC;
             pos <= 0;
             next_sector();
         end else
-            status <= DRDY | DSC;
+            disk[unit].status <= DRDY | DSC;
     endtask
 
     // A PIO block cannot pause for the card between sectors. At its
     // boundary either reserve space for the next block or flush first.
-    wire [5:0] next_block = command == WRITE_MULTIPLE ? 6'(blocksize) : 6'd1;
+    wire [5:0] next_block = command == WRITE_MULTIPLE ? 6'(d.blocksize) : 6'd1;
     task automatic buffer_pio_sector();
         if (wb_count != 0 && (range_bad || cur_lba != wb_lba + 32'(wb_count))) begin
             // A discontinuity (e.g. CHS sector 0): send the preceding run first.
             commit_batch(wb_count, wb_lba);
             wb_recheck <= 1;
-        end else if (command == WRITE_MULTIPLE && blocksize == 0)
+        end else if (command == WRITE_MULTIPLE && d.blocksize == 0)
             fail(ABRT_ERR);
         else if (range_bad)
             fail(IDNF_ERR);
-        else if (secount == 1 || (write_block_end && wb_count + next_block >= 6'(WRITE_BATCH)))
+        else if (d.secount == 1 || (write_block_end && wb_count + next_block >= 6'(WRITE_BATCH)))
             commit_batch(wb_count + 1'b1, wb_count == 0 ? cur_lba : wb_lba);
         else begin
             if (wb_count == 0)
@@ -475,6 +500,7 @@ module ide_disk #(
         if (write_zero)
             write_want <= 0;
         if (wb_count != 0 && !is_dma) begin
+            write_slave <= unit;
             write_lba <= wb_lba;
             write_count <= wb_count;
             write_from <= wb_lo;
@@ -494,12 +520,12 @@ module ide_disk #(
         ring_read <= 0;
         if (reset) begin
             dma_phase <= 0;
-            present <= 0;
-            capacity <= 0;
+            mounted <= 0;
             phase <= P_IDLE;
             cmd_pending <= 0;
             reset_count <= 0;
-            irqstat <= 0;
+            for (int i = 0; i < 2; i++)
+                disk[i].irqstat <= 0;
             cur_dev <= 0;
             nien <= 0;
             srst <= 0;
@@ -515,7 +541,6 @@ module ide_disk #(
             active_read <= 0;
             read_fault <= 0;
             drop_pending <= 0;
-            win_lo <= 0;
             win_hi <= 0;
             win_size <= 0;
             target <= 0;
@@ -549,7 +574,7 @@ module ide_disk #(
                     write_owned <= 0;
                     phase <= P_IDLE;
                     if (dma_left != 0) begin
-                        status <= DRQ | DRDY | DSC;
+                        disk[unit].status <= DRQ | DRDY | DSC;
                         pos <= 0;
                     end else
                         finish();
@@ -570,7 +595,6 @@ module ide_disk #(
                 // Requested below in an earlier cycle; a request made in this
                 // cycle sets drop_pending again.
                 drop_pending <= 0;
-                win_lo <= drop_at;
                 win_hi <= drop_at;
                 win_size <= 0;
                 read_fault <= 0;
@@ -583,6 +607,7 @@ module ide_disk #(
                     port_write <= 1;
                     sd_req <= 1;
                     sd_write <= 1;
+                    sd_slave <= write_slave;
                     sd_lba <= write_lba;
                     sd_count <= write_count;
                     fetch_lo <= write_from;
@@ -592,12 +617,12 @@ module ide_disk #(
                     inflight <= 1;
                     sd_req <= 1;
                     sd_write <= 0;
+                    sd_slave <= unit;
                     sd_lba <= win_hi;
                     sd_count <= fetch_now;
                     fetch_lo <= win_hi[4:0];
                     fetch_k <= fetch_now[4:0];
                     if (win_size + fetch_now > 32) begin
-                        win_lo <= win_hi + 32'(fetch_now) - 32;
                         win_size <= 6'd32 - fetch_now;
                     end
                 end
@@ -609,7 +634,8 @@ module ide_disk #(
                 reset_count <= reset_count - 1'b1;
                 if (reset_count == 1) begin
                     cur_dev <= 0;
-                    status <= DRDY | DSC;
+                    for (int i = 0; i < 2; i++)
+                        disk[i].status <= DRDY | DSC;
                     reset_pending <= 0;
                     if (diag) begin
                         diag <= 0;
@@ -628,20 +654,19 @@ module ide_disk #(
                         diag <= 0;
                         if (wdata[18] && !srst) begin
                             abort_command();
-                            if (!cur_dev) begin
-                                status <= BSY;
-                                error <= 8'd1;
+                            if (selected) begin
+                                for (int i = 0; i < 2; i++) begin
+                                    disk[i].status <= BSY;
+                                    disk[i].error <= 8'd1;
+                                end
                             end
                         end else if (!wdata[18] && srst) begin
                             abort_command();
-                            signature();
-                            error <= 8'd1;
-                            if (!cur_dev) begin
-                                status <= BSY;
+                            reset_drives(selected ? BSY : DRDY | DSC);
+                            if (selected) begin
                                 reset_pending <= 1;
                                 reset_count <= 24'(SRST_DELAY);
                             end else begin
-                                status <= DRDY | DSC;
                                 cur_dev <= 0;
                             end
                         end
@@ -654,11 +679,11 @@ module ide_disk #(
                     for (int lane = 0; lane < 4; lane++)
                         if (host_sel[lane] && !data_lanes[lane]) begin
                             read_hold[8*lane +: 8] <= register_byte({host_addr, 2'(lane)});
-                            if (host_addr && lane == 3 && !cur_dev)
-                                irqstat <= 0;
+                            if (host_addr && lane == 3 && selected)
+                                disk[unit].irqstat <= 0;
                         end
                     if (data_access) begin
-                        if ((!present || cur_dev) && !dma_go)
+                        if (!selected && !dma_go)
                             read_hold <= 32'hff7f_ff7f;
                         else if (read_drq || dma_go) begin
                             if (command == IDENTIFY)
@@ -671,13 +696,13 @@ module ide_disk #(
                             pos <= pos_next[7:0];
                             if (pos_next[8]) begin
                                 pos <= 0;
-                                status <= DRDY | DSC;
+                                disk[unit].status <= DRDY | DSC;
                                 if (is_dma) begin
                                     // The next sector, or the bus master's
                                     // last data, before the interrupt.
                                     data_lba <= data_lba + 1'b1;
                                     dma_left <= dma_left - 1'b1;
-                                    status <= BSY | DRDY | DSC;
+                                    disk[unit].status <= BSY | DRDY | DSC;
                                     if (dma_left != 1)
                                         phase <= P_READ_WAIT;
                                     else begin
@@ -686,16 +711,16 @@ module ide_disk #(
                                         phase <= P_DMA_END;
                                     end
                                 end else if (is_read_cmd) begin
-                                    secount <= secount - 1'b1;
-                                    if (secount != 1) begin
+                                    disk[unit].secount <= d.secount - 1'b1;
+                                    if (d.secount != 1) begin
                                         next_sector();
                                         data_lba <= data_lba + 1'b1;
                                         if (blockcount != 0) begin
                                             // Keep DRQ asserted across sectors of the same PIO block.
                                             blockcount <= blockcount - 1'b1;
-                                            status <= DRQ | DRDY | DSC;
+                                            disk[unit].status <= DRQ | DRDY | DSC;
                                         end else begin
-                                            status <= BSY | DRDY | DSC;
+                                            disk[unit].status <= BSY | DRDY | DSC;
                                             wait_for(MIN_DELAY);
                                         end
                                     end else
@@ -705,23 +730,25 @@ module ide_disk #(
                         end
                     end
                 end else begin
-                    // Register writes, lowest lane first; the command register
-                    // is written in the next cycle.
+                    // Both drives latch task-file writes. Only the selected
+                    // drive executes the command, one cycle after selection.
                     if (!host_addr) begin
                         if (host_sel[1] && !data_lanes[1] && regs_writable)
                             features <= host_wdata[15:8];
-                        if (host_sel[2] && !data_lanes[2] && regs_writable)
-                            secount <= host_wdata[23:16];
-                        if (host_sel[3] && !data_lanes[3] && regs_writable) begin
-                            sector <= host_wdata[31:24];
-                            lba_addr[7:0] <= host_wdata[31:24];
+                        for (int i = 0; i < 2; i++) begin
+                            if (host_sel[2] && !data_lanes[2] && regs_writable)
+                                disk[i].secount <= host_wdata[23:16];
+                            if (host_sel[3] && !data_lanes[3] && regs_writable) begin
+                                disk[i].sector <= host_wdata[31:24];
+                                disk[i].lba_addr[7:0] <= host_wdata[31:24];
+                            end
                         end
                         if (data_access && (write_drq || dma_go)) begin
                             // The data goes to the buffer (wbuf_write).
                             pos <= pos_next[7:0];
                             if (pos_next[8]) begin
                                 pos <= 0;
-                                status <= BSY;
+                                disk[unit].status <= BSY;
                                 if (is_dma) begin
                                     // Commit when the buffer is full or
                                     // the data ends, else take the next
@@ -733,7 +760,7 @@ module ide_disk #(
                                             dma_phase <= 0;
                                     end else begin
                                         wb_count <= wb_count + 1'b1;
-                                        status <= DRQ | DRDY | DSC;
+                                        disk[unit].status <= DRQ | DRDY | DSC;
                                     end
                                 end else if (is_write_cmd)
                                     buffer_pio_sector();
@@ -742,33 +769,37 @@ module ide_disk #(
                             end
                         end
                     end else if (present) begin
-                        if (host_sel[0] && regs_writable) begin
-                            cylinder[7:0] <= wdata[7:0];
-                            lba_addr[15:8] <= wdata[7:0];
-                        end
-                        if (sel[1] && regs_writable) begin
-                            cylinder[15:8] <= wdata[15:8];
-                            lba_addr[23:16] <= wdata[15:8];
+                        for (int i = 0; i < 2; i++) begin
+                            if (host_sel[0] && regs_writable) begin
+                                disk[i].cylinder[7:0] <= wdata[7:0];
+                                disk[i].lba_addr[15:8] <= wdata[7:0];
+                            end
+                            if (sel[1] && regs_writable) begin
+                                disk[i].cylinder[15:8] <= wdata[15:8];
+                                disk[i].lba_addr[23:16] <= wdata[15:8];
+                            end
                         end
                         if (sel[2]) begin
                             if (wdata[20] != cur_dev && reset_pending) begin
                                 // Selecting the other drive ends a reset at once.
                                 cur_dev <= wdata[20];
-                                status <= DRDY | DSC;
-                                error <= 8'd1;
-                                signature();
+                                reset_drives(DRDY | DSC);
                                 reset_pending <= 0;
                                 reset_count <= 0;
                                 diag <= 0;
                                 abort_command();
-                            end else begin
+                            end else if (!(&mounted) || regs_writable) begin
+                                if (wdata[20] != cur_dev && &mounted)
+                                    drop_window(target);
                                 cur_dev <= wdata[20];
                                 if (wdata[20] != cur_dev)
                                     irq_event <= 1;
                                 if (regs_writable) begin
-                                    head <= wdata[19:16];
                                     lba_mode <= wdata[22];
-                                    lba_addr[27:24] <= wdata[19:16];
+                                    for (int i = 0; i < 2; i++) begin
+                                        disk[i].head <= wdata[19:16];
+                                        disk[i].lba_addr[27:24] <= wdata[19:16];
+                                    end
                                 end
                             end
                         end
@@ -783,52 +814,50 @@ module ide_disk #(
             // ---- Command register ----
             if (cmd_pending) begin
                 cmd_pending <= 0;
-                if (present && !status[7] && !status[3] && (!cur_dev || cmd_value == DIAGNOSTICS)) begin
-                    if (!cur_dev)
-                        irqstat <= 0;
+                if (regs_writable && (selected || cmd_value == DIAGNOSTICS)) begin
+                    if (selected)
+                        disk[unit].irqstat <= 0;
                     command <= cmd_value;
-                    error <= 0;
+                    disk[unit].error <= 0;
                     first_sector <= 1;
                     phase <= P_IDLE;
                     casez (cmd_value)
                         8'h1?, 8'h7?: begin
-                            status <= DRDY | BSY;
+                            disk[unit].status <= DRDY | BSY;
                             wait_for(SHORT_DELAY);
                         end
                         SRST_CMD: begin
-                            status <= DRDY;
+                            disk[unit].status <= DRDY;
                             wait_for(SHORT_DELAY);
                         end
                         READ, READ_NORETRY, READ_MULTIPLE, READ_DMA, READ_DMA_ALT, WRITE_DMA, WRITE_DMA_ALT,
                         VERIFY, VERIFY_ONCE, READ_NATIVE_MAX, SPECIFY, PACKET: begin
                             blockcount <= 0;
-                            status <= BSY;
+                            disk[unit].status <= BSY;
                             wait_for(SHORT_DELAY);
                         end
                         WRITE, WRITE_NORETRY, WRITE_MULTIPLE, FORMAT: begin
                             blockcount <= 0;
-                            status <= cmd_value == FORMAT ? DRQ : DRQ | DSC | DRDY;
+                            disk[unit].status <= cmd_value == FORMAT ? DRQ : DRQ | DSC | DRDY;
                             pos <= 0;
                             drop_window(target);
                         end
                         IDENTIFY, SET_FEATURES, IDENTIFY_PACKET, SET_MULTIPLE, 8'h00, STANDBY_NOW, IDLE_NOW,
                         SET_IDLE, CHECK_POWER, SLEEP: begin
-                            status <= BSY;
+                            disk[unit].status <= BSY;
                             wait_for(MIN_DELAY);
                         end
                         DIAGNOSTICS: begin
                             cur_dev <= 0;
-                            signature();
-                            status <= BSY;
-                            error <= 8'd1;
+                            reset_drives(BSY);
                             diag <= 1;
                             reset_pending <= 1;
                             reset_count <= 24'(DIAG_DELAY);
                             abort_command();
                         end
                         default: begin
-                            status <= DRDY | ERR | DSC;
-                            error <= ABRT_ERR;
+                            disk[unit].status <= DRDY | ERR | DSC;
+                            disk[unit].error <= ABRT_ERR;
                             raise_irq();
                         end
                     endcase
@@ -843,23 +872,23 @@ module ide_disk #(
                     else casez (command)
                         8'h1?: finish();
                         8'h7?: begin
-                            if (!lba_mode && cylinder >= tracks)
+                            if (!lba_mode && d.cylinder >= d.tracks)
                                 fail(IDNF_ERR);
                             else
                                 finish();
                         end
                         SRST_CMD: begin
-                            error <= 8'd1;
-                            signature();
+                            disk[unit].error <= 8'd1;
+                            signature(unit);
                             finish();
                         end
                         8'h00, STANDBY_NOW, IDLE_NOW, SET_IDLE: finish();
                         CHECK_POWER, SLEEP: begin
-                            secount <= 8'hff;
+                            disk[unit].secount <= 8'hff;
                             finish();
                         end
                         READ, READ_NORETRY, READ_MULTIPLE, READ_DMA, READ_DMA_ALT: begin
-                            if (command == READ_MULTIPLE && blocksize == 0)
+                            if (command == READ_MULTIPLE && d.blocksize == 0)
                                 fail(ABRT_ERR);
                             else if (range_bad)
                                 fail(IDNF_ERR);
@@ -870,8 +899,8 @@ module ide_disk #(
                                     active_read <= 1;
                                     dma_left <= count;
                                     dma_phase <= is_dma;
-                                    target <= {1'b0, cur_lba} + 33'(count) + 33'(READAHEAD) > {1'b0, capacity} ?
-                                              capacity : cur_lba + 32'(count) + 32'(READAHEAD);
+                                    target <= {1'b0, cur_lba} + 33'(count) + 33'(READAHEAD) > {1'b0, d.capacity} ?
+                                              d.capacity : cur_lba + 32'(count) + 32'(READAHEAD);
                                 end
                                 phase <= P_READ_WAIT;
                             end
@@ -884,7 +913,7 @@ module ide_disk #(
                                 dma_left <= count;
                                 dma_phase <= 1;
                                 pos <= 0;
-                                status <= DRQ | DRDY | DSC;
+                                disk[unit].status <= DRQ | DRDY | DSC;
                                 drop_window(target);
                                 phase <= P_IDLE;
                             end
@@ -894,42 +923,42 @@ module ide_disk #(
                             finish();
                         end
                         FORMAT: begin
-                            format_lba <= track_lba;
-                            format_left <= {1'b0, secount};
+                            data_lba <= track_lba;
+                            format_left <= {1'b0, d.secount};
                             format_failed <= 0;
                             write_zero <= 1;
                             phase <= P_FORMAT;
                         end
                         SPECIFY: begin
-                            cfg_spt <= count;
-                            cfg_hpc <= {1'b0, head} + 5'd1;
-                            params_specified <= 1;
-                            div_quotient <= {5'b0, full_size <= CHS_LIMIT ? full_size : CHS_LIMIT};
+                            disk[unit].cfg_spt <= count;
+                            disk[unit].cfg_hpc <= {1'b0, d.head} + 5'd1;
+                            disk[unit].params_specified <= 1;
+                            div_quotient <= {5'b0, d.full_size <= CHS_LIMIT ? d.full_size : CHS_LIMIT};
                             div_remainder <= 0;
-                            div_divisor <= 13'(count) * (13'(head) + 13'd1);
+                            div_divisor <= 13'(count) * (13'(d.head) + 13'd1);
                             div_step <= 32;
                             div_post <= 0;
                             phase <= P_DIVIDE;
                         end
                         SET_MULTIPLE: begin
-                            if (secount < 2 || secount > 8'(MAX_MULTIPLE))
+                            if (d.secount < 2 || d.secount > 8'(MAX_MULTIPLE))
                                 fail(ABRT_ERR);
                             else begin
-                                blocksize <= secount[4:0];
+                                disk[unit].blocksize <= d.secount[4:0];
                                 finish();
                             end
                         end
                         // Transfer modes: PIO 0-4, multiword DMA 0-2, Ultra
                         // DMA 0-5. IDENTIFY shows a selected DMA mode.
                         SET_FEATURES: begin
-                            if (features == 8'h03 && ((secount[7:3] == 0 && secount[2:0] <= 1) ||
-                                                      (secount[7:3] == 1 && secount[2:0] <= 4))) begin
-                                xfer_mode <= 2'd0;
+                            if (features == 8'h03 && ((d.secount[7:3] == 0 && d.secount[2:0] <= 1) ||
+                                                      (d.secount[7:3] == 1 && d.secount[2:0] <= 4))) begin
+                                disk[unit].xfer_mode <= 2'd0;
                                 finish();
-                            end else if (features == 8'h03 && ((secount[7:3] == 4 && secount[2:0] <= 2) ||
-                                                               (secount[7:3] == 8 && secount[2:0] <= 5))) begin
-                                xfer_mode <= secount[6] ? 2'd3 : 2'd2;
-                                xfer_sub <= secount[2:0];
+                            end else if (features == 8'h03 && ((d.secount[7:3] == 4 && d.secount[2:0] <= 2) ||
+                                                               (d.secount[7:3] == 8 && d.secount[2:0] <= 5))) begin
+                                disk[unit].xfer_mode <= d.secount[6] ? 2'd3 : 2'd2;
+                                disk[unit].xfer_sub <= d.secount[2:0];
                                 finish();
                             end else if (features == 8'h5d || features == 8'h5e || features == 8'h66 ||
                                          features == 8'hcc || features == 8'hdd || features == 8'hde)
@@ -939,19 +968,19 @@ module ide_disk #(
                         end
                         READ_NATIVE_MAX: begin
                             if (lba_mode) begin
-                                head <= 4'(full_size - 1'b1 >> 24);
-                                cylinder <= 16'(full_size - 1'b1 >> 8);
-                                sector <= 8'(full_size - 1'b1);
+                                disk[unit].head <= 4'(d.full_size - 1'b1 >> 24);
+                                disk[unit].cylinder <= 16'(d.full_size - 1'b1 >> 8);
+                                disk[unit].sector <= 8'(d.full_size - 1'b1);
                             end else begin
-                                head <= 4'd15;
-                                cylinder <= tracks - 1'b1;
-                                sector <= 8'd63;
+                                disk[unit].head <= 4'd15;
+                                disk[unit].cylinder <= d.tracks - 1'b1;
+                                disk[unit].sector <= 8'd63;
                             end
                             finish();
                         end
                         IDENTIFY: begin
                             pos <= 0;
-                            status <= DRQ | DRDY | DSC;
+                            disk[unit].status <= DRQ | DRDY | DSC;
                             raise_irq();
                             phase <= P_IDLE;
                         end
@@ -962,7 +991,7 @@ module ide_disk #(
                 P_READ_WAIT: begin
                     if (available) begin
                         pos <= 0;
-                        status <= DRQ | DRDY | DSC;
+                        disk[unit].status <= DRQ | DRDY | DSC;
                         phase <= P_IDLE;
                         if (!is_dma)
                             raise_irq();
@@ -981,25 +1010,25 @@ module ide_disk #(
                 P_DIVIDE, P_MOUNT: begin
                     if (div_step != 0) begin
                         div_step <= div_step - 1'b1;
-                        div_quotient <= {div_quotient[30:0], !div_trial[32]};
-                        div_remainder <= div_trial[32] ? {div_remainder[30:0], div_quotient[31]} : div_trial[31:0];
+                        div_quotient <= {div_quotient[30:0], !div_trial[13]};
+                        div_remainder <= div_trial[13] ? {div_remainder[10:0], div_quotient[31]} : div_trial[11:0];
                     end else begin
                         div_post <= div_post + 1'b1;
                         if (phase == P_DIVIDE) begin
                             if (div_post == 0) begin
-                                spec_cyl <= div_quotient[15:0];
-                                spec_cap <= div_quotient[15:0] * div_divisor;
+                                disk[unit].spec_cyl <= div_quotient[15:0];
+                                disk[unit].spec_cap <= div_quotient[15:0] * div_divisor;
                             end else begin
                                 command <= 0;
-                                error <= 8'd1;
+                                disk[unit].error <= 8'd1;
                                 finish();
                             end
                         end else begin
                             if (div_post == 0)
-                                tracks <= div_quotient > 65535 ? 16'hffff : div_quotient[15:0];
+                                disk[mount_slave].tracks <= div_quotient > 65535 ? 16'hffff : div_quotient[15:0];
                             else begin
-                                full_size <= {1'b0, tracks, 10'b0} - {7'b0, tracks, 4'b0};
-                                present <= capacity >= 1008;
+                                disk[mount_slave].full_size <= {1'b0, disk[mount_slave].tracks, 10'b0} - {7'b0, disk[mount_slave].tracks, 4'b0};
+                                mounted[mount_slave] <= disk[mount_slave].capacity >= 1008;
                                 phase <= P_IDLE;
                             end
                         end
@@ -1017,9 +1046,10 @@ module ide_disk #(
                                 finish();
                         end else begin
                             format_left <= format_left - 1'b1;
-                            format_lba <= format_lba + 1'b1;
-                            if (format_lba < capacity) begin
-                                write_lba <= format_lba;
+                            data_lba <= data_lba + 1'b1;
+                            if (data_lba < d.capacity) begin
+                                write_slave <= unit;
+                                write_lba <= data_lba;
                                 write_count <= 1;
                                 write_want <= 1;
                                 write_owned <= 1;
@@ -1041,8 +1071,8 @@ module ide_disk #(
                 drop_window(target);
 
             if (mount) begin
-                present <= 0;
-                capacity <= image_sectors;
+                mounted[mount_slave] <= 0;
+                disk[mount_slave].capacity <= image_sectors;
                 drop_window(0);
                 target <= 0;
                 write_zero <= 0;
@@ -1055,24 +1085,24 @@ module ide_disk #(
                 reset_pending <= 0;
                 diag <= 0;
                 features <= 0;
-                status <= DRDY | DSC;
-                error <= 8'd1;
-                signature();
+                disk[mount_slave].status <= DRDY | DSC;
+                disk[mount_slave].error <= 8'd1;
+                signature(mount_slave);
                 lba_mode <= 0;
-                lba_addr <= 0;
+                disk[mount_slave].lba_addr <= 0;
                 cur_dev <= 0;
-                irqstat <= 0;
+                disk[mount_slave].irqstat <= 0;
                 nien <= 0;
                 srst <= 0;
                 pos <= 0;
                 command <= 0;
-                blocksize <= 5'(MAX_MULTIPLE);
+                disk[mount_slave].blocksize <= 5'(MAX_MULTIPLE);
                 blockcount <= 0;
-                xfer_mode <= 2'd0;
-                xfer_sub <= 3'd0;
-                cfg_spt <= 9'd63;
-                cfg_hpc <= 5'd16;
-                params_specified <= 0;
+                disk[mount_slave].xfer_mode <= 2'd0;
+                disk[mount_slave].xfer_sub <= 3'd0;
+                disk[mount_slave].cfg_spt <= 9'd63;
+                disk[mount_slave].cfg_hpc <= 5'd16;
+                disk[mount_slave].params_specified <= 0;
                 div_quotient <= image_sectors;
                 div_remainder <= 0;
                 div_divisor <= 13'd1008;

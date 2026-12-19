@@ -309,7 +309,7 @@ module qmtech_486 #(
     wire [31:0] com_rdata, pic_rdata, pit_rdata, rtc_rdata, kbd_rdata, sd_rdata, perf_rdata;
     // The IDE drive's bus and its card transfers through the SD engine.
     wire ide_cyc, ide_ctrl_cyc, ide_ack, ide_irq, ide_req, ide_write, ide_accept, ide_done, ide_buf_we;
-    wire ide_mount, ide_invalidate;
+    wire ide_mount, ide_mount_slave, ide_slave, ide_busy, ide_invalidate;
     wire [31:0] ide_rdata, ide_lba, ide_buf_wdata, ide_buf_rdata, ide_sectors;
     wire [5:0] ide_count;
     wire [7:0] ide_error;
@@ -589,7 +589,7 @@ module qmtech_486 #(
         .clk(wb_clk), .reset(cpu_reset), .power_reset(!clock_ready), .cyc(sd_cyc), .stb(io_stb), .we(io_we),
         .addr(io_addr[4:2]), .sel(io_sel), .wdata(io_wdata), .ack(sd_ack), .rdata(sd_rdata),
         .sd_clk, .sd_cmd, .sd_dat0,
-        .ide_req, .ide_write, .ide_lba, .ide_count, .ide_accept, .ide_done, .ide_error,
+        .ide_req, .ide_write, .ide_slave, .ide_busy, .ide_mount_slave, .ide_lba, .ide_count, .ide_accept, .ide_done, .ide_error,
         .ide_buf_addr, .ide_buf_we, .ide_buf_wdata, .ide_buf_rdata,
         .ide_mount, .ide_invalidate, .ide_sectors,
         .fdc_req, .fdc_write, .fdc_lba, .fdc_accept, .fdc_done, .fdc_error,
@@ -599,19 +599,19 @@ module qmtech_486 #(
         .audio_req, .audio_lba, .audio_count, .audio_accept, .audio_done, .audio_error,
         .audio_buf_addr, .audio_buf_we, .audio_buf_wdata, .card_active
     );
-    // The primary IDE hard disk, backed by HDD.IMG in the SD engine's slot 0.
+    // The primary IDE channel shares its engine between SD slots 0 and 3.
     ide_disk #(.CLOCK_HZ(WB_HZ)) hard_disk (
         .clk(wb_clk), .reset(cpu_reset), .cmd_cyc(ide_cyc), .ctrl_cyc(ide_ctrl_cyc), .stb(io_stb), .we(io_we),
         .addr(io_addr[2]), .sel(io_sel), .wdata(io_wdata), .ack(ide_ack), .rdata(ide_rdata), .irq(ide_irq),
-        .mount(ide_mount), .invalidate(ide_invalidate), .image_sectors(ide_sectors),
-        .sd_req(ide_req), .sd_write(ide_write), .sd_lba(ide_lba), .sd_count(ide_count),
+        .mount(ide_mount), .mount_slave(ide_mount_slave), .invalidate(ide_invalidate), .image_sectors(ide_sectors),
+        .sd_req(ide_req), .sd_slave(ide_slave), .sd_write(ide_write), .sd_lba(ide_lba), .sd_count(ide_count),
         .sd_accept(ide_accept), .sd_done(ide_done), .sd_error(ide_error),
         .sd_buf_addr(ide_buf_addr), .sd_buf_we(ide_buf_we), .sd_buf_wdata(ide_buf_wdata),
         .sd_buf_rdata(ide_buf_rdata),
         .dmarq(ide_dmarq), .dma_to_drive(ide_dma_to_drive), .dma_last_word(ide_dma_last_word),
         .dma_pending(ide_dma_pending), .dma_stb(ide_dma_stb), .dma_wide(ide_dma_wide), .dma_abort(ide_dma_abort),
         .dma_flushed(ide_dma_flushed), .dma_wdata(ide_dma_wdata), .dma_ack(ide_dma_ack), .irq_event(ide_irq_event),
-        .busy(), .resetting()
+        .busy(ide_busy), .resetting()
     );
     // The PCI configuration space (i440FX + PIIX3) and the PIIX3 IDE
     // function's bus master at BMIBA.

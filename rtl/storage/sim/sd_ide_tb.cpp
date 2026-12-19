@@ -1,5 +1,5 @@
 // sd_disk sharing the card between the BIOS engine (port 500h), the IDE
-// drive and the floppy controller. The card is a sparse image here
+// drives and the floppy controller. The card is a sparse image here
 // (sd_host_model.sv reaches it through DPI); BIOS, IDE and floppy commands
 // run interleaved, word by word, and every sector any side reads must match
 // the image as the bench has written it. At the end the card itself must hold
@@ -255,7 +255,7 @@ static uint32_t bus(Target target, unsigned addr, unsigned sel, bool we, uint32_
 }
 
 // ---- The image slots -------------------------------------------------------------
-static uint32_t base[2], count[2];
+static uint32_t base[4], count[4];
 
 // ---- BIOS engine at 500h ---------------------------------------------------------
 enum { CONTROL = 0, LBA = 1, COUNT = 2, DATA = 3 };
@@ -294,6 +294,7 @@ static uint8_t ide_settle() {
 }
 
 struct IdeOp {
+    int slot = 0;
     bool active = false, write = false;
     uint32_t lba = 0, n = 0, sector = 0, word = 0;
     std::vector<uint32_t> data;
@@ -318,11 +319,11 @@ static long n_fdc_reads, n_fdc_writes;
 static bool overlaps(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) { return a < b + bn && b < a + an; }
 static bool clashes(int slot, uint32_t lba, uint32_t n) {
     if (slot == 1) return fdc.active && overlaps(lba, n, fdc.lba, 1);
-    if (!ide.active) return false;
+    if (!ide.active || ide.slot != slot) return false;
     return overlaps(lba, n, ide.lba, ide.n + (ide.write ? 0 : 8));
 }
-static bool clashes_bios(uint32_t lba, uint32_t n) {
-    if (!bios.active || bios.slot != 0) return false;
+static bool clashes_bios(int slot, uint32_t lba, uint32_t n) {
+    if (!bios.active || bios.slot != slot) return false;
     return overlaps(lba, n + 8, bios.lba, bios.n);
 }
 
@@ -355,7 +356,7 @@ static long n_card_reads, n_card_writes, n_refused;
 static uint32_t free_from, free_to;
 static bool touches_image(uint32_t lba, uint32_t n) {
     return overlaps(lba, n, base[0], count[0]) || overlaps(lba, n, base[1], count[1]) ||
-           overlaps(lba, n, cd_base, cd_size);
+           overlaps(lba, n, cd_base, cd_size) || overlaps(lba, n, base[3], count[3]);
 }
 
 static void bios_issue(BiosOp op);
@@ -366,7 +367,7 @@ static void card_op_start() {
     op.n = chance(50) ? 1 + rnd(4) : 1 + rnd(32);
     if (op.write && chance(30)) {
         // Over the first or last sector of a mounted image: refused.
-        int slot = rnd(3);
+        int slot = rnd(4);
         uint32_t b = slot == 2 ? cd_base : base[slot], c = slot == 2 ? cd_size : count[slot];
         if (!c) return;
         uint32_t edge = chance(50) ? b : b + c - 1;
@@ -382,12 +383,13 @@ static void bios_start() {
     if (chance(35)) return card_op_start();
     BiosOp op;
     op.write = chance(35);
-    op.slot = chance(60) ? 0 : 1;
+    op.slot = chance(60) ? (chance(50) ? 0 : 3) : 1;
     op.n = op.write ? (chance(60) ? 1 : 1 + rnd(32)) : chance(50) ? 1 + rnd(4) : 1 + rnd(32);
     for (int tries = 0;; tries++) {
         op.lba = pick_lba(op.slot, op.n);
         // Into what the drive read and holds, or what the BIOS just cached.
-        if (op.write && op.slot == 0 && chance(40)) op.lba = inside(recent_ide_read, 1, 8, 0);
+        if (op.write && op.slot == recent_ide_read.slot && chance(40))
+            op.lba = inside(recent_ide_read, 1, 8, op.slot);
         else if (!op.write && chance(40)) {
             op.slot = recent_bios_read.slot;
             op.lba = inside(recent_bios_read, 1, 0, op.slot);
@@ -531,42 +533,43 @@ static void fdc_setup() {
     fdc_out(7, 0);
 }
 
-static void ide_command(uint32_t lba, uint32_t n, uint8_t cmd) {
+static void ide_command(int slot, uint32_t lba, uint32_t n, uint8_t cmd) {
     bus(IDE, 0, 0xc, true, (n & 0xff) << 16 | (lba & 0xff) << 24);
-    bus(IDE, 1, 0xf, true, (lba >> 8 & 0xffff) | (0xe0 | (lba >> 24 & 0xf)) << 16 | (uint32_t)cmd << 24);
+    bus(IDE, 1, 0xf, true, (lba >> 8 & 0xffff) | ((slot ? 0xf0 : 0xe0) | (lba >> 24 & 0xf)) << 16 | (uint32_t)cmd << 24);
 }
 
 static void ide_issue(IdeOp op);
 static void ide_start() {
     IdeOp op;
+    op.slot = chance(50) ? 0 : 3;
     op.write = chance(35);
     op.n = chance(40) ? 1 + rnd(4) : chance(70) ? 1 + rnd(40) : 1 + rnd(256);
     for (int tries = 0;; tries++) {
-        op.lba = pick_lba(0, op.n);
+        op.lba = pick_lba(op.slot, op.n);
         // Over what the BIOS cached, or re-reading what the drive holds or
         // what was just written.
-        if (op.write && recent_bios_read.slot == 0 && chance(40)) {
-            op.lba = inside(recent_bios_read, 1, 0, 0);
+        if (op.write && recent_bios_read.slot == op.slot && chance(40)) {
+            op.lba = inside(recent_bios_read, 1, 0, op.slot);
             op.n = 1 + rnd(4);
         } else if (!op.write && chance(30)) {
-            op.lba = inside(recent_ide_read, 1, 8, 0);
+            op.lba = inside(recent_ide_read, 1, 8, op.slot);
             op.n = 1 + rnd(16);
-        } else if (!op.write && recent_write.slot == 0 && chance(30)) {
-            op.lba = inside(recent_write, 1, 0, 0);
+        } else if (!op.write && recent_write.slot == op.slot && chance(30)) {
+            op.lba = inside(recent_write, 1, 0, op.slot);
             op.n = 1 + rnd(8);
         }
-        if (op.lba > count[0] - op.n) op.lba = count[0] - op.n;
-        if (!clashes_bios(op.lba, op.n)) break;
+        if (op.lba > count[op.slot] - op.n) op.lba = count[op.slot] - op.n;
+        if (!clashes_bios(op.slot, op.lba, op.n)) break;
         if (tries > 50) return;
     }
     ide_issue(op);
 }
 
 static void ide_issue(IdeOp op) {
-    if (op.write) recent_write = {0, op.lba, op.n};
-    else recent_ide_read = {0, op.lba, op.n};
+    if (op.write) recent_write = {op.slot, op.lba, op.n};
+    else recent_ide_read = {op.slot, op.lba, op.n};
     if (ide_status() != 0x50 && !(ide_status() & 1)) fail("drive status %02x between commands", ide_status());
-    ide_command(op.lba, op.n, op.write ? 0x30 : 0x20);
+    ide_command(op.slot, op.lba, op.n, op.write ? 0x30 : 0x20);
     op.active = true;
     (op.write ? n_ide_writes : n_ide_reads)++;
     ide = op;
@@ -596,7 +599,7 @@ static void ide_step() {
             for (int w = 0; w < 128; w++) ide.data.push_back((uint32_t)rng());
         }
     }
-    uint32_t sector = base[0] + ide.lba + ide.sector;
+    uint32_t sector = base[ide.slot] + ide.lba + ide.sector;
     for (unsigned chunk = 1 + rnd(96); chunk > 0 && ide.word < 128; chunk--, ide.word++) {
         if (ide.write)
             bus(IDE, 0, 0xf, true, ide.data[ide.word]);
@@ -658,9 +661,9 @@ static void check_slots() {
         bus(SD, COUNT, 0xf, true, (uint32_t)rng());
         uint32_t c = sd_command(6 | slot << 3);
         uint32_t b = bus(SD, LBA, 0xf, false), n = bus(SD, COUNT, 0xf, false);
-        uint32_t want_b = slot == 2 ? cd_base : slot < 2 ? base[slot] : 0;
-        uint32_t want_n = slot == 2 ? cd_size : slot < 2 ? count[slot] : 0;
-        bool ro = slot == 1 && floppy_read_only, lk = slot == 0 && hdd_locked;
+        uint32_t want_b = slot == 2 ? cd_base : base[slot];
+        uint32_t want_n = slot == 2 ? cd_size : count[slot];
+        bool ro = slot == 1 && floppy_read_only, lk = (slot == 0 || slot == 3) && hdd_locked;
         if ((c >> 8 & 0xff) || n != want_n || (n && b != want_b) || !!(c & 0x10) != (n != 0) ||
             !!(c & 0x20) != ro || !!(c & 0x40) != lk)
             fail("query slot %d: control %08x, %u sectors at %u, expected %u at %u%s%s", slot, c, n, b, want_n,
@@ -674,13 +677,9 @@ static void mount(int slot, uint32_t lba, uint32_t n, bool read_only = false) {
     bus(SD, LBA, 0xf, true, lba);
     bus(SD, COUNT, 0xf, true, n);
     uint32_t c = sd_command(3 | slot << 3 | (read_only ? 0x20 : 0));
-    if (slot == 3) {
-        if ((c >> 8 & 0xff) != 8) fail("slot 3 mounted: control %08x", c);
-        return;
-    }
     if ((c >> 8 & 0xff) || !(c & 0x10) != (n == 0) || !!(c & 0x20) != (read_only && n))
         fail("mount slot %d (%u sectors%s): control %08x", slot, n, read_only ? ", read-only" : "", c);
-    if (slot < 2) {
+    if (slot != 2) {
         base[slot] = lba;
         count[slot] = n;
     } else {
@@ -755,8 +754,10 @@ static void mount_locked() {
     n_lock_refusals++;
     bus(SD, LBA, 0xf, true, free_from);
     bus(SD, COUNT, 0xf, true, chance(50) ? 2016 : 0);
-    uint32_t c = sd_command(3);
-    if ((c >> 8 & 0xff) != 10 || !(c & 0x10) || !(c & 0x40)) fail("mount of the locked slot 0: control %08x", c);
+    int slot = chance(50) ? 0 : 3;
+    uint32_t c = sd_command(3 | slot << 3);
+    if ((c >> 8 & 0xff) != 10 || !(c & 0x10) || !(c & 0x40))
+        fail("mount of locked slot %d: control %08x", slot, c);
     check_slots();
 }
 
@@ -765,8 +766,8 @@ static void mount_locked() {
 static long n_edges;
 static void guard_edges() {
     n_edges++;
-    const uint32_t b[3] = {base[0], base[1], cd_base}, c[3] = {count[0], count[1], cd_size};
-    for (int slot = 0; slot < 3; slot++) {
+    const uint32_t b[4] = {base[0], base[1], cd_base, base[3]}, c[4] = {count[0], count[1], cd_size, count[3]};
+    for (int slot = 0; slot < 4; slot++) {
         if (!c[slot]) continue;
         for (int after = 0; after < 2; after++) {
             BiosOp op;
@@ -832,14 +833,15 @@ int main(int argc, char **argv) {
 
     mount(1, 1000 + rnd(1000), 2880);
     mount(0, base[1] + 2880 + rnd(5000), 1008 * (40 + rnd(10)) + rnd(500));
-    mount(3, 0, 100);
+    mount(3, CARD_SECTORS / 2, 1008 * 60);
     mount(2, base[0] + count[0] + rnd(100), 20000);
     if (n_cd_mounts != 1 || t->cd_sectors != cd_size)
         fail("slot 2: %ld mount pulses, %u sectors", n_cd_mounts, t->cd_sectors);
     free_from = cd_base + cd_size;
     free_to = free_from + 40000;
-    // The BIOS locks the hard disk's slot once it has mounted it.
-    if (sd_command(7) >> 8 & 0xff) fail("lock of slot 0 refused");
+    // The BIOS locks each hard disk until reset.
+    for (int slot : {0, 3})
+        if (sd_command(7 | slot << 3) >> 8 & 0xff) fail("lock of slot %d refused", slot);
     hdd_locked = true;
     check_slots();
     // Some seeds play audio all the time, as during CD audio.
@@ -851,12 +853,15 @@ int main(int argc, char **argv) {
             return 1;
         }
     ide_settle();
-    // The drive's IDENTIFY sees the mounted image.
-    ide_command(0, 1, 0xec);
-    if (ide_settle() != 0x58) fail("IDENTIFY status %02x", ide_status());
-    uint32_t identify[128];
-    for (int w = 0; w < 128; w++) identify[w] = bus(IDE, 0, 0xf, false);
-    if ((identify[0] >> 16) != count[0] / 1008) fail("IDENTIFY cylinders %u", identify[0] >> 16);
+    // IDENTIFY must see the selected image's geometry.
+    for (int slot : {0, 3}) {
+        ide_command(slot, 0, 1, 0xec);
+        if (ide_settle() != 0x58) fail("IDENTIFY status %02x", ide_status());
+        uint32_t identify[128];
+        for (int w = 0; w < 128; w++) identify[w] = bus(IDE, 0, 0xf, false);
+        if ((identify[0] >> 16) != count[slot] / 1008)
+            fail("slot %d IDENTIFY cylinders %u", slot, identify[0] >> 16);
+    }
     fdc_setup();
 
     for (long step = 0; step < steps; step++) {
