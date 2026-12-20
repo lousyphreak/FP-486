@@ -70,7 +70,7 @@ The core runs the original S3 86C375/86C385 BIOS, versions 1.01.03 and 2.01.16, 
 |---|---|
 | `bios/86c375_1.bin` (S3 1.01.03) | `d5d34807bcaa6de32f1916e416de9291d4f79c7815ec164fd319294ecb7002c9` |
 | `bios/86c375_4.bin` (S3 2.01.16) | `df0fba7d82e734e000e51608d39b2e330ad0d21dbd615a6b83e5cfed1037931d` |
-| `bios/virgedxdiamond.vbi` (Diamond 1.01) | `01ca23c9bde3d92810c923f125bbc255662291adbcf15df0498c7e6a30ce2a68` |
+| `bios/virgedxdiamond.vbi` (Diamond 1.01, board default) | `01ca23c9bde3d92810c923f125bbc255662291adbcf15df0498c7e6a30ce2a68` |
 
 ## Block structure
 

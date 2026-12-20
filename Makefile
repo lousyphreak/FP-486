@@ -51,10 +51,9 @@ SEABIOS_OUT := $(abspath build/seabios)
 # The firmware area of the configuration flash: the pieces flash_loader.sv
 # loads into RAM at every full reset (tools/flash_image.py).
 FIRMWARE_IMAGE := build/bios/firmware$(if $(filter vga,$(VIDEO)),-vga).bin
-# The ViRGE's video BIOS: S3's generic 86C375 BIOS, kept locally (copyrighted,
-# not in the repository). Another, such as the Diamond Stealth 3D 2000 Pro's
-# (virgedxdiamond.vbi), can be packed in its place.
-VIRGE_BIOS ?= rtl/video/virge/bios/86c375_1.bin
+# Diamond Stealth 3D 2000 Pro (VBE 2.0). Supply the ROM locally or override
+# VIRGE_BIOS with the path to another ViRGE/DX BIOS.
+VIRGE_BIOS ?= rtl/video/virge/bios/virgedxdiamond.vbi
 FIRMWARE_OFFSET := 0xc00000
 
 .PHONY: all help clean test bios bitstream pico dos os2 win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate

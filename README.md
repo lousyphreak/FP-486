@@ -58,7 +58,7 @@ picotool load -v -x build/pico/fp486.uf2
 
 # 2. BIOS + video BIOS firmware image
 #    Default VIDEO=virge requires a user-supplied S3 ViRGE/DX BIOS (see rtl/video/virge/README.md#video-bios):
-make -j$(nproc) bios VIRGE_BIOS=path/to/86c375_1.bin
+make -j$(nproc) bios VIRGE_BIOS=path/to/virgedxdiamond.vbi
 #    Or build with the open-source VGA/VESA core and SeaVGABIOS (no proprietary ROMs needed):
 make -j$(nproc) VIDEO=vga bios
 
