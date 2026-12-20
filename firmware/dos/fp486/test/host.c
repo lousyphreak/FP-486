@@ -12,6 +12,10 @@
  * the packet socket FP486_NET names, a message a frame (see fetch_test.py).
  * With FP486_NIC_OWNED a driver had the card running before; the model
  * then checks that it is left so.
+ *
+ * The RTC's CMOS (70h/71h) keeps its bytes in the state file; it does not
+ * tick. When its divider starts, FP486_RTC_LOG gets the time it holds and
+ * the host's clock in milliseconds.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +38,7 @@ static struct {
     u32 base[SLOT_COUNT], count[SLOT_COUNT], read_only[SLOT_COUNT], locked[SLOT_COUNT], boot, sb_config;
     u32 wlan_state, video_timing;
     u8 wlan_ssid[33], wlan_allow_n;
+    u8 cmos[128], cmos_index;
 } state = { .sb_config = 0x5156 };
 static u32 reg_lba, reg_count, status;
 static u32 command, pending, pointer;
@@ -560,10 +565,40 @@ static void nic_block(void *data, unsigned count, int in)
 }
 #endif
 
+static void cmos_write(unsigned value)
+{
+    u8 *c = state.cmos;
+    unsigned index = state.cmos_index & 0x7f;
+#ifndef _WIN32
+    const char *path = getenv("FP486_RTC_LOG");
+    if (index == 0x0a && (c[0x0a] & 0x70) == 0x60 && (value & 0x70) == 0x20 && path) {
+        FILE *f = fopen(path, "a");
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        if (f) {
+            fprintf(f, "%02x%02x-%02x-%02x %02x:%02x:%02x wd%u b%02x at %lld.%03ld\n", c[0x32], c[9], c[8], c[7],
+                    c[4], c[2], c[0], c[6], c[0x0b], (long long)t.tv_sec, t.tv_nsec / 1000000);
+            fclose(f);
+        }
+    }
+#endif
+    c[index] = (u8)value;
+    save_state();
+}
+
 unsigned inp(unsigned port)
 {
     host_init();
     links_init();
+    if (!state.cmos[0x0b]) {
+        static const u8 start[] = { 0x00, 0, 0x00, 0, 0x00, 0, 0x05, 0x01, 0x01, 0x26 };
+        memcpy(state.cmos, start, sizeof(start));
+        state.cmos[0x0a] = 0x26;
+        state.cmos[0x0b] = 0x02;
+        state.cmos[0x32] = 0x20;
+    }
+    if (port == 0x71)
+        return state.cmos[state.cmos_index & 0x7f];
     if (com >= 0 && ((port >= 0x3f8 && port < 0x400) || port == 0x520))
         return com_read(port);
     if (net >= 0 && port >= NIC && port < NIC + 32)
@@ -585,6 +620,12 @@ void outp(unsigned port, unsigned value)
 {
     host_init();
     links_init();
+    if (port == 0x70)
+        state.cmos_index = (u8)value;
+    if (port == 0x71) {
+        inp(0x70);
+        cmos_write(value);
+    }
     if (com >= 0 && ((port >= 0x3f8 && port < 0x400) || port == 0x520))
         com_write(port, value);
     if (net >= 0 && port >= NIC && port < NIC + 32)

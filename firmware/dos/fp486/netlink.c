@@ -9,6 +9,7 @@
 #include "fp486.h"
 #endif
 #include "link.h"
+#include "ntp.h"
 
 /* ---- The RTL8029 ----------------------------------------------------------- */
 
@@ -326,7 +327,8 @@ static u8 *option(u8 *p, unsigned code, unsigned length, const void *value)
 }
 
 /* The message type of a reply to us, its options noted; or 0. */
-static u8 dhcp_server[4];
+static u8 dhcp_server[4], dns_servers[2][4];
+static unsigned dns_count;
 
 static unsigned dhcp_reply(unsigned length, u32 xid, u8 *address)
 {
@@ -350,6 +352,10 @@ static unsigned dhcp_reply(unsigned length, u32 xid, u8 *address)
             memcpy(gateway, p + 2, 4);
         else if (p[0] == 54 && p[1] == 4)
             memcpy(dhcp_server, p + 2, 4);
+        else if (p[0] == 6 && p[1] >= 4) {
+            for (dns_count = 0; dns_count < 2 && dns_count < p[1] / 4u; dns_count++)
+                memcpy(dns_servers[dns_count], p + 2 + 4 * dns_count, 4);
+        }
         p += 2 + p[1];
     }
     memcpy(address, d + 16, 4);
@@ -364,6 +370,7 @@ static int dhcp(void)
     memset(my_ip, 0, 4);
     memset(gateway, 0, 4);
     memset(mask, 255, 4);
+    dns_count = 0;
     for (attempt = 0; attempt < 8; attempt++) {
         u8 *d = tx_frame + UDP, *p;
         u32 start;
@@ -376,7 +383,7 @@ static int dhcp(void)
         memcpy(d + 28, mac, 6);
         memcpy(d + 236, "\x63\x82\x53\x63", 4);
         p = option(d + 240, 53, 1, &type);
-        p = option(p, 55, 2, "\x01\x03");
+        p = option(p, 55, 3, "\x01\x03\x06");
         p = option(p, 12, 6, "FP-486");
         if (type == 3) {
             p = option(p, 50, 4, address);
@@ -409,7 +416,8 @@ static int dhcp(void)
 
 /* ---- The link -------------------------------------------------------------------- */
 
-static int resolve(const u8 *ip)
+/* The MAC address to send to ip through: its own, or the gateway's. */
+static int arp_lookup(const u8 *ip, u8 *to_mac)
 {
     int attempt, i, local = 1;
     const u8 *hop;
@@ -424,7 +432,7 @@ static int resolve(const u8 *ip)
         while (BIOS_TICKS - start < 18) {
             udp_receive(0);
             if (arp_heard && !memcmp(arp_ip, hop, 4)) {
-                memcpy(server_mac, arp_mac, 6);
+                memcpy(to_mac, arp_mac, 6);
                 return 1;
             }
         }
@@ -432,12 +440,18 @@ static int resolve(const u8 *ip)
     return 0;
 }
 
+static int resolve(const u8 *ip)
+{
+    return arp_lookup(ip, server_mac);
+}
+
 static void net_close(void)
 {
     nic_close();
 }
 
-static const char *net_open(void)
+/* The radio joined, the card ours and an address from DHCP: NULL, or why not. */
+static const char *net_start(void)
 {
     struct wlan_info w;
     u32 start = BIOS_TICKS;
@@ -454,6 +468,14 @@ static const char *net_open(void)
         nic_close();
         return "no address from DHCP";
     }
+    return NULL;
+}
+
+static const char *net_open(void)
+{
+    const char *error = net_start();
+    if (error)
+        return error;
     server_known = server_given;
     if (server_given && !resolve(server_ip)) {
         nic_close();
@@ -485,3 +507,158 @@ static unsigned net_poll(u8 *frame)
 }
 
 const struct link net_link = { "the network", 4, net_open, net_close, net_send, net_poll };
+
+/* ---- DNS and NTP -------------------------------------------------------------------------- */
+
+/* text as a.b.c.d: 1, or 0. */
+static int dotted(const char *text, u8 *ip)
+{
+    unsigned i;
+    for (i = 0; i < 4; i++) {
+        unsigned n = 0, digits = 0;
+        while (*text >= '0' && *text <= '9' && digits++ < 3)
+            n = n * 10 + *text++ - '0';
+        if (!digits || n > 255 || *text != (i < 3 ? '.' : 0))
+            return 0;
+        ip[i] = (u8)n;
+        text++;
+    }
+    return 1;
+}
+
+static u32 net_random(void)
+{
+    static u32 state;
+    state = state * 1103515245u + 12345u + BIOS_TICKS + le32(mac + 2);
+    return state ^ state >> 15;
+}
+
+/* Asks a DNS server for name's IPv4 addresses: up to max of them and their
+   count; 0 with *error when the server says there are none; -1 when it
+   does not answer. */
+static int dns_ask(const u8 *server, const u8 *hop, const char *name, u8 (*ips)[4], unsigned max,
+                   const char **error)
+{
+    u8 query[12 + 256 + 4], *p = query + 12;
+    unsigned id = net_random() & 0xffff, port = 49152 + (net_random() & 0x3fff), length, attempt;
+    const char *label = name;
+    memset(query, 0, 12);
+    put_be16(query, id);
+    query[2] = 1;       /* recursion desired */
+    query[5] = 1;       /* one question */
+    while (*label) {
+        const char *dot = strchr(label, '.');
+        unsigned n = dot ? (unsigned)(dot - label) : (unsigned)strlen(label);
+        if (!n || n > 63 || p + n + 2 > query + 12 + 255) {
+            *error = "the time server's name is not valid";
+            return 0;
+        }
+        *p++ = (u8)n;
+        memcpy(p, label, n);
+        p += n;
+        label += n + (dot != NULL);
+    }
+    *p++ = 0;
+    put_be16(p, 1);     /* A */
+    put_be16(p + 2, 1); /* IN */
+    length = (unsigned)(p + 4 - query);
+    for (attempt = 0; attempt < 3; attempt++) {
+        u32 start = BIOS_TICKS;
+        memcpy(tx_frame + UDP, query, length);
+        udp_send(hop, server, port, 53, length);
+        while (BIOS_TICKS - start < 36) {
+            unsigned n = udp_receive(port), count, i, found = 0;
+            const u8 *d = rx_frame + UDP, *at = d + length, *end = d + n;
+            poll_pause();
+            if (n < length || memcmp(rx_frame + ETH + 12, server, 4) || be16(d) != id || !(d[2] & 0x80) ||
+                be16(d + 4) != 1 || memcmp(d + 12, query + 12, length - 12))
+                continue;
+            if (d[3] & 15) {
+                *error = (d[3] & 15) == 3 ? "the time server's name is unknown" : "the name server failed";
+                return 0;
+            }
+            count = be16(d + 6);
+            for (i = 0; i < count && at < end; i++) {
+                while (at < end && *at && (*at & 0xc0) != 0xc0)
+                    at += *at + 1;
+                at += at < end && *at ? 2 : 1;
+                if (at + 10 > end || at + 10 + be16(at + 8) > end)
+                    break;
+                if (be16(at) == 1 && be16(at + 2) == 1 && be16(at + 8) == 4 && found < max)
+                    memcpy(ips[found++], at + 10, 4);
+                at += 10 + be16(at + 8);
+            }
+            if (!found)
+                *error = "the time server's name has no IPv4 address";
+            return (int)found;
+        }
+    }
+    return -1;
+}
+
+static unsigned dns_lookup(const char *name, u8 (*ips)[4], unsigned max, const char **error)
+{
+    static const u8 nobody[4];
+    u8 hop[6];
+    unsigned i;
+    /* Without a name server from DHCP, the router often is one. */
+    if (!dns_count && memcmp(gateway, nobody, 4)) {
+        memcpy(dns_servers[0], gateway, 4);
+        dns_count = 1;
+    }
+    *error = dns_count ? "no answer from the name server" : "DHCP named no name server";
+    for (i = 0; i < dns_count; i++) {
+        int n;
+        if (arp_lookup(dns_servers[i], hop) && (n = dns_ask(dns_servers[i], hop, name, ips, max, error)) >= 0)
+            return (unsigned)n;
+    }
+    return 0;
+}
+
+static int ntp_ask(const u8 *ip, const u8 *hop, struct ntp_time *t)
+{
+    unsigned attempt, port = 49152 + (net_random() & 0x3fff);
+    for (attempt = 0; attempt < 2; attempt++) {
+        u8 cookie[8];
+        u32 sent, start;
+        put_le32(cookie, net_random());
+        put_le32(cookie + 4, net_random() | 1);
+        ntp_request(tx_frame + UDP, cookie);
+        udp_send(hop, ip, port, NTP_PORT, NTP_SIZE);
+        sent = start = BIOS_TICKS;
+        while (BIOS_TICKS - start < 36) {
+            unsigned n = udp_receive(port);
+            u32 now = BIOS_TICKS;
+            poll_pause();
+            if (!n || memcmp(rx_frame + ETH + 12, ip, 4) || !ntp_answer(rx_frame + UDP, n, cookie, t))
+                continue;
+            /* The answer took half the round trip to come. */
+            t->ticks = now - (now - sent) / 2;
+            memcpy(t->address, ip, 4);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+const char *net_time(const char *server, struct ntp_time *t)
+{
+    u8 ips[4][4], hop[6];
+    unsigned count, i;
+    const char *error = net_start();
+    if (error)
+        return error;
+    if (dotted(server, ips[0]))
+        count = 1;
+    else
+        count = dns_lookup(server, ips, 4, &error);
+    for (i = 0; i < count; i++) {
+        error = "the time server does not answer";
+        if (arp_lookup(ips[i], hop) && ntp_ask(ips[i], hop, t)) {
+            error = NULL;
+            break;
+        }
+    }
+    nic_close();
+    return error;
+}

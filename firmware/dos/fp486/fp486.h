@@ -81,5 +81,6 @@ int cmd_pace(int argc, char **argv);
 int cmd_video(int argc, char **argv);
 int cmd_info(int argc, char **argv);
 int cmd_wlan(int argc, char **argv);
+int cmd_time(int argc, char **argv);
 
 #endif

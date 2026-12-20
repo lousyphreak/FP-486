@@ -39,6 +39,7 @@ wait_ticks(u32 ticks)
 #define out_block(p,b,n) outsl(p,(u32*)(b),n)
 #include "../../../dos/fp486/wlan.c"
 #include "../../../dos/fp486/netlink.c"
+#include "../../../dos/fp486/ntp.c"
 #include "../../../dos/fp486/usblink.c"
 
 #define out(...) do { \
@@ -90,4 +91,59 @@ qmtech_fetch(const char *source, const char *path, int transport, const char *se
     leave();
     free(buffer);
     return failed ? "Transfer failed or cancelled" : NULL;
+}
+
+const char *
+qmtech_zone_name(const char *rule)
+{
+    int i = tz_find(*rule ? rule : TZ_DEFAULT);
+    return i >= 0 ? tz_zones[i].name : rule;
+}
+
+int
+qmtech_zones(const char **names, int max, const char *rule, int *current)
+{
+    int i;
+    for (i = 0; i < TZ_ZONES && i < max; i++)
+        names[i] = tz_zones[i].name;
+    *current = tz_find(*rule ? rule : TZ_DEFAULT);
+    return i;
+}
+
+const char *
+qmtech_zone_rule(int index)
+{
+    return index >= 0 && index < TZ_ZONES ? tz_zones[index].rule : TZ_DEFAULT;
+}
+
+const char *
+qmtech_sync_clock(char *text, int size)
+{
+    char server[CFG_PATH], rule[CFG_PATH];
+    struct ntp_time t = { 0 };
+    struct tz z;
+    struct civil set;
+    long drift;
+    int dst;
+    if (!qmtech_get("NTP_SERVER", server, sizeof(server), "") || !*server)
+        strtcpy(server, NTP_DEFAULT_SERVER, sizeof(server));
+    if (!qmtech_get("TZ", rule, sizeof(rule), "") || !tz_parse(rule, &z))
+        tz_parse(TZ_DEFAULT, &z);
+    const char *error = net_time(server, &t);
+    if (error)
+        return error;
+    rtc_set_aligned(&t, &z, &set, &drift);
+    // Setup can continue this boot without another POST.
+    clock_sync_from_rtc();
+    tz_offset(&z, t.seconds, &dst);
+    // SeaBIOS's printf does not pad numbers.
+    int ahead = drift < 0 ? -drift : drift;
+    char was[24] = "it was right";
+    if (drift)
+        snprintf(was, sizeof(was), "was %d s %s", ahead, drift < 0 ? "slow" : "fast");
+    snprintf(text, size, "Clock set to %d-%d%d-%d%d %d%d:%d%d:%d%d %s (%s)",
+             set.year, set.month / 10, set.month % 10, set.day / 10, set.day % 10,
+             set.hour / 10, set.hour % 10, set.minute / 10, set.minute % 10,
+             set.second / 10, set.second % 10, dst ? z.dst_name : z.std_name, was);
+    return NULL;
 }

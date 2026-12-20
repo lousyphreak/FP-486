@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 
 #include "link.h"
+#include "ntp.h"
 
 unsigned com_frames;
 static HFILE com;
@@ -158,3 +159,91 @@ static unsigned net_poll(u8 *frame)
 }
 
 const struct link net_link = { "the network", 4, net_open, net_close, net_send, net_poll };
+
+/* ---- The time ---------------------------------------------------------------------------- */
+
+/* TCP32DLL's resolver, BSD 4.3's hostent. */
+struct warp_host {
+    char *name, **aliases;
+    int type, length;
+    char **addresses;
+};
+
+/* a.b.c.d as an address: 1, or 0. */
+static int dotted(const char *text, UCHAR *ip)
+{
+    unsigned i;
+    for (i = 0; i < 4; i++) {
+        unsigned n = 0, digits = 0;
+        while (*text >= '0' && *text <= '9' && digits++ < 3)
+            n = n * 10 + *text++ - '0';
+        if (!digits || n > 255 || *text != (i < 3 ? '.' : 0))
+            return 0;
+        ip[i] = (UCHAR)n;
+        text++;
+    }
+    return 1;
+}
+
+const char *net_time(const char *server, struct ntp_time *t)
+{
+    static UCHAR given[4];
+    char error_name[128], *one[2];
+    HMODULE resolver = 0;
+    struct warp_host *(APIENTRY *lookup)(const char *) = NULL;
+    struct warp_host *host = NULL;
+    char **addresses = one;
+    const char *error = net_open();
+    unsigned i, attempt;
+    if (error)
+        return error;
+    if (dotted(server, given)) {
+        one[0] = (char *)given;
+        one[1] = NULL;
+    } else {
+        if (!DosLoadModule(error_name, sizeof(error_name), "TCP32DLL", &resolver) &&
+            !DosQueryProcAddr(resolver, 0, "GETHOSTBYNAME", (PFN *)&lookup))
+            host = lookup(server);
+        if (!host || host->type != AF_INET || host->length != 4 || !host->addresses[0]) {
+            if (resolver)
+                DosFreeModule(resolver);
+            net_close();
+            return lookup ? "the time server's name is unknown" : "TCP/IP has no resolver (TCP32DLL)";
+        }
+        addresses = host->addresses;
+    }
+    error = "the time server does not answer";
+    for (i = 0; error && i < 4 && addresses[i]; i++) {
+        struct warp_address to;
+        memset(&to, 0, sizeof(to));
+        to.family = AF_INET;
+        to.port = (NTP_PORT >> 8) | ((NTP_PORT & 255) << 8);
+        memcpy(&to.address, addresses[i], 4);
+        for (attempt = 0; error && attempt < 2; attempt++) {
+            UCHAR packet[NTP_SIZE + 16], cookie[8];
+            ULONG sent = pm_ticks(), now;
+            put_le32(cookie, sent ^ 0x5eed1234u);
+            put_le32(cookie + 4, (sent * 2654435761u) ^ (ULONG)&to | 1);
+            ntp_request(packet, cookie);
+            transmit(sock, packet, NTP_SIZE, 0, &to, sizeof(to));
+            while ((now = pm_ticks()) - sent < 36) {
+                struct warp_address from;
+                int fd = sock, len = sizeof(from), n;
+                if (wait_read(&fd, 1, 0, 0, 100) <= 0)
+                    continue;
+                n = receive(sock, packet, sizeof(packet), 0, &from, &len);
+                now = pm_ticks();
+                if (n <= 0 || from.address != to.address || !ntp_answer(packet, (unsigned)n, cookie, t))
+                    continue;
+                t->ticks = now - (now - sent) / 2;
+                memcpy(t->address, &from.address, 4);
+                error = NULL;
+                break;
+            }
+        }
+    }
+    if (resolver)
+        DosFreeModule(resolver);
+    net_close();
+    return error;
+}

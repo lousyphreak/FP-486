@@ -266,8 +266,10 @@ ticks_to_ms(u32 ticks)
 u32
 ticks_from_ms(u32 ms)
 {
-    u32 t = DIV_ROUND_UP((u64)ms * PMTIMER_HZ, PIT_TICK_INTERVAL);
-    return DIV_ROUND_UP(t, 1000 * PMTIMER_TO_PIT);
+    // Divide out a factor of 8 from 1000 before narrowing to 32 bits.
+    // Otherwise the intermediate wraps at 21:50:34 during clock setup.
+    u32 t = DIV_ROUND_UP((u64)ms * PMTIMER_HZ, PIT_TICK_INTERVAL * 8);
+    return DIV_ROUND_UP(t, (1000 / 8) * PMTIMER_TO_PIT);
 }
 
 void

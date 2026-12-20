@@ -10,6 +10,7 @@
 #include "cfg.h"
 #include "dosdir.h"
 #include "fp486.h"
+#include "ntp.h"
 #include "ui.h"
 
 /* ---- Rows ------------------------------------------------------------------- */
@@ -646,10 +647,29 @@ static void synth_act(int id, int key)
 
 /* ---- Network ----------------------------------------------------------------------------- */
 
-enum { N_JOIN = 1, N_OFF, N_KEEP, N_MODE };
+enum { N_JOIN = 1, N_OFF, N_KEEP, N_MODE, N_ZONE, N_SERVER, N_SYNC };
 static int keep_network = 1, allow_n = -1;
 static struct wlan_network networks[28];
 static int network_count;
+
+/* The clock: its zone and server in FP486.CFG, and setting it. */
+static void network_clock(void)
+{
+    const char *loaded = !fs_open() && !cfg_load() ? "" : NULL;
+    const char *zone = loaded ? cfg_get("TZ") : NULL, *server = loaded ? cfg_get("NTP_SERVER") : NULL;
+    int i;
+    if (!zone || !*zone)
+        zone = TZ_DEFAULT;
+    i = tz_find(zone);
+    gap();
+    heading("Clock");
+    add(N_ZONE, "Time zone", "The zone the clock keeps: FP486.CFG TZ=, which the BIOS uses too. Windows uses its own.",
+        "[%s]", i >= 0 ? tz_zones[i].name : zone);
+    add(N_SERVER, "Time server", "FP486.CFG NTP_SERVER=: a name or an address. Empty: pool.ntp.org.",
+        "[%s]", server && *server ? server : NTP_DEFAULT_SERVER);
+    add(N_SYNC, "Set the clock now", "Asks the time server over the WLAN and sets the clock to its time in this zone.",
+        "");
+}
 
 static void network_build(void)
 {
@@ -685,6 +705,7 @@ static void network_build(void)
         add(0, "Packet driver", NULL, "NE2000 0x60 %u 0x%X", w.nic_irq, w.nic_base);
     } else
         add(0, "RTL8029 (NE2000)", NULL, "not found in PCI slot 3");
+    network_clock();
 }
 
 static int scan_command(int argc, char **argv)
@@ -764,6 +785,30 @@ static void network_act(int id, int key)
         break;
     case N_KEEP:
         keep_network = !keep_network;
+        break;
+    case N_ZONE: {
+        static const char *items[TZ_ZONES];
+        const char *zone = !fs_open() && !cfg_load() ? cfg_get("TZ") : NULL;
+        int i, chosen;
+        for (i = 0; i < TZ_ZONES; i++)
+            items[i] = tz_zones[i].name;
+        i = tz_find(zone && *zone ? zone : TZ_DEFAULT);
+        chosen = ui_list("Time zone", NULL, items, TZ_ZONES, i < 0 ? 0 : i, NULL, NULL);
+        if (chosen >= 0)
+            run("Time zone", cmd_time, "/ZONE %d", chosen + 1);
+        break;
+    }
+    case N_SERVER: {
+        char server[80] = "";
+        const char *now = !fs_open() && !cfg_load() ? cfg_get("NTP_SERVER") : NULL;
+        if (now)
+            snprintf(server, sizeof(server), "%s", now);
+        if (ui_input("Time server", "A name or an address (empty: pool.ntp.org):", server, 64, 0))
+            run("Time server", cmd_cfg, "NTP_SERVER=%s", word(server));
+        break;
+    }
+    case N_SYNC:
+        run("Set the clock", cmd_time, "/SYNC");
         break;
     }
 }

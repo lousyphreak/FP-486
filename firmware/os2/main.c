@@ -447,6 +447,10 @@ static void action(int id)
         strcpy(args[3], "/NS");
         start(cmd_wlan, WinQueryButtonCheckstate(network, REMEMBER) ? 3 : 4);
         break;
+    case SETCLOCK:
+        strcpy(args[0], "/SYNC");
+        start(cmd_time, 1);
+        break;
     case DISCONNECT:
         if (confirm("Disconnect and remove the saved network from the SD card?")) {
             strcpy(args[0], "/OFF");
@@ -543,6 +547,9 @@ static MRESULT EXPENTRY manager(HWND wnd, ULONG msg, MPARAM a, MPARAM b)
         WinEnableWindow(WinWindowFromID(wnd, CANCELCOPY), FALSE);
         if (SHORT1FROMMP(a) && !cancelled)
             WinMessageBox(HWND_DESKTOP, wnd, *message ? message : "Operation failed.", TITLE, 0, MB_OK | MB_ERROR);
+        else if (command == cmd_time && !cancelled)
+            /* The report is longer than the status line. */
+            WinMessageBox(HWND_DESKTOP, wnd, message, TITLE, 0, MB_OK | MB_INFORMATION);
         if (command == cmd_fetch || command == cmd_send) {
             /* The first line can describe a failed link before fallback. */
             size_t n = strlen(message);

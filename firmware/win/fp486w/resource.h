@@ -97,4 +97,5 @@
 #define IDC_PC_CARD 298
 #define IDC_PC_GUEST 299
 #define IDC_GUEST_PC 300
+#define IDC_SET_CLOCK 301
 #define IDC_STATIC -1

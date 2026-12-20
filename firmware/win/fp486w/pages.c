@@ -270,6 +270,23 @@ void stop_synth(void)
     job_start(job_command("Synth", "Stopping the synth", cmd_synth, "/STOP", NULL));
 }
 
+/* The clock from the time server (FP486.CFG NTP_SERVER=, else pool.ntp.org). */
+static void clock_done(struct job *job)
+{
+    char *end = job->text + strlen(job->text);
+    while (end > job->text && end[-1] == '\n')
+        *--end = 0;
+    if (!job->rc)
+        message(MB_ICONINFORMATION, job->title, "%s", job->text);
+}
+
+static void set_clock(void)
+{
+    struct job *job = job_command("Clock", "Setting the clock from the time server", cmd_time, "/SYNC", NULL);
+    job->done = clock_done;
+    job_start(job);
+}
+
 void leave_network(void)
 {
     if (message(MB_YESNO | MB_ICONQUESTION, "WLAN", "Leave the network, and not join it at power-on any more?") == IDYES)
@@ -583,6 +600,7 @@ INT_PTR CALLBACK network_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM lpara
     case WM_COMMAND:
         switch (LOWORD(wparam)) {
         case IDC_LEAVE: leave_network(); break;
+        case IDC_SET_CLOCK: set_clock(); break;
         case IDC_SCAN: job_start(job_new("WLAN", "Looking for networks", work_scan, scan_done)); break;
         case IDC_JOIN: join(); break;
         case IDC_JOIN_BOOT:

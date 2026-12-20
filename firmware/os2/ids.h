@@ -38,6 +38,7 @@
 #define SCAN 147
 #define SIGNAL 148
 #define ALLOW_N 149
+#define SETCLOCK 181
 #define SOUND 150
 #define MODEL 151
 #define IRQNUM 152

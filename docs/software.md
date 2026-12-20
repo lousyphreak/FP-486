@@ -6,11 +6,11 @@ The first POST screen pauses for two seconds. Press **Del** or **F2** for Setup 
 
 Setup uses the [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8f756ad) text interface. Use the arrows to move, **Enter** to open a field, **+** and **−** to cycle choices, and **Esc** to return. **F10** saves changes and restarts immediately. **Exit Without Saving** continues the current boot. Date and time go to the RTC. Other settings share `FP486.CFG` with the guest tools.
 
-- **Standard CMOS Features** sets the clock and startup media. Press **Enter** on **IDE Primary Master**, **IDE Primary Slave**, **IDE Secondary Master** (CD-ROM) or **Drive A** to browse compatible files. **Backspace** goes up a directory. **Del** on a drive clears its startup image. Use **Floppy Write Protect** for read-only access. To swap media while an OS is running, use the guest tool.
+- **Standard CMOS Features** sets the clock, its **Time Zone** and startup media. Press **Enter** on **IDE Primary Master**, **IDE Primary Slave**, **IDE Secondary Master** (CD-ROM) or **Drive A** to browse compatible files. **Backspace** goes up a directory. **Del** on a drive clears its startup image. Use **Floppy Write Protect** for read-only access. To swap media while an OS is running, use the guest tool.
 - On a **Floppy Image List** or **CD-ROM Image List** row, **Enter** browses for an image to append, **F2** edits the comma-separated paths and **Del** clears the list. **+** and **−** on the corresponding drive cycle through the list. Save the selected image with **F10**.
 - **Advanced BIOS Features** sets boot order and NumLock. Selecting a device already in another position swaps the two. A one-time request from the board tool still takes priority.
 - **Integrated Peripherals** previews VGA retrace timing and shows the DOS `SET BLASTER` command for the selected resources. Exiting without saving restores the previous timing. **Enter** on Roland ROM Pack browses for a startup pack. **Load and Start Now** uploads the pack and verifies all 4 MiB by readback. Line volume and **Stop Now** act immediately. The page shows the model, host version, frame or partial counters and faults.
-- **Wireless LAN** scans for networks and displays signal, channel and security. Changing the startup SSID clears the previous key. The key is masked on screen and stored in plain text on the card. **Connect Now** and **Disconnect Now** operate the Pico immediately. **Forget Startup Network** clears the saved network and key on **F10**. Station status and traffic counters refresh while the page is open.
+- **Wireless LAN** scans for networks and displays signal, channel and security. Changing the startup SSID clears the previous key. The key is masked on screen and stored in plain text on the card. **Connect Now** and **Disconnect Now** operate the Pico immediately. **Forget Startup Network** clears the saved network and key on **F10**. Station status and traffic counters refresh while the page is open. **Set Clock from Internet** asks the time server over the joined network and sets the RTC to its time in the selected zone.
 - **SD Card Utility** manages the card directly. File operations take effect immediately, even if you exit Setup without saving. **Enter** opens directories or shows file allocation details. Drive labels mark mounted files and **Frag** identifies fragmented files. **F2** renames, **F5** creates a folder and **Del** deletes. Renames and deletions update matching configuration paths.
 - In the utility, **F6** creates a contiguous, zero-filled image in the current folder. Choose a 720 KiB, 1.44 MiB or 2.88 MiB floppy, or a hard disk in MiB rounded up to whole 16-head, 63-sector cylinders. Partition and format the image in the guest as needed.
 - **F7** in the utility receives a file from a PC running `tools/sdput.py --serve DIR`. Auto tries Wi-Fi then USB. Network accepts an optional IPv4 address and port. The BIOS verifies the copy by reading it back and comparing CRC-32 with the PC. **Esc** cancels the transfer.
@@ -37,6 +37,8 @@ Setup uses the [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8
 | `SYNTH=` | SD path to a 4 MiB `.PAK` from `tools/synth_pack.py` to load at startup |
 | `WLAN_SSID=` / `WLAN_KEY=` | 2.4 GHz Wi-Fi network joined by the Pico at power-on (open or WPA2-Personal) |
 | `WLAN_MODE=N` | Allow 802.11n on that network. Omit for 802.11b/g (default). |
+| `TZ=` | Time zone of the RTC as a POSIX rule, e.g. `CET-1CEST,M3.5.0,M10.5.0/3` (default `UTC0`). Pick one in Setup, `FP486 TIME /ZONE` or the DOS setup screen. Windows keeps the RTC in its own zone. |
+| `NTP_SERVER=` | Time server for setting the clock: a name or an IPv4 address (default `pool.ntp.org`) |
 | `FDDLIST=` / `CDLIST=` | Comma-separated image lists cycled by `FP486 FDD /NEXT` and `FP486 CD /NEXT` |
 
 All mounted disk images must be contiguous on the FAT32 volume. To add a data disk to a card using the default master, set `HDD2=DATA.IMG`. Use a separate image for each disk. If both paths point to the same image, SeaBIOS leaves the slave empty. Both hard disk selections take effect at restart. The boot order groups them under **Hard Disk**. Press **Esc** at POST to select a specific disk for one boot.
@@ -81,6 +83,7 @@ CLI commands (`FP486 /?`):
 - `SB [/T:3|4|6] [/I:2|5|7|10] [/D:0|1|3] [/H:5|6|7|dma8]` — configure Sound Blaster type (2.0 / Pro 2 / 16) and IRQ/DMA resources, or print the matching `BLASTER` variable.
 - `SYNTH image.pak [/L:0-7] [/NV]` — load and start a packed Roland synth image (prefix `SD:` to load straight from the SD card); `/STATUS` and `/STOP` query or halt the synth.
 - `WLAN [/SCAN | [ssid [key]] [/G|/N] [/NS] | /OFF]` — inspect Wi-Fi link, scan networks, join (saving to `FP486.CFG` unless `/NS`), or disconnect. `FP486 WLAN /G` selects 802.11b/g and `FP486 WLAN /N` allows 802.11b/g/n using the saved network and key.
+- `TIME [/SYNC [server] | /ZONE [n | rule]]` — show the clock, its zone and time server. `/SYNC` asks the server (default `NTP_SERVER=`, else `pool.ntp.org`) over the WLAN with SNTP and sets the RTC and DOS clock in the `TZ=` zone. FP486 drives the network card itself, so it needs no packet driver and gets its address and name server by DHCP. `/ZONE` lists common zones or sets one by number or POSIX rule.
 
 ### Pacing DOS games
 
@@ -99,6 +102,7 @@ To tune a game, run `FP486 PACE /OFF`, then `FP486 PACE /CAPTURE`. Play a repres
 - Because it drives board I/O ports directly (sharing core code with `FP486.EXE`), it runs on Windows 95/98 and not Windows NT. Both programs coordinate via a lock file in the Windows directory.
 - On **Drives**, use **Change** or **None** on the master or slave row. A pending change appears under the current image.
 - Prompts before swapping a floppy with open files; hard disk and Sound Blaster changes take effect on the next restart. **PC files...** on the SD card page offers **PC to SD card**, **PC to Windows** and **Windows to PC**. Enter the PC filename and the corresponding path on the board.
+- **Set clock** on **Network** sets Windows' clock from the time server (`NTP_SERVER=`, else `pool.ntp.org`) through Windows' TCP/IP. Windows applies its own time zone.
 - `make win-sim` builds against the host port model for testing under Wine.
 
 ## `FP486PM.EXE` (OS/2 Warp Board Manager)
@@ -107,7 +111,7 @@ To tune a game, run `FP486 PACE /OFF`, then `FP486 PACE /CAPTURE`. Play a repres
 
 - **Drives** displays the live images. Set read-only and startup preferences here before opening removable media on **SD card**. Close files on the affected drive before swapping disks. Open a hard disk image on **SD card** and select **Master** or **Slave**. Review or clear either startup path on **System**. Shut down from the OS/2 desktop before restarting.
 - **SD card** opens folders, disk images and synthesizer packs. **Add file** copies from an OS/2 drive, **Save as** copies to one, and **From PC** requests a file from `tools/sdput.py --serve DIR` and verifies the copy. **PC to OS/2** saves a file directly to an OS/2 drive using the same filename as on the PC. **OS/2 to PC** sends the selected file to `tools/sdput.py --receive DIR`. TCP/IP is optional. USB uses the OS/2 COM1 driver.
-- **Network** manages the Pico's radio and saved credentials. OS/2's TCP/IP stack owns IP configuration. **Sound** sets the Sound Blaster resources and shows the synthesizer state. **System** selects the boot device and video refresh.
+- **Network** manages the Pico's radio and saved credentials. OS/2's TCP/IP stack owns IP configuration. **Set time** sets the OS/2 clock from the time server (`NTP_SERVER=`, else `pool.ntp.org`) in the `TZ=` zone; names need the resolver in `TCP32DLL`. **Sound** sets the Sound Blaster resources and shows the synthesizer state. **System** selects the boot device and video refresh.
 
 ### Wi-Fi and DHCP
 

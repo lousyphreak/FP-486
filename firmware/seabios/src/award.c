@@ -303,11 +303,11 @@ award_error(const char *msg)
 }
 
 enum {
-    DATE, TIME, HDD, PRIMARY_SLAVE, CD, SECONDARY_SLAVE,
+    DATE, TIME, ZONE, HDD, PRIMARY_SLAVE, CD, SECONDARY_SLAVE,
     FDD, PROTECT, FDDLIST, CDLIST, BASE_MEM, EXT_MEM, TOTAL_MEM,
     FIRST, SECOND, THIRD, NUMLOCK,
     VIDEO, SOUND, IRQ, DMA8, DMA16, SYNTH, VOLUME, START_SYNTH, STOP_SYNTH,
-    SSID, KEY, RADIO, SCAN, JOIN, DISCONNECT, FORGET, MANAGER
+    SSID, KEY, RADIO, SCAN, JOIN, DISCONNECT, FORGET, SYNC_CLOCK, MANAGER
 };
 
 struct award_field {
@@ -318,6 +318,7 @@ struct award_field {
 static const struct award_field Fields[] = {
     [DATE] = { "Date (mm:dd:yy)" },
     [TIME] = { "Time (hh:mm:ss)" },
+    [ZONE] = { "Time Zone", "TZ", "" },
     [HDD] = { "IDE Primary Master", "HDD" },
     [PRIMARY_SLAVE] = { "IDE Primary Slave", "HDD2" },
     [CD] = { "IDE Secondary Master", "CD" },
@@ -343,6 +344,7 @@ static const struct award_field Fields[] = {
     [JOIN] = { "Connect Now" },
     [DISCONNECT] = { "Disconnect Now" },
     [FORGET] = { "Forget Startup Network" },
+    [SYNC_CLOCK] = { "Set Clock from Internet" },
     [VOLUME] = { "Synth Line Volume", "SYNTH_VOL", "6", { "0", "1", "2", "3", "4", "5", "6", "7" } },
     [START_SYNTH] = { "Load and Start Now" },
     [STOP_SYNTH] = { "Stop Now" },
@@ -564,6 +566,34 @@ award_write_clock(void)
         rtc_write(CMOS_CENTURY, 0x20);
     }
     rtc_mask(CMOS_STATUS_B, RTC_B_SET, 0);
+}
+
+static const char *
+award_zone(int row)
+{
+    const char *names[24];
+    char rule[CFG_PATH];
+    int current;
+    award_value(ZONE, rule);
+    int n = qmtech_zones(names, ARRAY_SIZE(names), rule, &current);
+    int choice = award_popup(Fields[ZONE].name, names, n, current, row);
+    if (choice < 0 || choice == current)
+        return NULL;
+    return qmtech_set("TZ", qmtech_zone_rule(choice));
+}
+
+static const char *
+award_sync_clock(void)
+{
+    char text[76];
+    award_notice("Asking the time server...");
+    const char *error = qmtech_sync_clock(text, sizeof(text));
+    if (error)
+        return error;
+    // The RTC holds the new time: drop pending date and time edits.
+    ClockChanged[DATE] = ClockChanged[TIME] = 0;
+    award_error(text);
+    return NULL;
 }
 
 static const char *
@@ -1269,6 +1299,8 @@ award_display(int id, char *buf)
         return *buf ? buf : "None";
     }
     award_value(id, buf);
+    if (id == ZONE)
+        return qmtech_zone_name(buf);
     if (id == KEY)
         return *buf ? "********" : "Open";
     return *buf ? buf : "None";
@@ -1287,6 +1319,8 @@ award_edit(int id, int scan, int delta, int row)
         return award_synth_stop();
     if (id == DISCONNECT)
         return qmtech_disconnect() ? "Disconnect failed" : NULL;
+    if (id == SYNC_CLOCK)
+        return award_sync_clock();
     if (QmtechCardError)
         return QmtechCardError;
     if (id == SCAN)
@@ -1295,6 +1329,8 @@ award_edit(int id, int scan, int delta, int row)
         return award_input(id);
     if (id == JOIN)
         return award_connect();
+    if (id == ZONE)
+        return award_zone(row);
     if (id == FORGET)
         return award_network("");
     if (id == START_SYNTH) {
@@ -1388,6 +1424,8 @@ award_info(void)
 static const char *const FieldHelp[] = {
     [DATE] = "Set the system date",
     [TIME] = "Set the system time",
+    [ZONE] = "The zone of the clock, for Set Clock from Internet (TZ=)",
+    [SYNC_CLOCK] = "Set date and time from NTP_SERVER= (default pool.ntp.org) now",
     [BASE_MEM] = "Base memory detected during POST",
     [EXT_MEM] = "Extended memory detected during POST",
     [TOTAL_MEM] = "Total memory detected during POST",

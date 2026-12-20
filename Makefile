@@ -111,7 +111,7 @@ build/dos/RAMBENCH.EXE: firmware/dos/rambench.c firmware/dos/ramloops.asm
 FATFS_URL := http://elm-chan.org/fsw/ff/arc/ff15a.zip
 FATFS_SHA256 := 74737b1cafa1a67a3f722dd0d1a44767c5b54d37b6300ad3825a904cbe88fc3c
 FATFS_DIR := build/fatfs
-FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c video.c pace.c card.c cfg.c wlan.c fetch.c netlink.c usblink.c ui.c setup.c dosdir.c)
+FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c video.c pace.c card.c cfg.c wlan.c fetch.c netlink.c ntp.c clock.c usblink.c ui.c setup.c dosdir.c)
 FP486_HDR := $(wildcard firmware/dos/fp486/*.h) firmware/seabios/src/hw/qmtech_cue.h firmware/seabios/src/hw/fp486_ports.h
 
 $(FATFS_DIR)/fetched:
@@ -144,7 +144,7 @@ build/dos/FP486.EXE: $(FP486_SRC) $(FP486_HDR) $(FATFS_DIR)/fetched
 # image with it. FP486W-SIM.EXE runs on the model of the board's ports that
 # the tests use, for a look at it in Wine.
 WIN_DIR := firmware/win/fp486w
-GUI_CORE := $(addprefix firmware/dos/fp486/,disks.c sound.c video.c card.c cfg.c wlan.c fetch.c usblink.c)
+GUI_CORE := $(addprefix firmware/dos/fp486/,disks.c sound.c video.c card.c cfg.c wlan.c fetch.c usblink.c ntp.c clock.c)
 WIN_SRC := $(addprefix $(WIN_DIR)/,main.c pages.c files.c work.c links.c mixer.c ansi.c) $(GUI_CORE)
 WIN_ENV := WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h:$(WATCOM)/h/nt PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$(WATCOM)/binw:$$PATH
 WIN_FLAGS := -q -bt=nt -bm -3r -os -za99 -dFP486_WIN -dFP486_GUI -dWINVER=0x0400 -d_WIN32_WINDOWS=0x0400 -d_WIN32_IE=0x0200 \
@@ -704,7 +704,7 @@ $(SEABIOS_OUT)/.config: firmware/seabios.config $(SEABIOS)/src/Kconfig $(SEABIOS
 	cp $< $@
 	$(MAKE) -C $(SEABIOS) OUT=$(SEABIOS_OUT)/ KCONFIG_CONFIG=$@ olddefconfig
 
-build/bios/boot.bin build/bios/vga.bin &: $(SEABIOS_OUT)/.config $(FATFS_DIR)/fetched $(addprefix firmware/dos/fp486/,ffconf.h fetch.c netlink.c usblink.c link.h wlan.c wlan.h) $(shell find $(SEABIOS)/src $(SEABIOS)/scripts $(SEABIOS)/vgasrc -type f ! -name '*.pyc') $(SEABIOS)/.version $(SEABIOS)/Makefile
+build/bios/boot.bin build/bios/vga.bin &: $(SEABIOS_OUT)/.config $(FATFS_DIR)/fetched $(addprefix firmware/dos/fp486/,ffconf.h fetch.c netlink.c ntp.c ntp.h usblink.c link.h wlan.c wlan.h) $(shell find $(SEABIOS)/src $(SEABIOS)/scripts $(SEABIOS)/vgasrc -type f ! -name '*.pyc') $(SEABIOS)/.version $(SEABIOS)/Makefile
 	$(MAKE) -C $(SEABIOS) OUT=$(SEABIOS_OUT)/ KCONFIG_CONFIG=$(SEABIOS_OUT)/.config FATFS_DIR=$(abspath $(FATFS_DIR)) PYTHON='python3 -B' EXTRAVERSION=-qmtech-486 $(SEABIOS_OUT)/bios.bin $(SEABIOS_OUT)/vgabios.bin
 	mkdir -p $(@D)
 	cp $(SEABIOS_OUT)/bios.bin build/bios/boot.bin

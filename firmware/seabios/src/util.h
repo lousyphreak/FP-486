@@ -64,6 +64,7 @@ char *cdrom_media_info(struct drive_s *drive_g);
 
 // clock.c
 void clock_setup(void);
+void clock_sync_from_rtc(void);
 void handle_1583(struct bregs *regs);
 void clock_poll_irq(void);
 u32 irqtimer_calc_ticks(u32 count);

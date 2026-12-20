@@ -22,6 +22,7 @@
  *   FP486 VIDEO [/60 | /70]    the refresh rate of 70 Hz video modes
  *   FP486 PACE [fps [bytes [gap_us [flip]]]] | /OFF | /CAPTURE | /ANALYZE
  *   FP486 WLAN [ssid [key]] [/G|/N] [/NS] | /SCAN | /OFF
+ *   FP486 TIME [/SYNC [server] | /ZONE [n|rule]]   the clock from a time server
  *
  * Built with Open Watcom as a 32-bit DOS/32A program.
  */
@@ -79,6 +80,10 @@ static const struct command {
     { "WLAN", cmd_wlan, "WLAN [ssid [key]] [/G|/N] [/NS]  join or change the saved network\n"
                         "                           /G: b/g (default), /N: b/g/n, /NS: do not save\n"
                         "WLAN /SCAN | WLAN /OFF     networks in range, or leave (and forget) it" },
+    { "TIME", cmd_time, "TIME                       the clock, its time zone and time server\n"
+                        "TIME /SYNC [server]        set the clock from a time server (NTP_SERVER=\n"
+                        "                           in FP486.CFG, else pool.ntp.org) over the WLAN\n"
+                        "TIME /ZONE [n | rule]      list the time zones, or pick one (FP486.CFG TZ=)" },
 };
 #define COMMANDS (int)(sizeof(commands) / sizeof(commands[0]))
 

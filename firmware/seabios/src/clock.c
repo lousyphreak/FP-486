@@ -30,6 +30,18 @@ bcd2bin(u8 val)
 u8 Century VARLOW;
 
 void
+clock_sync_from_rtc(void)
+{
+    rtc_updating();
+    u32 seconds = bcd2bin(rtc_read(CMOS_RTC_SECONDS));
+    u32 minutes = bcd2bin(rtc_read(CMOS_RTC_MINUTES));
+    u32 hours = bcd2bin(rtc_read(CMOS_RTC_HOURS));
+    u32 ticks = ticks_from_ms(((hours * 60 + minutes) * 60 + seconds) * 1000);
+    SET_BDA(timer_counter, ticks % TICKS_PER_DAY);
+    SET_BDA(timer_rollover, 0);
+}
+
+void
 clock_setup(void)
 {
     dprintf(3, "init timer\n");
@@ -38,12 +50,7 @@ clock_setup(void)
     enable_hwirq(0, FUNC16(entry_08));
 
     rtc_setup();
-    rtc_updating();
-    u32 seconds = bcd2bin(rtc_read(CMOS_RTC_SECONDS));
-    u32 minutes = bcd2bin(rtc_read(CMOS_RTC_MINUTES));
-    u32 hours = bcd2bin(rtc_read(CMOS_RTC_HOURS));
-    u32 ticks = ticks_from_ms(((hours * 60 + minutes) * 60 + seconds) * 1000);
-    SET_BDA(timer_counter, ticks % TICKS_PER_DAY);
+    clock_sync_from_rtc();
 
     // Setup Century storage
     if (!CONFIG_QMTECH_486) {
