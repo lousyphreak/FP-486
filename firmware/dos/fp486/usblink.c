@@ -108,15 +108,15 @@ static void usb_close(void)
 static void usb_send(const u8 *frame, unsigned length)
 {
     u32 start = BIOS_TICKS;
-    while (!(inp(LSR) & LSR_EMPTY))
-        if (BIOS_TICKS - start > 4)
-            return;
-    /* At most the FIFO's 512 bytes; at 115,200 baud it is 16. */
-    while (length--) {
-        if (!(inp(COM_RATE) & 3))
-            while (!(inp(LSR) & LSR_EMPTY) && BIOS_TICKS - start < 9)
-                ;
-        outp(RBR, *frame++);
+    unsigned burst = (inp(COM_RATE) & 3) ? 512 : 16;
+    while (length) {
+        unsigned n = length < burst ? length : burst;
+        while (!(inp(LSR) & LSR_EMPTY))
+            if (BIOS_TICKS - start > 9)
+                return;
+        length -= n;
+        while (n--)
+            outp(RBR, *frame++);
     }
 }
 #endif

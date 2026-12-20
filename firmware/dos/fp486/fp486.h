@@ -72,6 +72,7 @@ int cmd_md(int argc, char **argv);
 int cmd_put(int argc, char **argv);
 int cmd_get(int argc, char **argv);
 int cmd_fetch(int argc, char **argv);
+int cmd_send(int argc, char **argv);
 int cmd_cfg(int argc, char **argv);
 int sb_configure(unsigned config);
 int cmd_sb(int argc, char **argv);

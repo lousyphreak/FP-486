@@ -787,14 +787,14 @@ static void card_build(void)
         format_size(free_text, sizeof(free_text), (unsigned long long)free_clusters * fs->csize * 512);
     snprintf(title, sizeof(title), "SD card \\%s   (%s free)", card_dir, free_text);
     heading(title);
-    add(0, "", NULL, "F3 copy from DOS   F5 copy to DOS   F7 new directory")->attr = A_DIM;
+    add(0, "", NULL, "F3 from DOS   F5 to DOS   F6 PC files   F7 new folder")->attr = A_DIM;
     if (error) {
         add(0, error, NULL, "");
         return;
     }
     card_items(card_dir, 1);
     for (i = 0; i < entry_count; i++) {
-        struct row *r = add(1000 + i, item_buffer[i], "Enter: open or use\nDel: delete\nF2: rename\nF3: copy from DOS\nF5: copy to DOS\nF4: new image\nF7: new directory", "");
+        struct row *r = add(1000 + i, item_buffer[i], "Enter: open or use\nDel: delete\nF2: rename\nF3: copy from DOS\nF5: copy to DOS\nF4: new image\nF6: PC files\nF7: new directory", "");
         if (entries[i].dir)
             r->attr = A_VALUE;
         if (card_select[0] && !stricmp(entries[i].name, card_select))
@@ -880,6 +880,19 @@ static void card_act(int id, int key)
     }
     if (key == K_F4) {
         card_new_image();
+        return;
+    }
+    if (key == K_F6) {
+        static const char *const modes[] = { "PC to DOS  (sdput --serve DIR)", "DOS to PC  (sdput --receive DIR)" };
+        int mode = ui_list("PC files", NULL, modes, 2, 0, NULL, NULL);
+        if (mode == 1 && pick_dos("Send to PC", path, sizeof(path)))
+            run("Send to PC", cmd_send, "%s", word(path));
+        if (mode == 0 && ui_input("Copy from PC", "File on the PC:", name, sizeof(name), 0) && name[0]) {
+            const char *leaf = strrchr(name, '/');
+            snprintf(path, sizeof(path), "%s", leaf ? leaf + 1 : name);
+            if (ui_input("Copy from PC", "DOS destination file:", path, sizeof(path), 0) && path[0])
+                run("Copy from PC", cmd_fetch, "%s %s /G /V", word(name), word(path));
+        }
         return;
     }
     if (key == K_F7) {
@@ -1233,7 +1246,7 @@ int ui_setup(void)
         if (selected >= 0 && (key == K_ENTER || key == ' ' || (key == K_DEL && (p->files & 1)) ||
                               ((key == K_F2 || key == K_F5) && (p->files & 2))))
             p->act(rows[selected].id, key == ' ' ? K_ENTER : key);
-        else if ((key == K_F3 || key == K_F4 || key == K_F7) && (p->files & 2))
+        else if ((key == K_F3 || key == K_F4 || key == K_F6 || key == K_F7) && (p->files & 2))
             p->act(selected >= 0 ? rows[selected].id : 0, key);
         else
             continue;

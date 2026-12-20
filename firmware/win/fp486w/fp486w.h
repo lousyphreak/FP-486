@@ -124,7 +124,7 @@ void work_refresh(struct job *job);
 void work_floppy(struct job *job);      /* command cmd_fdd with the floppy's files closed */
 void work_list(struct job *job);        /* args[0]: the directory */
 void work_put(struct job *job);         /* args: Windows file, card directory */
-void work_fetch(struct job *job);       /* args: PC name, card path */
+void work_fetch(struct job *job);       /* args: PC name, target, optional /G */
 void work_scan(struct job *job);
 void work_join(struct job *job);        /* args: ssid, key; n: save */
 void work_keep(struct job *job);        /* saves what drive A and the CD drive hold */

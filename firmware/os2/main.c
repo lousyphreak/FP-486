@@ -243,7 +243,7 @@ static void worker(void *unused)
     if (!scanning && (!command || command == cmd_hdd || command == cmd_hdd2 || command == cmd_boot ||
                       command == cmd_cd || command == cmd_fdd || command == cmd_ren))
         refresh_drives();
-    if (!scanning && (!command || command == cmd_put || command == cmd_fetch || command == cmd_del ||
+    if (!scanning && (!command || command == cmd_put || (command == cmd_fetch && count == 3) || command == cmd_del ||
                       command == cmd_md || command == cmd_new || command == cmd_ren))
         show_directory();
     if (!scanning && (!command || command == cmd_sb || command == cmd_synth || command == cmd_video))
@@ -266,7 +266,8 @@ static void start(Command cmd, int argc)
     *message = 0;
     WinEnableWindow(book, FALSE);
     WinEnableWindow(WinWindowFromID(dialog, REFRESH), FALSE);
-    WinEnableWindow(WinWindowFromID(dialog, CANCELCOPY), cmd == cmd_fetch || cmd == cmd_get || cmd == cmd_put);
+    WinEnableWindow(WinWindowFromID(dialog, CANCELCOPY),
+                    cmd == cmd_fetch || cmd == cmd_send || cmd == cmd_get || cmd == cmd_put);
     WinSetDlgItemText(dialog, STATUS, scanning ? "Scanning..." : cmd ? "Working..." : "Reading board...");
     if (_beginthread(worker, NULL, 131072, NULL) == -1) {
         outs("Cannot create worker thread.");
@@ -377,18 +378,24 @@ static void file_action(int id)
         snprintf(question, sizeof(question), "Delete %s from the SD card?", name);
         if (confirm(question))
             start(cmd_del, 1);
-    } else if (id == PUT || id == GET) {
+    } else if (id == PUT || id == GET || id == PCGET || id == PCSEND) {
         FILEDLG fd;
+        int source = id == PUT || id == PCSEND;
         if (kind < 0)
             return;
         memset(&fd, 0, sizeof(fd));
         fd.cbSize = sizeof(fd);
-        fd.fl = FDS_CENTER | (id == PUT ? FDS_OPEN_DIALOG : FDS_SAVEAS_DIALOG);
-        fd.pszTitle = id == PUT ? "Copy to SD card" : "Save to OS/2";
-        strcpy(fd.szFullFile, id == PUT ? "*.*" : name);
+        fd.fl = FDS_CENTER | (source ? FDS_OPEN_DIALOG : FDS_SAVEAS_DIALOG);
+        fd.pszTitle = id == PCGET ? "Save PC file under the same name (sdput --serve)" :
+                      id == PCSEND ? "Send to PC (sdput --receive)" :
+                      id == PUT ? "Copy to SD card" : "Save to OS/2";
+        strcpy(fd.szFullFile, source ? "*.*" : name);
         if (!WinFileDlg(HWND_DESKTOP, dialog, &fd) || fd.lReturn != DID_OK)
             return;
-        if (id == PUT) {
+        if (id == PCSEND) {
+            strcpy(args[0], fd.szFullFile);
+            start(cmd_send, 1);
+        } else if (id == PUT) {
             strcpy(args[0], fd.szFullFile);
             if (*directory)
                 strcpy(args[1], directory);
@@ -399,7 +406,14 @@ static void file_action(int id)
                 !confirm("Replace the existing OS/2 file?"))
                 return;
             strcpy(args[1], fd.szFullFile);
-            start(cmd_get, 2);
+            if (id == PCGET) {
+                const char *leaf = strrchr(fd.szFullFile, '\\');
+                strcpy(args[0], leaf ? leaf + 1 : fd.szFullFile);
+                strcpy(args[2], "/G");
+                strcpy(args[3], "/Y");
+                start(cmd_fetch, 4);
+            } else
+                start(cmd_get, 2);
         }
     } else {
         prompt_id = id;
@@ -460,7 +474,7 @@ static void action(int id)
         break;
     case STOP: strcpy(args[0], "/STOP"); start(cmd_synth, 1); break;
     default:
-        if (id >= UPDIR && id <= NEWDISK)
+        if ((id >= UPDIR && id <= NEWDISK) || id == PCGET || id == PCSEND)
             file_action(id);
     }
 }
@@ -529,7 +543,7 @@ static MRESULT EXPENTRY manager(HWND wnd, ULONG msg, MPARAM a, MPARAM b)
         WinEnableWindow(WinWindowFromID(wnd, CANCELCOPY), FALSE);
         if (SHORT1FROMMP(a) && !cancelled)
             WinMessageBox(HWND_DESKTOP, wnd, *message ? message : "Operation failed.", TITLE, 0, MB_OK | MB_ERROR);
-        if (command == cmd_fetch) {
+        if (command == cmd_fetch || command == cmd_send) {
             /* The first line can describe a failed link before fallback. */
             size_t n = strlen(message);
             while (n && (message[n-1] == '\n' || message[n-1] == '\r'))

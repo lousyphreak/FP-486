@@ -26,6 +26,8 @@
 #define DELETEFILE 130
 #define NEWDISK 131
 #define CARD 132
+#define PCGET 133
+#define PCSEND 134
 #define NETWORK 140
 #define WIFI 141
 #define SSID 142

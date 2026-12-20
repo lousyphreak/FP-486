@@ -436,19 +436,20 @@ void work_put(struct job *job)
 
 void work_fetch(struct job *job)
 {
-    static char replace[] = "/Y";
-    char *argv[3];
     FILINFO info;
-    if (!(job->flags & JOB_FORCE) && !fs_open() && f_stat(job->args[1], &info) == FR_OK &&
-        !(info.fattrib & AM_DIR)) {
-        sprintf(job->text, "The SD card has a file %.260s already. Replace it?", job->args[1]);
-        job->rc = RC_ASK;
-        return;
+    int guest = job->argc == 3;
+    if (!(job->flags & JOB_FORCE)) {
+        DWORD attr = guest ? GetFileAttributes(job->args[1]) : INVALID_FILE_ATTRIBUTES;
+        if (guest ? attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)
+                  : !fs_open() && f_stat(job->args[1], &info) == FR_OK && !(info.fattrib & AM_DIR)) {
+            sprintf(job->text, "Replace the existing file %.260s?", job->args[1]);
+            job->rc = RC_ASK;
+            return;
+        }
     }
-    argv[0] = job->args[0];
-    argv[1] = job->args[1];
-    argv[2] = replace;
-    job->rc = cmd_fetch(3, argv) != 0;
+    if (job->flags & JOB_FORCE)
+        strcpy(job->args[job->argc++], "/Y");
+    job->rc = run_command(job);
 }
 
 void work_scan(struct job *job)

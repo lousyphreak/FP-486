@@ -94,4 +94,7 @@
 #define IDC_KEY_NOTE 295
 #define IDC_BAR 296
 #define IDC_DETAIL 297
+#define IDC_PC_CARD 298
+#define IDC_PC_GUEST 299
+#define IDC_GUEST_PC 300
 #define IDC_STATIC -1

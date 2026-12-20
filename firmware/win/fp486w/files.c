@@ -390,16 +390,18 @@ static INT_PTR CALLBACK new_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM lp
 
 static void fetch_target(HWND dialog)
 {
-    char name[256], path[PATH_LEN], text[PATH_LEN + 20];
-    const char *leaf;
+    char name[256], path[PATH_LEN];
+    int sd = IsDlgButtonChecked(dialog, IDC_PC_CARD);
+    int send = IsDlgButtonChecked(dialog, IDC_GUEST_PC);
     GetDlgItemText(dialog, IDC_NAME, name, sizeof(name));
-    leaf = leaf_name(name);
-    if (!SendDlgItemMessage(dialog, IDC_TARGET, EM_GETMODIFY, 0, 0)) {
-        join_path(path, sizeof(path), card.dir, leaf);
+    if (sd && !SendDlgItemMessage(dialog, IDC_TARGET, EM_GETMODIFY, 0, 0)) {
+        join_path(path, sizeof(path), card.dir, leaf_name(name));
         SetDlgItemText(dialog, IDC_TARGET, path);
     }
-    sprintf(text, "on the SD card, e.g. ISO\\GAME.ISO");
-    SetDlgItemText(dialog, IDC_PROMPT, text);
+    SetDlgItemText(dialog, IDC_PROMPT, send ?
+        "Run tools/sdput.py --receive DIR on the PC. Enter a Windows source path and a filename for the PC." : sd ?
+        "Run tools/sdput.py --serve DIR on the PC. The destination is on the SD card." :
+        "Run tools/sdput.py --serve DIR on the PC. Enter a Windows destination such as D:\\GAME.ZIP.");
     EnableWindow(GetDlgItem(dialog, IDOK), name[0] != 0);
 }
 
@@ -409,26 +411,39 @@ static INT_PTR CALLBACK fetch_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM 
     (void)lparam;
     switch (msg) {
     case WM_INITDIALOG:
+        CheckRadioButton(dialog, IDC_PC_CARD, IDC_GUEST_PC, IDC_PC_CARD);
         SendDlgItemMessage(dialog, IDC_NAME, EM_LIMITTEXT, 190, 0);
         SendDlgItemMessage(dialog, IDC_TARGET, EM_LIMITTEXT, 250, 0);
         fetch_target(dialog);
         return TRUE;
     case WM_COMMAND:
-        if (LOWORD(wparam) == IDC_NAME && HIWORD(wparam) == EN_CHANGE)
+        if (LOWORD(wparam) >= IDC_PC_CARD && LOWORD(wparam) <= IDC_GUEST_PC) {
+            SetDlgItemText(dialog, IDC_TARGET, "");
+            fetch_target(dialog);
+        } else if (LOWORD(wparam) == IDC_NAME && HIWORD(wparam) == EN_CHANGE)
             fetch_target(dialog);
         else if (LOWORD(wparam) == IDCANCEL)
             EndDialog(dialog, 0);
         else if (LOWORD(wparam) == IDOK) {
             struct job *job;
+            int sd = IsDlgButtonChecked(dialog, IDC_PC_CARD);
+            int send = IsDlgButtonChecked(dialog, IDC_GUEST_PC);
             GetDlgItemText(dialog, IDC_NAME, name, sizeof(name));
             GetDlgItemText(dialog, IDC_TARGET, path, sizeof(path));
             if (!name[0] || !path[0])
                 return TRUE;
-            sprintf(what, "Copying %.70s from the PC", leaf_name(path));
-            job = job_command("From the PC", what, cmd_fetch, name, path, NULL);
-            job->work = work_fetch;
+            sprintf(what, "Copying %.70s %s the PC", leaf_name(name), send ? "to" : "from");
+            if (send)
+                job = job_command("To the PC", what, cmd_send, path, name, NULL);
+            else {
+                job = job_command("From the PC", what, cmd_fetch, name, path, sd ? NULL : "/G", NULL);
+                job->work = work_fetch;
+            }
             job->flags |= JOB_SLOW;
-            start_files(job, leaf_name(path));
+            if (sd)
+                start_files(job, leaf_name(path));
+            else
+                job_start(job);
             EndDialog(dialog, 1);
         }
         return TRUE;

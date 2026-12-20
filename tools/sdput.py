@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Put files on the board's SD card from this PC.
+"""Copy files between this PC and the FP-486.
+
+  sdput.py --guest GAME.ZIP 'D:\\GAME.ZIP'     PC to a guest drive
+  sdput.py --get 'D:\\SAVE.DAT' save.dat       guest drive to PC
+  sdput.py --receive DIR                      accept files from FP486 SEND
 
   sdput.py WIN95.ISO ISO/WIN95.ISO --mount    one file, to a path on the card
   sdput.py -d IMAGES WIN95.IMG WIN98.IMG      files, into a directory on the card
   sdput.py --serve DIR                        only serve: run FP486 FETCH on the board
 
-The board pulls each file with FP486 FETCH, over the network or, when that
-does not work, COM1's USB port. This serves both ways and types the command
+The board runs FP486 FETCH or SEND over the network or COM1 over USB.
+Unless --serve or --receive is given, this tool types the command
 on the BIOS console, so the board has to be at a DOS prompt with FP486 in
 its path. The protocol is described in firmware/dos/fp486/fetch.c.
 """
 import argparse
 import glob
 import ipaddress
+import ntpath
 import os
 import queue
 import re
@@ -21,6 +26,7 @@ import socket
 import struct
 import sys
 import termios
+import tempfile
 import threading
 import time
 import zlib
@@ -29,7 +35,8 @@ PORT = 4860
 BLOCK, WINDOW = 1024, 32 * 1024
 PAYLOAD_MAX = 8 + BLOCK
 ZERO_MAX = 4 << 20
-OPEN, READ, SUM, DONE = 1, 2, 3, 4
+OPEN, READ, SUM, DONE, CREATE, WRITE = 1, 2, 3, 4, 5, 6
+WRITTEN = 0x87
 OPENED, DATA, SUMMED, NOTED, ZERO, UNKNOWN = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
 NOTHING = bytes(WINDOW)
 
@@ -96,10 +103,41 @@ class Served:
         self.crc = crc
 
 
+class Upload:
+    """One guest file, published only once the last block arrives."""
+    def __init__(self, path, size, force):
+        self.path, self.size, self.force = path, size, force
+        if not force and os.path.lexists(path):
+            raise FileExistsError('file already exists on the PC')
+        self.handle = int.from_bytes(os.urandom(4), 'little') or 1
+        self.temp = tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(path)))
+        self.file = open(os.path.join(self.temp.name, 'upload'), 'wb')
+
+    def write(self, offset, data):
+        # Lost acknowledgements cause the same block to arrive again.
+        if self.file.closed or offset < self.file.tell():
+            return
+        if offset != self.file.tell() or offset + len(data) > self.size:
+            raise OSError('unexpected file offset')
+        self.file.write(data)
+        if self.file.tell() == self.size:
+            self.file.close()
+            if self.force:
+                os.replace(self.file.name, self.path)
+            else:
+                os.link(self.file.name, self.path)
+
+    def close(self):
+        self.file.close()
+        self.temp.cleanup()
+
+
 class Server:
     """Answers the board's requests, whichever way they came."""
 
-    def __init__(self, find):
+    def __init__(self, find, receive=None, force=False):
+        self.receive, self.force = receive, force
+        self.upload = None
         self.find = find            # a name the board asked for: a path or None
         self.handles = {}
         self.done = queue.Queue()   # (handle, status, message) as the board reports
@@ -118,6 +156,21 @@ class Server:
                 return []
 
     def _answer(self, kind, payload):
+        if kind == CREATE:
+            size, = struct.unpack_from('<I', payload)
+            name = payload[4:].decode('latin-1')
+            try:
+                if not self.receive:
+                    raise OSError('start sdput.py --receive DIR on the PC')
+                if name in ('', '.', '..') or '/' in name or '\\' in name or '\0' in name:
+                    raise OSError('expected a filename without a directory')
+                if self.upload:
+                    self.upload.close()
+                    self.upload = None
+                self.upload = Upload(self.receive(name), size, self.force)
+                return [frame(OPENED, struct.pack('<BII', 0, self.upload.handle, size))]
+            except OSError as e:
+                return [frame(OPENED, b'\x01' + str(e).encode('ascii', 'replace')[:120])]
         if kind == OPEN:
             name = payload.decode('latin-1')
             path = self.find(name)
@@ -132,7 +185,19 @@ class Server:
             self.handles.setdefault(served.handle, served)
             return [frame(OPENED, struct.pack('<BII', 0, served.handle, served.size))]
         handle = struct.unpack_from('<I', payload)[0]
+        if kind == WRITE:
+            if not self.upload or self.upload.handle != handle:
+                return [frame(WRITTEN, payload[:8] + b'unknown upload')]
+            try:
+                self.upload.write(struct.unpack_from('<I', payload, 4)[0], payload[8:])
+                return [frame(WRITTEN, payload[:8])]
+            except OSError as e:
+                self.upload.close()
+                self.upload = None
+                return [frame(WRITTEN, payload[:8] + str(e).encode('ascii', 'replace')[:120])]
         if kind == DONE:
+            if self.upload and self.upload.handle == handle:
+                self.upload.close()
             report = (handle, payload[4], payload[5:].decode('latin-1'))
             if report != self.reported:     # it may come again
                 self.reported = report
@@ -319,20 +384,40 @@ def quoted(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('files', nargs='*', metavar='FILE', help='a file, and its path on the card (default: its name in the root)')
-    parser.add_argument('-d', '--dir', metavar='CARD_DIR', help='put every FILE into this directory on the card')
-    parser.add_argument('-f', '--force', action='store_true', help='replace a file that is on the card already')
+    parser.add_argument('files', nargs='*', metavar='FILE', help='source file and optional destination')
+    parser.add_argument('-d', '--dir', metavar='DIR', help='put every FILE into this card or guest directory')
+    parser.add_argument('-f', '--force', action='store_true', help='replace the destination file')
     parser.add_argument('-m', '--mount', action='store_true',
                         help='mount the last file and save that in FP486.CFG (a hard disk: at the next boot)')
-    parser.add_argument('-v', '--verify', action='store_true', help='read each file back from the card and compare')
+    parser.add_argument('-v', '--verify', action='store_true', help='read back from the card or guest and compare')
     way = parser.add_mutually_exclusive_group()
     way.add_argument('--net', action='store_true', help='over the network only')
     way.add_argument('--usb', action='store_true', help='over USB only')
-    parser.add_argument('--serve', metavar='DIR', help='serve the files in DIR until Ctrl-C, for FP486 FETCH typed on the board')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--guest', action='store_true', help='write directly to a guest path instead of the card')
+    mode.add_argument('--get', action='store_true', help='copy a guest file to this PC, optionally naming the destination')
+    mode.add_argument('--receive', metavar='DIR', help='accept files from FP486 SEND in DIR until Ctrl-C')
+    mode.add_argument('--serve', metavar='DIR', help='serve the files in DIR until Ctrl-C, for FP486 FETCH typed on the board')
     parser.add_argument('--address', help="this PC's address, if the board should use another than the default route's")
     args = parser.parse_args()
 
-    if args.serve:
+    if args.mount and (args.guest or args.get):
+        parser.error('--mount needs an SD card destination')
+    if args.get:
+        if len(args.files) not in (1, 2) or args.dir is not None or args.verify:
+            parser.error('--get takes GUEST_FILE [PC_FILE]')
+        guest = args.files[0]
+        leaf = ntpath.basename(guest)
+        local = args.files[1] if len(args.files) == 2 else leaf
+        if os.path.isdir(local):
+            local = os.path.join(local, leaf)
+        jobs = [(local, guest)]
+        server = Server(finder([]), lambda name: local, args.force)
+    elif args.receive:
+        if args.files or not os.path.isdir(args.receive):
+            parser.error('--receive needs an existing directory and no files')
+        server = Server(finder([]), lambda name: os.path.join(args.receive, name))
+    elif args.serve:
         if args.files:
             parser.error('--serve takes no files')
         jobs = []
@@ -344,7 +429,7 @@ def main():
             base = args.dir.rstrip('/\\')
             jobs = [(f, f'{base}/{os.path.basename(f)}' if base else os.path.basename(f)) for f in args.files]
         elif len(args.files) > 2:
-            parser.error('several files need -d CARD_DIR')
+            parser.error('several files need -d DIR')
         else:
             local = args.files[0]
             jobs = [(local, args.files[1] if len(args.files) == 2 else os.path.basename(local))]
@@ -371,28 +456,39 @@ def main():
         else:
             server.serve_tty(com1)
 
-    if args.serve:
-        print(f'Serving {args.serve}. On the board: FP486 FETCH name [cardpath]')
+    if args.serve or args.receive:
+        if args.receive:
+            print(f'Receiving into {args.receive}. On the board: FP486 SEND path')
+        else:
+            print(f'Serving {args.serve}. On the board: FP486 FETCH name [path] [/G]')
         try:
             while True:
                 handle, status, message = server.done.get()
-                name = server.handles[handle].path if handle in server.handles else 'a file'
+                file = server.upload if args.receive else server.handles.get(handle)
+                name = file.path if file else 'a file'
                 print(f'{name}: {message or "done"}')
         except KeyboardInterrupt:
             return 0
 
+    manual = '--receive DIR and FP486 SEND' if args.get else '--serve DIR and FP486 FETCH'
     fd = open_port(6)
     if fd is None:
-        sys.exit("sdput: the board's BIOS console is not on USB; use --serve and type FP486 FETCH on the board")
+        sys.exit(f"sdput: the board's BIOS console is not on USB. Use {manual} instead.")
     console = Console(fd)
     if not console.at_prompt():
-        sys.exit('sdput: no DOS prompt on the BIOS console; use --serve and type FP486 FETCH on the board')
+        sys.exit(f'sdput: no DOS prompt on the BIOS console. Use {manual} instead.')
     address = None if args.usb else args.address or own_address()
     for i, (local, card) in enumerate(jobs):
-        command = f'FP486 FETCH {quoted(os.path.basename(local))} {quoted(card)}'
+        if args.get:
+            command = f'FP486 SEND {quoted(card)}'
+        else:
+            if args.guest:
+                card = card.replace('/', '\\')
+            command = f'FP486 FETCH {quoted(os.path.basename(local))} {quoted(card)}'
+            command += ' /G' * args.guest
+            command += ' /Y' * args.force + ' /V' * args.verify + ' /M' * (args.mount and i == len(jobs) - 1)
         command += ' /NET' if args.net else ' /USB' if args.usb else ''
         command += f' /S:{ipaddress.ip_address(address)}' if address else ''
-        command += ' /Y' * args.force + ' /V' * args.verify + ' /M' * (args.mount and i == len(jobs) - 1)
         if len(command) > 120:
             sys.exit(f'sdput: the command is too long for DOS: {command}')
         try:
@@ -406,7 +502,11 @@ def main():
             print(f'sdput: {local}: {report[1] if report and report[1] else "not copied: see the board's screen"}',
                   file=sys.stderr)
             return 1
-        print(f'sdput: {local}: on the card as {card}')
+        if args.get:
+            print(f'sdput: {card} copied to {local}')
+        else:
+            where = 'in the guest' if args.guest else 'on the card'
+            print(f'sdput: {local}: {where} as {card}')
     return 0
 
 

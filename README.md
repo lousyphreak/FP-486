@@ -11,7 +11,7 @@ FP-486 is a Kintex-7 FPGA motherboard, PCI chipset, and peripheral suite for a r
 - **Storage:** Up to two ATA-4 hard disks on primary IDE with SFF-8038i bus-master DMA (`HDD` and `HDD2` in `FP486.CFG`), secondary IDE ATAPI CD-ROM with streaming Red Book CD-DA audio (`CD.CUE`/`CD.ISO`, PicoRV32 firmware), and 82077AA floppy controller (`FDD.IMG`), all backed by contiguous images on a FAT32 microSD card.
 - **Sound & MIDI:** Switchable Sound Blaster 16 / Pro 2 / 2.0 DSP + CT1745 mixer + OPL3, intelligent-mode MPU-401, PC speaker, PS/2 keyboard volume keys, and cycle-accurate Roland SC-55 (Mk I/Mk II/ST) and MT-32 / CM-32L / LAPC-I synths (from user-supplied ROM dumps), resampled and mixed into 48 kHz HDMI audio.
 - **Network & I/O:** Realtek RTL8029AS (PCI NE2000) bridged over the Pico 2 W's 2.4 GHz Wi-Fi radio, COM1 16550 UART over USB CDC, dedicated SeaBIOS serial console, dual PS/2 + dual USB-A host (translated to PS/2), and RX8130CE RTC with CR2032 backup.
-- **Control Software:** `FP486.EXE` (DOS TUI + CLI), `FP486W.EXE` (Windows 95/98 GUI + tray app), `FP486PM.EXE` (OS/2 Warp), and `tools/sdput.py` for transferring disk/CD images straight from a PC onto the microSD card over Wi-Fi or USB.
+- **Control Software:** `FP486.EXE` (DOS TUI + CLI), `FP486W.EXE` (Windows 95/98 GUI + tray app), `FP486PM.EXE` (OS/2 Warp), and `tools/sdput.py` for copying files between a PC and guest drives or sending images to the microSD card over Wi-Fi or USB.
 
 ![Windows 95 OSR2 running at native 1280×720 HDMI with FP-486 Control](docs/images/win95-fp486w.png)
 
