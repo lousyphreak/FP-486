@@ -20,7 +20,7 @@ static std::mt19937_64 rng(1);
 static int errors = 0;
 #define CHECK(c, ...) do { if (!(c)) { if (errors++ < 20) { std::printf("FAIL line %d at %" PRIu64 ": ", __LINE__, now); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
 
-enum { DEMAND_READ = 0, PREFETCH_READ = 1, DEMAND_WRITE = 2, WRITE_DRAIN = 3 };
+enum { DEMAND_READ = 0, DEMAND_WRITE = 2, WRITE_DRAIN = 3 };
 static std::unordered_map<uint32_t, uint8_t> ddr, golden;
 static uint8_t initial(uint32_t a) { return uint8_t((a * 0x9e3779b1u) >> 24); }
 static uint8_t peek(const std::unordered_map<uint32_t, uint8_t> &m, uint32_t a)

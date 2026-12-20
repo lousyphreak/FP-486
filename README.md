@@ -6,7 +6,7 @@ FP-486 is a Kintex-7 FPGA motherboard, PCI chipset, and peripheral suite for a r
 
 ## Features
 
-- **CPU, Memory & Chipset:** Real 3.3 V PGA-169 486 at 33.3 MHz (or 40 MHz overclock), 224 MiB DDR3 RAM behind a 2-way 256 KiB write-back/write-combining cache, dual AT 8237A ISA DMA with hardware cache snooping, Intel i440FX + PIIX3 PCI chipset, and SeaBIOS loaded from quad-SPI flash at reset. Press **Del** or **F2** for [BIOS Setup](docs/software.md#bios-setup).
+- **CPU, Memory & Chipset:** Real 3.3 V PGA-169 486 at 33.3 MHz, 224 MiB DDR3 RAM behind a 2-way 256 KiB cache with a write-combining buffer, dual AT 8237A ISA DMA with hardware cache snooping, Intel i440FX + PIIX3 PCI chipset, and SeaBIOS loaded from quad-SPI flash at reset. Press **Del** or **F2** for [BIOS Setup](docs/software.md#bios-setup).
 - **Video:** S3 ViRGE/DX (`86C375`) 2D/3D PCI accelerator (`VIDEO=virge`, default, runs S3's video BIOS) or standalone VGA/VESA (`VIDEO=vga`, SeaVGABIOS), scaled to 1280×720 60 Hz HDMI.
 - **Storage:** Up to two ATA-4 hard disks on primary IDE with SFF-8038i bus-master DMA (`HDD` and `HDD2` in `FP486.CFG`), secondary IDE ATAPI CD-ROM with streaming Red Book CD-DA audio (`CD.CUE`/`CD.ISO`, PicoRV32 firmware), and 82077AA floppy controller (`FDD.IMG`), all backed by contiguous images on a FAT32 microSD card.
 - **Sound & MIDI:** Switchable Sound Blaster 16 / Pro 2 / 2.0 DSP + CT1745 mixer + OPL3, intelligent-mode MPU-401, PC speaker, PS/2 keyboard volume keys, and cycle-accurate Roland SC-55 (Mk I/Mk II/ST) and MT-32 / CM-32L / LAPC-I synths (from user-supplied ROM dumps), resampled and mixed into 48 kHz HDMI audio.
@@ -43,7 +43,7 @@ git submodule update --init --recursive --depth 1
 ### Prerequisites
 
 - **BIOS (`make bios`):** GNU Make 4.3+ (grouped targets), x86-targeting GCC & GNU binutils, Python 3, `curl`, `unzip` and `sha256sum` for FatFs.
-- **FPGA bitstream (`make bitstream`):** Above plus RISC-V `clang`, `ld.lld`, `llvm-objcopy`, `llvm-size` (for `firmware/cdrom/`), and AMD Vivado 2026.1+ (built with 2026.2; the free Basic tier supports `xc7k325tffg676-1`, whereas Vivado 2025.2 and earlier require a paid/voucher license).
+- **FPGA bitstream (`make bitstream`):** Above plus GNU `patch`, RISC-V `clang`, `ld.lld`, `llvm-objcopy`, `llvm-size` (for `firmware/cdrom/`), and AMD Vivado 2026.1+ (built with 2026.2; the free Basic tier supports `xc7k325tffg676-1`, whereas Vivado 2025.2 and earlier require a paid/voucher license).
 - **Flashing (`make program`, `make flash`):** `openFPGALoader`.
 - **Pico 2 W firmware (`make pico`):** CMake, Arm GNU toolchain (`arm-none-eabi-gcc`), host C++ compiler, USB-enabled `picotool`.
 - **DOS / Windows utilities (`make dos`, `make win`):** [Open Watcom v2](https://github.com/open-watcom/open-watcom-v2) (`WATCOM`, default `/opt/watcom`), `mkfs.fat`, `mtools`.
@@ -72,6 +72,7 @@ make flash-firmware   # update BIOS/video BIOS in flash without re-running Vivad
 
 # 5. DOS and Windows 95/98 control tools
 make dos              # build/dos/FP486.EXE
+make rambench         # build/dos/RAMBENCH.EXE (NASM + Open Watcom), e.g. rambench stream 1024
 make win              # build/win/FP486W.EXE + build/win/FP486W.IMG
 
 # 6. Run all non-ROM Verilator and host testbenches

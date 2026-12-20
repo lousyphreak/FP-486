@@ -47,11 +47,12 @@ module flash_loader_tb (
         .ram_cyc, .ram_stb, .ram_we, .ram_lock, .ram_addr_stable, .ram_addr, .ram_sel, .ram_wdata,
         .ram_stall, .ram_ack, .ram_rdata(cpu_rdata)
     );
-    ram_cache #(.LINES(64), .WAYS(2), .COMBINE_WRITES(1'b1)) cache (
+    ram_cache #(.LINES(64)) cache (
         .clk, .reset, .cyc(ram_cyc), .stb(ram_stb), .we(ram_we), .lock(ram_lock), .addr_stable(ram_addr_stable),
         .addr(ram_addr), .sel(ram_sel), .wdata(ram_wdata), .stall(ram_stall), .ack(ram_ack), .rdata(cpu_rdata),
         .ddr_cyc(), .ddr_stb, .ddr_offer(), .ddr_we, .ddr_id, .ddr_addr, .ddr_sel, .ddr_wdata,
         .ddr_stall, .ddr_ack, .ddr_ack_id, .ddr_rdata,
+        .critical(1'b0), .critical_word('0), .first_half('0), .aligned(ddr_rdata),
         .perf_hit(), .perf_fill(), .perf_read_drain(), .perf_write_drain()
     );
 endmodule

@@ -2,7 +2,6 @@
 // which claims its windows wherever software has placed them and answers
 // the rest as unmapped.
 module wb_mem_decode #(
-    parameter bit DDR3_ENABLED = 1'b1,
     parameter bit VIRGE = 1'b0
 ) (
     input  wire         clk, reset, cyc, stb, we,
@@ -20,11 +19,10 @@ module wb_mem_decode #(
     // The top 32 MiB is CPU-readable but stays outside DMA and 486 L1.
     // Stores take the unmapped ACK. The VGA build handles its linear
     // framebuffer through the video port, including its buffered writes.
-    wire ram = memory_address(block, DDR3_ENABLED);
-    wire reserved = DDR3_ENABLED && addr[31:25] == {4'b0, DEVICE_MEMORY_BASE[27:25]};
+    wire ram = memory_address(block);
+    wire reserved = addr[31:25] == {4'b0, DEVICE_MEMORY_BASE[27:25]};
     wire ram_selected = ram || (reserved && !we && (VIRGE || !vesa_linear_address(block)));
-    wire vga_selected = DDR3_ENABLED && (VIRGE ? !ram && !reserved :
-                                        vga_address(block) || vesa_linear_address(block));
+    wire vga_selected = VIRGE ? !ram && !reserved : vga_address(block) || vesa_linear_address(block);
     assign vga_cyc = cyc && vga_selected;
     assign ram_cyc = cyc && ram_selected;
 
@@ -32,10 +30,15 @@ module wb_mem_decode #(
     always_ff @(posedge clk)
         unmapped_ack <= !reset && cyc && stb && !ram_selected && !vga_selected;
 
-    wire mapped = ram_selected || vga_selected;
     // Each slave only acknowledges its own request, so the ACKs need no
     // address qualification on the cache's hit path.
     assign ack = ram_ack || vga_ack || unmapped_ack;
     assign stall = (ram_selected && ram_stall) || (vga_selected && vga_stall);
-    assign rdata = (ram_rdata & {32{ram_selected}}) | (vga_rdata & {32{vga_selected}}) | {32{!mapped}};
+    // A reply belongs to the previously accepted request.
+    logic ram_reply, vga_reply;
+    always_ff @(posedge clk)
+        if (stb && cyc && !stall)
+            {ram_reply, vga_reply} <= {ram_selected, vga_selected};
+    assign rdata = (ram_rdata & {32{ram_reply}}) | (vga_rdata & {32{vga_reply}}) |
+                   {32{!ram_reply && !vga_reply}};
 endmodule

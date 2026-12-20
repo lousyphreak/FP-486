@@ -1,19 +1,4 @@
 module qmtech_486 #(
-    parameter int WB_HZ = 100_000_000,
-    parameter int CPU_DIV = 3,
-    parameter int MMCM_INPUT_DIV = 1,
-    parameter int MMCM_FEEDBACK_EIGHTHS = 32,
-    parameter int MMCM_OUTPUT_DIV = 8,
-    parameter bit REGISTER_CPU_INPUTS = 1'b0,
-    parameter bit CPU_HALF_SHIFT = 1'b0,
-    parameter int WRITE_PHASE = 0,
-    parameter int REPLY_PHASE = 1,
-    parameter bit FAST_KEN = 1'b1,
-    parameter bit KEN_EXTRA_CYCLE = 1'b1,
-    parameter int DDR3_PERIOD_PS = 2500,
-    parameter int RAM_CACHE_LINES = 16384,
-    parameter int RAM_CACHE_WAYS = 2,
-    parameter bit RAM_COMBINE_WRITES = 1'b1,
     parameter bit HDMI_INVERT = 1'b0,
     // The display: the board's VGA with its VESA extension (0), or the S3
     // ViRGE/DX with its 2D and 3D engine (1, rtl/video/virge). The video BIOS
@@ -51,58 +36,27 @@ module qmtech_486 #(
     inout  wire [15:0] ddr3_dq
 );
     import memory_map_pkg::*;
-    localparam bit DDR3_ENABLED = DDR3_PERIOD_PS != 0;
-    if (!DDR3_ENABLED) begin : ddr3_check
-        $error("qmtech_486: the BIOS and VGA BIOS run from DDR3");
-    end
-    // Posting is useful when the normal Wishbone reply misses the two-clock slot.
-    localparam bit POST_MEMORY_WRITES = RAM_COMBINE_WRITES && !CPU_HALF_SHIFT && !REGISTER_CPU_INPUTS &&
-                                        (WRITE_PHASE == 0 || WRITE_PHASE >= REPLY_PHASE);
+    localparam int WB_HZ = 100_000_000;
 
-    wire wb_clk, ddr_clk, ref_clk, clock_ready, kbd_restart, shadow_busy, pico_boot_wait;
-    wire latch_cpu_inputs, sample_address, sample_write, launch_reply, complete_reply;
-    qmtech_clocks #(
-        .WB_HZ(WB_HZ), .CPU_DIV(CPU_DIV), .MMCM_INPUT_DIV(MMCM_INPUT_DIV),
-        .MMCM_FEEDBACK_EIGHTHS(MMCM_FEEDBACK_EIGHTHS), .MMCM_OUTPUT_DIV(MMCM_OUTPUT_DIV),
-        .DDR3_ENABLED(DDR3_ENABLED), .REGISTER_CPU_INPUTS(REGISTER_CPU_INPUTS),
-        .CPU_HALF_SHIFT(CPU_HALF_SHIFT),
-        .WRITE_PHASE(WRITE_PHASE), .REPLY_PHASE(REPLY_PHASE)
-    ) clocks (
+    wire wb_clk, cmd_clk, ddr_clk, ref_clk, clock_ready, kbd_restart, shadow_busy, pico_boot_wait;
+    wire sample_bus, launch_reply, complete_reply;
+    qmtech_clocks clocks (
         .clk50, .restart_cpu(kbd_restart), .hold_reset(shadow_busy || pico_boot_wait),
-        .wb_clk, .ddr_clk, .ref_clk, .clock_ready, .cpu_clk, .cpu_reset,
-        .latch_cpu_inputs, .sample_address, .sample_write, .launch_reply, .complete_reply
+        .wb_clk, .cmd_clk, .ddr_clk, .ref_clk, .clock_ready, .cpu_clk, .cpu_reset,
+        .sample_bus, .launch_reply, .complete_reply
     );
 
     // CPU pin wiring and the two Wishbone master ports.
     assign {cpu_flush_n, cpu_ignne_n} = '1;
-    wire cpu_data_oe, cpu_addr_oe;
+    wire cpu_addr_oe;
+    wire [31:0] cpu_data_t;
     wire [31:0] cpu_data_out;
     wire [31:4] cpu_snoop_addr;
-    assign cpu_data = cpu_data_oe ? cpu_data_out : 32'bz;
+    for (genvar i = 0; i < 32; i++)
+        assign cpu_data[i] = cpu_data_t[i] ? 1'bz : cpu_data_out[i];
     assign cpu_addr[31:4] = cpu_addr_oe ? cpu_snoop_addr : 28'bz;
 
-    wire [31:2] pin_addr;
-    wire [3:0] pin_be_n;
-    wire [31:0] pin_data;
-    wire pin_ads_n, pin_mem, pin_dc, pin_write, pin_blast_n, pin_lock_n, pin_cache_n, pin_hlda, pin_hitm_n;
-    wire pin_update = REGISTER_CPU_INPUTS ? launch_reply : complete_reply;
     wire beat_burst;
-    // At 40 MHz the input flops capture the old bus value at the CPU edge.
-    // The bridge then has a full fabric tick for request decode.
-    if (REGISTER_CPU_INPUTS) begin : latch_bus
-        (* IOB = "TRUE" *) logic [74:0] pins;
-        always_ff @(posedge wb_clk)
-            if (latch_cpu_inputs)
-                pins <= {cpu_addr, cpu_be_n, cpu_data, cpu_ads_n, cpu_mem, cpu_dc,
-                         cpu_write, cpu_blast_n, cpu_lock_n, cpu_cache_n, cpu_hlda, cpu_hitm_n};
-        assign {pin_addr, pin_be_n, pin_data, pin_ads_n, pin_mem, pin_dc,
-                pin_write, pin_blast_n, pin_lock_n, pin_cache_n, pin_hlda, pin_hitm_n} = pins;
-    end else begin : direct_bus
-        assign {pin_addr, pin_be_n, pin_data, pin_ads_n, pin_mem, pin_dc,
-                pin_write, pin_blast_n, pin_lock_n, pin_cache_n, pin_hlda, pin_hitm_n} =
-               {cpu_addr, cpu_be_n, cpu_data, cpu_ads_n, cpu_mem, cpu_dc,
-                 cpu_write, cpu_blast_n, cpu_lock_n, cpu_cache_n, cpu_hlda, cpu_hitm_n};
-    end
 
     wire mem_cyc, mem_stb, mem_lock, mem_we, mem_addr_stable, mem_ack, mem_stall;
     wire [31:2] mem_addr;
@@ -126,31 +80,30 @@ module qmtech_486 #(
     wire a20_enabled;
     // The CPU applies the mask before looking up an address in L1.
     always_ff @(posedge wb_clk)
-        if (pin_update)
+        if (complete_reply)
             cpu_a20m_n <= a20_enabled;
 
-    wire cpu_addr_in_memory = memory_address(pin_addr, DDR3_ENABLED);
-    wire cpu_addr_in_video = DDR3_ENABLED && (VIRGE ? !cpu_addr_in_memory :
-                                              vga_address(pin_addr) || vesa_linear_address(pin_addr));
+    wire cpu_addr_in_memory = memory_address(cpu_addr);
+    wire cpu_addr_in_video = VIRGE ? !cpu_addr_in_memory : vga_address(cpu_addr) || vesa_linear_address(cpu_addr);
 
     wire dma_snoop_req, dma_snoop_grant;
     wire dma_we;
     // The DMA controllers and the IDE bus master move whole 16-byte lines.
     wire [31:4] dma_mem_addr;
-    cpu486_wishbone #(.REGISTER_CPU_INPUTS(REGISTER_CPU_INPUTS), .FAST_KEN(FAST_KEN), .KEN_EXTRA_CYCLE(KEN_EXTRA_CYCLE)) bridge (
+    cpu486_wishbone bridge (
         .clk(wb_clk), .reset(cpu_reset), .memory_reset(!clock_ready),
-        .sample_address, .sample_write, .launch_reply, .complete_reply,
-        .pin_update, .cpu_ads_n(pin_ads_n), .cpu_mem(pin_mem), .cpu_dc(pin_dc),
-        .cpu_write(pin_write), .cpu_blast_n(pin_blast_n), .cpu_lock_n(pin_lock_n),
-        .cpu_cache_n(pin_cache_n), .cpu_addr(pin_addr), .cpu_be_n(pin_be_n), .cpu_data_in(pin_data),
-        .force_read_burst(boot_address(pin_addr)),
+        .sample_bus, .launch_reply, .complete_reply,
+        .cpu_ads_n, .cpu_mem, .cpu_dc,
+        .cpu_write, .cpu_blast_n, .cpu_lock_n,
+        .cpu_cache_n, .cpu_addr, .cpu_be_n, .cpu_data_in(cpu_data),
+        .force_read_burst(boot_address(cpu_addr)),
         // The 486 caches the BIOS at F0000 only, not through its reset alias.
-        .memory_cacheable(cpu_addr_in_memory && !boot_alias(pin_addr)),
+        .memory_cacheable(cpu_addr_in_memory && !boot_alias(cpu_addr)),
         .memory_writeback(cpu_addr_in_memory),
-        .post_memory_write(POST_MEMORY_WRITES && pin_mem && (cpu_addr_in_memory || cpu_addr_in_video)),
-        .cpu_rdy_n, .cpu_brdy_n, .cpu_ken_n, .cpu_wb_wt, .cpu_data_oe, .cpu_data_out,
-        .cpu_hlda(pin_hlda), .cpu_hold, .cpu_eads_n, .cpu_inv, .cpu_addr_oe, .cpu_snoop_addr,
-        .cpu_hitm_n(pin_hitm_n), .dma_snoop_req, .dma_snoop_write(dma_we),
+        .post_memory_write(cpu_mem && (cpu_addr_in_memory || cpu_addr_in_video)),
+        .cpu_rdy_n, .cpu_brdy_n, .cpu_ken_n, .cpu_wb_wt, .cpu_data_t, .cpu_data_out,
+        .cpu_hlda, .cpu_hold, .cpu_eads_n, .cpu_inv, .cpu_addr_oe, .cpu_snoop_addr,
+        .cpu_hitm_n, .dma_snoop_req, .dma_snoop_write(dma_we),
         .dma_snoop_addr(dma_mem_addr), .dma_snoop_grant,
         .irq(irq_pending), .irq_vector, .cpu_intr, .inta_start, .inta_first, .inta_second,
         .mem_cyc, .mem_stb, .mem_lock, .mem_we, .mem_addr_stable, .mem_addr, .mem_sel, .mem_wdata, .mem_rdata,
@@ -205,9 +158,9 @@ module qmtech_486 #(
     wire [15:0] sc55_sel;
     wire [127:0] sc55_wdata, sc55_rdata;
     wire ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write;
-    wire [1:0] ddr_id, ddr_ack_id;
+    wire ddr_reply_we;
     wire perf_hit, perf_fill, perf_read_drain, perf_write_drain;
-    wb_mem_decode #(.DDR3_ENABLED(DDR3_ENABLED), .VIRGE(VIRGE)) memory_bus (
+    wb_mem_decode #(.VIRGE(VIRGE)) memory_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(mem_cyc), .stb(mem_stb), .we(mem_we), .addr(mem_addr[31:16]),
         .ram_cyc, .ram_ack, .ram_stall, .ram_rdata,
         .vga_cyc(vga_mem_cyc), .vga_ack(vga_mem_ack), .vga_stall(vga_mem_stall), .vga_rdata(vga_mem_rdata),
@@ -237,7 +190,7 @@ module qmtech_486 #(
         .flash_cs_n, .flash_sck, .flash_mosi, .flash_miso
     );
 
-    wb_ram_arbiter #(.DDR3_ENABLED(DDR3_ENABLED)) ram_access (
+    wb_ram_arbiter ram_access (
         .clk(wb_clk), .reset(cpu_reset),
         .cpu_cyc(ram_cyc), .cpu_stb(mem_stb), .cpu_we(mem_we), .cpu_lock(mem_lock), .cpu_addr_stable(mem_addr_stable),
         .cpu_addr(memory_location(mem_addr)), .cpu_sel(mem_sel), .cpu_wdata(mem_wdata), .cpu_stall(ram_stall), .cpu_ack(ram_ack),
@@ -251,12 +204,10 @@ module qmtech_486 #(
         .ram_ack(ram_slave_ack), .ram_rdata
     );
 
-    ddr3_ram #(
-        .DDR3_PERIOD_PS(DDR3_PERIOD_PS), .RAM_CACHE_LINES(RAM_CACHE_LINES), .RAM_CACHE_WAYS(RAM_CACHE_WAYS),
-        .RAM_COMBINE_WRITES(RAM_COMBINE_WRITES),
-        .REGISTER_REPLY(REGISTER_CPU_INPUTS || (CPU_HALF_SHIFT && REPLY_PHASE == 1))
-    ) ram (
-        .wb_clk, .ddr_clk, .ref_clk, .clock_ready,
+    ddr3_ram ram (
+        .wb_clk, .cmd_clk, .ddr_clk, .ref_clk, .clock_ready,
+        .probe(sample_bus && !cpu_ads_n && cpu_mem && !cpu_write && !cpu_hlda),
+        .probe_addr(cpu_addr[27:2]),
         .cyc(ram_slave_cyc), .stb(ram_slave_stb), .we(ram_slave_we), .lock(ram_slave_lock),
         .addr_stable(ram_slave_addr_stable),
         .addr(ram_slave_addr), .sel(ram_slave_sel), .wdata(ram_slave_wdata),
@@ -265,7 +216,7 @@ module qmtech_486 #(
         .video_stall, .video_ack, .video_rdata,
         .sc55_cyc, .sc55_stb, .sc55_we, .sc55_addr, .sc55_sel, .sc55_wdata,
         .sc55_stall, .sc55_ack, .sc55_rdata,
-        .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_id, .ddr_ack_id,
+        .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_reply_we,
         .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,
         .ddr3_ck_p, .ddr3_ck_n, .ddr3_reset_n, .ddr3_cke, .ddr3_odt,
         .ddr3_ras_n, .ddr3_cas_n, .ddr3_we_n, .ddr3_addr, .ddr3_ba, .ddr3_dm,
@@ -365,7 +316,7 @@ module qmtech_486 #(
     wire [7:0] fdc_dor;
     wire vga_io_cyc, vga_io_ack, vga_io_stall, vga_underrun, vga_frame_visible, vga_timing_port, vesa_port;
     wire [31:0] vga_io_rdata;
-    wb_io_decode #(.VGA_ENABLED(DDR3_ENABLED), .VIRGE(VIRGE)) io_bus (
+    wb_io_decode #(.VIRGE(VIRGE)) io_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb),
         .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel), .bmiba, .bm_io_enable,
         .nic_base, .nic_io_enable, .nic_cyc, .nic_ack, .nic_rdata,
@@ -440,150 +391,137 @@ module qmtech_486 #(
         .tx(), .byte_valid(midi_byte_valid), .byte_data(midi_byte)
     );
 
-    if (DDR3_ENABLED) begin : video
-        wire pixel_clk, pixel_reset, opl_clk, fm_valid;
-        wire signed [15:0] fm_pcm [1:0];
-        // The SC-55 or MT-32 family synth survives CPU resets. Its output
-        // reaches the mixer's line input through the resampler.
-        wire line_request, line_valid;
-        wire signed [15:0] line_pcm [1:0];
+    wire pixel_clk, pixel_reset, opl_clk, fm_valid;
+    wire signed [15:0] fm_pcm [1:0];
+    // The SC-55 or MT-32 family synth survives CPU resets. Its output
+    // reaches the mixer's line input through the resampler.
+    wire line_request, line_valid;
+    wire signed [15:0] line_pcm [1:0];
 `ifdef NO_SYNTH
-        logic absent_ack;
-        always_ff @(posedge wb_clk) absent_ack <= sc55_io_cyc && io_stb;
-        assign sc55_io_ack = absent_ack;
-        assign sc55_io_rdata = '1;
-        assign {sc55_cyc, sc55_stb, sc55_we, sc55_addr, sc55_sel, sc55_wdata} = '0;
-        assign {line_valid, line_pcm[0], line_pcm[1]} = '0;
+    logic absent_ack;
+    always_ff @(posedge wb_clk) absent_ack <= sc55_io_cyc && io_stb;
+    assign sc55_io_ack = absent_ack;
+    assign sc55_io_rdata = '1;
+    assign {sc55_cyc, sc55_stb, sc55_we, sc55_addr, sc55_sel, sc55_wdata} = '0;
+    assign {line_valid, line_pcm[0], line_pcm[1]} = '0;
 `else
-        wire synth_pcm_valid, synth_running, synth_la32;
-        wire signed [15:0] synth_left, synth_right;
-        wire [2:0] synth_model;
-        wire [4:0] synth_slots;
-        synth_host #(.CLOCK_HZ(WB_HZ)) synth (
-            .clk(wb_clk), .reset(!clock_ready),
-            .io_cyc(sc55_io_cyc), .io_stb, .io_we, .io_addr(io_addr[3:2]), .io_sel, .io_wdata,
-            .io_ack(sc55_io_ack), .io_rdata(sc55_io_rdata),
-            .midi_valid(midi_byte_valid), .midi_data(midi_byte),
-            .ddr_cyc(sc55_cyc), .ddr_stb(sc55_stb), .ddr_we(sc55_we), .ddr_addr(sc55_addr),
-            .ddr_sel(sc55_sel), .ddr_wdata(sc55_wdata), .ddr_stall(sc55_stall), .ddr_ack(sc55_ack),
-            .ddr_rdata(sc55_rdata),
-            .pcm_valid(synth_pcm_valid), .pcm_left(synth_left), .pcm_right(synth_right),
-            .model(synth_model), .voice_slots(synth_slots), .la32(synth_la32), .running(synth_running)
-        );
-        synth_resampler resampler (
-            .clk(wb_clk), .reset(!clock_ready), .active(synth_running), .gp4(synth_model != 0), .la32(synth_la32),
-            .voice_slots(synth_slots), .in_valid(synth_pcm_valid), .in_left(synth_left), .in_right(synth_right),
-            .request(line_request), .out_valid(line_valid), .out_left(line_pcm[0]), .out_right(line_pcm[1]),
-            .slips()
-        );
+    wire synth_pcm_valid, synth_running, synth_la32;
+    wire signed [15:0] synth_left, synth_right;
+    wire [2:0] synth_model;
+    wire [4:0] synth_slots;
+    synth_host #(.CLOCK_HZ(WB_HZ)) synth (
+        .clk(wb_clk), .reset(!clock_ready),
+        .io_cyc(sc55_io_cyc), .io_stb, .io_we, .io_addr(io_addr[3:2]), .io_sel, .io_wdata,
+        .io_ack(sc55_io_ack), .io_rdata(sc55_io_rdata),
+        .midi_valid(midi_byte_valid), .midi_data(midi_byte),
+        .ddr_cyc(sc55_cyc), .ddr_stb(sc55_stb), .ddr_we(sc55_we), .ddr_addr(sc55_addr),
+        .ddr_sel(sc55_sel), .ddr_wdata(sc55_wdata), .ddr_stall(sc55_stall), .ddr_ack(sc55_ack),
+        .ddr_rdata(sc55_rdata),
+        .pcm_valid(synth_pcm_valid), .pcm_left(synth_left), .pcm_right(synth_right),
+        .model(synth_model), .voice_slots(synth_slots), .la32(synth_la32), .running(synth_running)
+    );
+    synth_resampler resampler (
+        .clk(wb_clk), .reset(!clock_ready), .active(synth_running), .gp4(synth_model != 0), .la32(synth_la32),
+        .voice_slots(synth_slots), .in_valid(synth_pcm_valid), .in_left(synth_left), .in_right(synth_right),
+        .request(line_request), .out_valid(line_valid), .out_left(line_pcm[0]), .out_right(line_pcm[1]),
+        .slips()
+    );
 `endif
-        // Sound Blaster DSP at 220h. Recording delivers silence: the board
-        // has no analog input. Its frames reach the HDMI mix through the
-        // resampler.
-        wire dac_valid, dac_streaming, dac_muted, voice_request, voice_valid;
-        wire signed [15:0] dac_left, dac_right;
-        wire [15:0] dac_phase;
-        wire signed [15:0] voice_pcm [1:0];
-        sb_dsp #(.WB_HZ(WB_HZ)) dsp (
-            .clk(wb_clk), .reset(cpu_reset), .cyc(dsp_cyc), .stb(io_stb), .we(io_we),
-            .addr(io_addr[3:2]), .sel0(io_sel[0]), .sel2(io_sel[2]), .sel3(io_sel[3]),
-            .wdata(io_wdata[7:0]), .reset_wdata(io_wdata[16]), .ack(dsp_ack), .rdata(dsp_rdata),
-            .card_type(sb_card_type), .sbpro_stereo(pcm_stereo), .dma16_on_dma8(!sb_dma16_separate),
-            .irq(dsp_irq), .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16),
-            .dreq8(dsp_dreq8), .dack8(dsp_dack8), .dma8_rdata(dma_read_data[7:0]), .dma8_wdata(dsp_dma8_wdata),
-            .dreq16(dsp_dreq16), .dack16(dsp_dack16), .dma16_rdata(dma_read_data), .dma16_wdata(dsp_dma16_wdata),
-            .dac_valid, .dac_left, .dac_right, .dac_phase, .dac_streaming, .dac_muted,
-            .midi_valid(dsp_midi_valid), .midi_data(dsp_midi_data), .midi_ready
-        );
-        sb_resampler voice_resampler (
-            .clk(wb_clk), .reset(cpu_reset), .dac_valid, .dac_left, .dac_right, .dac_phase,
-            .dac_streaming, .dac_muted, .request(voice_request), .out_valid(voice_valid),
-            .out_left(voice_pcm[0]), .out_right(voice_pcm[1])
-        );
-        wire opl_legacy_alias = {io_addr, 2'b00} == 16'h0228;
-        sbpro_fm #(.WB_HZ(WB_HZ)) fm (
-            .clk(wb_clk), .reset(cpu_reset), .opl_clk, .pixel_clk,
-            .cyc(opl_cyc), .stb(io_stb), .we(io_we),
-            .sel(opl_legacy_alias ? {2'b00, io_sel[1:0]} : io_sel), .wdata(io_wdata),
-            .ack(opl_ack), .rdata(opl_rdata), .sample_valid(fm_valid), .sample_pcm(fm_pcm)
-        );
+    // Sound Blaster DSP at 220h. Recording delivers silence: the board
+    // has no analog input. Its frames reach the HDMI mix through the
+    // resampler.
+    wire dac_valid, dac_streaming, dac_muted, voice_request, voice_valid;
+    wire signed [15:0] dac_left, dac_right;
+    wire [15:0] dac_phase;
+    wire signed [15:0] voice_pcm [1:0];
+    sb_dsp #(.WB_HZ(WB_HZ)) dsp (
+        .clk(wb_clk), .reset(cpu_reset), .cyc(dsp_cyc), .stb(io_stb), .we(io_we),
+        .addr(io_addr[3:2]), .sel0(io_sel[0]), .sel2(io_sel[2]), .sel3(io_sel[3]),
+        .wdata(io_wdata[7:0]), .reset_wdata(io_wdata[16]), .ack(dsp_ack), .rdata(dsp_rdata),
+        .card_type(sb_card_type), .sbpro_stereo(pcm_stereo), .dma16_on_dma8(!sb_dma16_separate),
+        .irq(dsp_irq), .irq8_pending(dsp_irq8), .irq16_pending(dsp_irq16),
+        .dreq8(dsp_dreq8), .dack8(dsp_dack8), .dma8_rdata(dma_read_data[7:0]), .dma8_wdata(dsp_dma8_wdata),
+        .dreq16(dsp_dreq16), .dack16(dsp_dack16), .dma16_rdata(dma_read_data), .dma16_wdata(dsp_dma16_wdata),
+        .dac_valid, .dac_left, .dac_right, .dac_phase, .dac_streaming, .dac_muted,
+        .midi_valid(dsp_midi_valid), .midi_data(dsp_midi_data), .midi_ready
+    );
+    sb_resampler voice_resampler (
+        .clk(wb_clk), .reset(cpu_reset), .dac_valid, .dac_left, .dac_right, .dac_phase,
+        .dac_streaming, .dac_muted, .request(voice_request), .out_valid(voice_valid),
+        .out_left(voice_pcm[0]), .out_right(voice_pcm[1])
+    );
+    wire opl_legacy_alias = {io_addr, 2'b00} == 16'h0228;
+    sbpro_fm #(.WB_HZ(WB_HZ)) fm (
+        .clk(wb_clk), .reset(cpu_reset), .opl_clk, .pixel_clk,
+        .cyc(opl_cyc), .stb(io_stb), .we(io_we),
+        .sel(opl_legacy_alias ? {2'b00, io_sel[1:0]} : io_sel), .wdata(io_wdata),
+        .ack(opl_ack), .rdata(opl_rdata), .sample_valid(fm_valid), .sample_pcm(fm_pcm)
+    );
 
-        // The CD-ROM drive's audio reaches the mixer's CD input through a
-        // resampler of its own.
-        wire cd_request, cd_valid;
-        wire signed [15:0] cd_pcm [1:0];
-        sb_resampler cd_resampler (
-            .clk(wb_clk), .reset(cpu_reset), .dac_valid(cd_sample_valid), .dac_left(cd_sample_left),
-            .dac_right(cd_sample_right), .dac_phase(cd_sample_phase), .dac_streaming(1'b1), .dac_muted(1'b0),
-            .request(cd_request), .out_valid(cd_valid), .out_left(cd_pcm[0]), .out_right(cd_pcm[1])
-        );
+    // The CD-ROM drive's audio reaches the mixer's CD input through a
+    // resampler of its own.
+    wire cd_request, cd_valid;
+    wire signed [15:0] cd_pcm [1:0];
+    sb_resampler cd_resampler (
+        .clk(wb_clk), .reset(cpu_reset), .dac_valid(cd_sample_valid), .dac_left(cd_sample_left),
+        .dac_right(cd_sample_right), .dac_phase(cd_sample_phase), .dac_streaming(1'b1), .dac_muted(1'b0),
+        .request(cd_request), .out_valid(cd_valid), .out_left(cd_pcm[0]), .out_right(cd_pcm[1])
+    );
 
-        // The HDMI audio path: the PC speaker, FM, voice, line and CD, mixed
-        // at 48 kHz with the CT1745 controls.
-        wire audio_clk;
-        wire [15:0] audio_samples [1:0];
-        hdmi_audio audio (
-            .wb_clk, .speaker, .pixel_clk, .pixel_reset, .controls(mixer_controls), .board_mute,
-            .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm, .line_request, .line_valid, .line_pcm,
-            .cd_request, .cd_valid, .cd_pcm, .audio_clk, .samples(audio_samples)
-        );
+    // The HDMI audio path: the PC speaker, FM, voice, line and CD, mixed
+    // at 48 kHz with the CT1745 controls.
+    wire audio_clk;
+    wire [15:0] audio_samples [1:0];
+    hdmi_audio audio (
+        .wb_clk, .speaker, .pixel_clk, .pixel_reset, .controls(mixer_controls), .board_mute,
+        .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm, .line_request, .line_valid, .line_pcm,
+        .cd_request, .cd_valid, .cd_pcm, .audio_clk, .samples(audio_samples)
+    );
 
-        if (VIRGE) begin : virge
-            video_virge #(.WB_HZ(WB_HZ), .HDMI_INVERT(HDMI_INVERT), .VRAM_BASE(VESA_VRAM_BASE[27:22])) device (
-                .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
-                .audio_clk, .audio_samples,
-                .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr, .io_sel, .io_wdata,
-                .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
-                .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_addr, .mem_sel, .mem_wdata,
-                .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
-                .cfg_req(video_cfg_req), .cfg_we(video_cfg_we), .cfg_reg(video_cfg_reg), .cfg_sel(video_cfg_sel),
-                .cfg_wdata(video_cfg_wdata), .cfg_ack(video_cfg_ack), .cfg_rdata(video_cfg_rdata), .irq(video_irq),
-                .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
-                .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
-                .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun),
-                .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
-            );
-            assign vga_frame_visible = 1'b1;
-        end else begin : vga
-            vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(RAM_COMBINE_WRITES),
-                          .HDMI_INVERT(HDMI_INVERT)) device (
-                .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
-                .audio_clk, .audio_samples,
-                .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
-                .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
-                .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
-                .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_lock, .mem_linear(vesa_linear_address(mem_addr)),
-                .mem_addr(mem_addr[22:2]), .mem_sel, .mem_wdata,
-                .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
-                .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
-                .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
-                .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun), .frame_visible(vga_frame_visible),
-                .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
-            );
-            assign {video_cfg_ack, video_cfg_rdata, video_irq} = '0;
-        end
-    end else begin : no_video
-        assign {dsp_ack, dsp_rdata, dsp_irq, dsp_irq8, dsp_irq16, dsp_dreq8, dsp_dreq16, dsp_dma8_wdata,
-                dsp_dma16_wdata, dsp_midi_valid, dsp_midi_data} = '0;
-        assign {sc55_io_ack, sc55_io_rdata, sc55_cyc, sc55_stb, sc55_we, sc55_addr, sc55_sel, sc55_wdata} = '0;
-        assign {opl_ack, opl_rdata, vga_io_ack, vga_io_stall, vga_io_rdata, vga_mem_ack, vga_mem_stall, vga_mem_rdata, vga_underrun, vga_frame_visible,
-                video_cyc, video_stb, video_we, video_addr, video_sel, video_wdata,
-                video_cfg_ack, video_cfg_rdata, video_irq} = '0;
-        for (genvar lane = 0; lane < 3; lane++) begin : tmds_idle
-            OBUFDS #(.IOSTANDARD("TMDS_33")) idle (.I(1'b0), .O(hdmi_p[lane]), .OB(hdmi_n[lane]));
-        end
-        OBUFDS #(.IOSTANDARD("TMDS_33")) idle_clock (.I(1'b0), .O(hdmi_clk_p), .OB(hdmi_clk_n));
+    if (VIRGE) begin : virge
+        video_virge #(.WB_HZ(WB_HZ), .HDMI_INVERT(HDMI_INVERT), .VRAM_BASE(VESA_VRAM_BASE[27:22])) device (
+            .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
+            .audio_clk, .audio_samples,
+            .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr, .io_sel, .io_wdata,
+            .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
+            .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_addr, .mem_sel, .mem_wdata,
+            .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
+            .cfg_req(video_cfg_req), .cfg_we(video_cfg_we), .cfg_reg(video_cfg_reg), .cfg_sel(video_cfg_sel),
+            .cfg_wdata(video_cfg_wdata), .cfg_ack(video_cfg_ack), .cfg_rdata(video_cfg_rdata), .irq(video_irq),
+            .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
+            .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
+            .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun),
+            .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
+        );
+        assign vga_frame_visible = 1'b1;
+    end else begin : vga
+        vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(1'b1),
+                      .HDMI_INVERT(HDMI_INVERT)) device (
+            .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
+            .audio_clk, .audio_samples,
+            .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
+            .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
+            .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
+            .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_lock, .mem_linear(vesa_linear_address(mem_addr)),
+            .mem_addr(mem_addr[22:2]), .mem_sel, .mem_wdata,
+            .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
+            .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
+            .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
+            .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun), .frame_visible(vga_frame_visible),
+            .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
+        );
+        assign {video_cfg_ack, video_cfg_rdata, video_irq} = '0;
     end
 
-    ram_counters #(.WB_HZ(WB_HZ), .CPU_DIV(CPU_DIV)) memory_counters (
+    ram_counters #(.WB_HZ(WB_HZ), .CPU_DIV(3)) memory_counters (
         .clk(wb_clk), .reset(cpu_reset), .cyc(perf_cyc), .stb(io_stb), .we(io_we),
         .addr(io_addr[6:2]), .start(io_wdata[0]), .ack(perf_ack), .rdata(perf_rdata),
-        .cpu_tick(sample_address), .cycle_start, .beat_done, .cycle_done, .brdy(REGISTER_CPU_INPUTS ? beat_burst : !cpu_brdy_n),
-        .ram_data(pin_mem && pin_dc && cpu_addr_in_memory), .cpu_write(pin_write),
+        .cpu_tick(sample_bus), .cycle_start, .beat_done, .cycle_done, .brdy(beat_burst),
+        .ram_data(cpu_mem && cpu_dc && cpu_addr_in_memory), .cpu_write,
         .read_wait_slot, .read_reply_held, .post_wait_slot,
         .ram_stalled(ram_cyc && mem_stb && ram_stall), .ram_we(mem_we),
         .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,
-        .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_id, .ddr_ack_id
+        .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_reply_we
     );
     sd_disk #(.WB_HZ(WB_HZ)) storage (
         .clk(wb_clk), .reset(cpu_reset), .power_reset(!clock_ready), .cyc(sd_cyc), .stb(io_stb), .we(io_we),
@@ -774,7 +712,7 @@ module qmtech_486 #(
         .wdata(fast_a20_port ? io_wdata[23:16] : io_wdata[7:0]), .ack(kbd_ack), .rdata(kbd_rdata),
         .ps2_enabled, .ps2_tx_valid, .ps2_tx_done, .ps2_tx_failed, .ps2_tx_data,
         .ps2_rx_valid, .ps2_rx_ready, .ps2_rx_data,
-        .irq(kbd_irq), .aux_irq, .pin_update, .a20_enabled, .restart(kbd_restart)
+        .irq(kbd_irq), .aux_irq, .pin_update(complete_reply), .a20_enabled, .restart(kbd_restart)
     );
     pit8254 #(.WB_HZ(WB_HZ)) timer (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pit_cyc), .stb(io_stb), .we(io_we),

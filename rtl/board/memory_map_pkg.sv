@@ -25,9 +25,9 @@ package memory_map_pkg;
     // DDR3 behind the RAM path, for the CPU and DMA alike: the low 224 MiB.
     // Reset copies the BIOS and VGA BIOS images to F0000 and C0000, which are
     // ordinary memory.
-    function automatic logic memory_address(input logic [31:2] addr, input bit ddr3_enabled);
-        return ddr3_enabled && ((addr[31:28] == 4'b0000 && addr[27:25] != DEVICE_MEMORY_BASE[27:25] &&
-                                 !vga_address(addr)) || boot_alias(addr));
+    function automatic logic memory_address(input logic [31:2] addr);
+        return (addr[31:28] == 4'b0000 && addr[27:25] != DEVICE_MEMORY_BASE[27:25] &&
+                !vga_address(addr)) || boot_alias(addr);
     endfunction
 
     // The DDR3 location of a memory address. Only the reset alias moves.

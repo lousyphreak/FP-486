@@ -1,0 +1,425 @@
+--- a/ddr3_phy.v
++++ b/ddr3_phy.v
+@@ -50,6 +50,8 @@
+               //4 is the width of a single ddr3 command {cs_n, ras_n, cas_n, we_n} plus 3 (ck_en, odt, reset_n) plus bank bits plus row bits
+               cmd_len = 4 + 3 + BA_BITS + ROW_BITS + 2*DUAL_RANK_DIMM
+     )(
++        input wire i_cmd_clk, i_activate, i_act_slot,
++        input wire [16:0] i_act_addr,
+         input wire i_controller_clk, i_ddr3_clk, i_ref_clk,
+         input wire i_ddr3_clk_90, //required only when ODELAY_SUPPORTED is zero
+         input wire i_rst_n,
+@@ -175,60 +177,39 @@
+         end
+     end
+ 
+-    //PHY cmd 
++    // Fix the DQ capture frame two transfers ahead of the reset position.
++    // The DQS training loop still determines the delay of each byte lane.
++    reg [3:0] slip_age;
++    always @(posedge i_controller_clk)
++        if (sync_rst)
++            slip_age <= 0;
++        else if (!(&slip_age))
++            slip_age <= slip_age + 1'b1;
++    wire dq_slip = slip_age == 5 || slip_age == 11;
++
++    // Two command slots per 200 MHz edge. Keep the 10 ns latency
++    // of the legacy serializer except for an idle slot-zero ACT.
++    reg phase = 0, sampled = 0;
++    reg [95:0] group_q;
++    reg [47:0] second;
++    always @(posedge i_controller_clk) begin
++        phase <= !phase;
++        group_q <= i_controller_cmd;
++    end
++    wire first = phase == sampled;
++    always @(posedge i_cmd_clk) begin
++        sampled <= phase;
++        second <= group_q[95:48];
++    end
++    wire [23:0] direct = {1'b0, !i_activate, 2'b11, group_q[19:17], i_act_addr};
++    wire [23:0] rising = first ? (i_act_slot ? direct : group_q[23:0]) : second[23:0];
++    wire [23:0] falling = first ? group_q[47:24] : second[47:24];
+     generate
+         for(gen_index = 0; gen_index < cmd_len; gen_index = gen_index + 1) begin
+-            // OSERDESE2: Output SERial/DESerializer with bitslip
+-            //7 Series
+-            // Xilinx HDL Libraries Guide, version 13.4
+-            `ifndef SIM_MODEL
+-                OSERDESE2 #(
+-            `else 
+-                OSERDESE2_model #(
+-            `endif
+-                .DATA_RATE_OQ("SDR"), // DDR, SDR
+-                .DATA_RATE_TQ("SDR"), // DDR, SDR
+-                .DATA_WIDTH(4), // Parallel data width (2-8,10,14)
+-                .INIT_OQ(1'b0), // Initial value of OQ output (1'b0,1'b1)
+-                .TRISTATE_WIDTH(1)
+-            )
+-            OSERDESE2_cmd(
+-                .OFB(), // 1-bit output: Feedback path for data
+-                .OQ(oserdes_cmd[gen_index]), // 1-bit output: Data path output
+-                .CLK(i_ddr3_clk), // 1-bit input: High speed clock
+-                .CLKDIV(i_controller_clk), // 1-bit input: Divided clock
+-                // D1 - D8: 1-bit (each) input: Parallel data inputs (1-bit each)
+-                .D1(i_controller_cmd[cmd_len*0 + gen_index]),
+-                .D2(i_controller_cmd[cmd_len*1 + gen_index]),
+-                .D3(i_controller_cmd[cmd_len*2 + gen_index]),
+-                .D4(i_controller_cmd[cmd_len*3 + gen_index]),
+-                .OCE(1'b1), // 1-bit input: Output data clock enable
+-                .RST(sync_rst), // 1-bit input: Reset
+-                // unused signals but were added here to make vivado happy
+-                .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
+-                .SHIFTOUT2(),
+-                .TBYTEOUT(), // 1-bit output: Byte group tristate
+-                .TFB(), // 1-bit output: 3-state control
+-                .TQ(), // 1-bit output: 3-state control
+-                .D5(),
+-                .D6(),
+-                .D7(),
+-                .D8(),
+-                // SHIFTIN1 / SHIFTIN2: 1-bit (each) input: Data input expansion (1-bit each)
+-                .SHIFTIN1(0),
+-                .SHIFTIN2(0),
+-                // T1 - T4: 1-bit (each) input: Parallel 3-state inputs
+-                .T1(0),
+-                .T2(0),
+-                .T3(0),
+-                .T4(0),
+-                .TBYTEIN(0),
+-                // 1-bit input: Byte group tristate
+-                .TCE(0)
+-                // 1-bit input: 3-state clock enable
++            ODDR #(.DDR_CLK_EDGE("SAME_EDGE"), .SRTYPE("SYNC")) command_out (
++                .C(i_cmd_clk), .CE(1'b1), .R(sync_rst), .S(1'b0),
++                .D1(rising[gen_index]), .D2(falling[gen_index]), .Q(oserdes_cmd[gen_index])
+             );
+-            // End of OSERDESE2_inst instantiation
+-      
+         end
+ 
+         if(DUAL_RANK_DIMM) begin // if dual rank enabled, odt_2 and odt_1 will be generated separately
+@@ -758,7 +739,7 @@
+                 // SHIFTOUT1-SHIFTOUT2: 1-bit (each) output: Data width expansion output ports
+                 .SHIFTOUT1(),
+                 .SHIFTOUT2(),
+-                .BITSLIP(i_controller_bitslip[gen_index/8]),
++                .BITSLIP(dq_slip),
+                 // 1-bit input: The BITSLIP pin performs a Bitslip operation synchronous to
+                 // CLKDIV when asserted (active High). Subsequently, the data seen on the Q1
+                 // to Q8 output ports will shift, as in a barrel-shifter operation, one
+--- a/ddr3_controller.v
++++ b/ddr3_controller.v
+@@ -110,6 +110,12 @@
+         input wire i_wb_cyc, //bus cycle active (1 = normal operation, 0 = all ongoing transaction are to be cancelled)
+         input wire i_wb_stb, //request a transfer
+         input wire i_wb_we, //write-enable (1 = write, 0 = read)
++        input wire i_probe,
++        input wire [25:0] i_probe_addr,
++        output wire o_activate, o_act_slot, o_critical,
++        output wire [31:0] o_word,
++        output wire [127:0] o_aligned,
++        output wire [1:0] o_first_half,
+         input wire[wb_addr_bits - 1:0] i_wb_addr, //burst-addressable {row,bank,col} 
+         input wire[wb_data_bits - 1:0] i_wb_data, //write data, for a 4:1 controller data width is 8 times the number of pins on the device
+         input wire[wb_sel_bits - 1:0] i_wb_sel, //byte strobe for write (1 = write the byte)
+@@ -136,7 +142,7 @@
+         output reg[WB2_DATA_BITS - 1:0] o_wb2_data, //read data
+         //
+         // PHY interface
+-        input wire[DQ_BITS*LANES*8 - 1:0] i_phy_iserdes_data,
++        input wire[DQ_BITS*LANES*8 - 1:0] raw_data,
+         input wire[LANES*serdes_ratio*2 - 1:0] i_phy_iserdes_dqs,
+         input wire[LANES*serdes_ratio*2 - 1:0] i_phy_iserdes_bitslip_reference,
+         input wire i_phy_idelayctrl_rdy,
+@@ -857,6 +863,65 @@
+     
+ 
+     /******************************************* Reset Sequence ROM Controller *******************************************/
++    // DDR3-800 at 4:1. Slot 0 ACT to next slot 2 READ is six CK.
++    // tRRD is one group. Only tRAS extends past the next group.
++    wire [2:0] incoming_bank = i_wb_addr[9:7];
++    wire [13:0] incoming_row = i_wb_addr[23:10];
++    wire empty_pipe = final_calibration_done && !stage1_pending && !stage2_pending;
++    wire can_open = empty_pipe && instruction_address == 22 &&
++        !bank_status_q[incoming_bank] && delay_before_activate_counter_q[incoming_bank] == 0;
++    // The two fixed DQ slips put targets 5/7/9/11 at transfer
++    // positions 2/4/6/8 in the pair of frames. A word at 8 is late.
++    reg [127:0] raw_q;
++    always @(posedge i_controller_clk)
++        raw_q <= raw_data;
++    wire [127:0] i_phy_iserdes_data;
++    wire [255:0] frames = {raw_data,raw_q};
++    generate for (genvar n = 0; n < 16; n=n+1) begin
++        wire [1:0] offset = dq_target_index[n%2][2:1] - 2'd2;
++        assign i_phy_iserdes_data[8*n +: 8] = frames[32*(offset+1) + 8*n +: 8];
++        if (n < 4)
++            assign o_word[8*n +: 8] = raw_data[32*(offset+1) + 8*n +: 8];
++    end endgenerate
++    wire early_lanes = dq_target_index[0] <= 9 && dq_target_index[1] <= 9;
++
++    reg [6:0] quiet = 0;
++    reg probing = 0;
++    reg [23:0] probed_line;
++    reg [1:0] start_word;
++    reg [4:0] split_read = 0;
++    reg [4:0] closing = 0;
++    wire [2:0] probe_bank = i_probe_addr[11:9];
++    // CYC is known before STB, including for a background drain.
++    wire slot_free = (&quiet) && !i_wb_cyc;
++    wire eligible = slot_free && i_probe && !cmd_odt_q && !added_read_pipe_max;
++    wire closed = !bank_status_q[probe_bank];
++    wire probe = eligible && !closed;
++    assign o_act_slot = &quiet;
++    assign o_activate = eligible && closed && early_lanes;
++    wire match_probe = probing && i_aux == 0 && i_wb_addr == probed_line;
++    wire start_probe = probe || o_activate;
++    wire accept_read = stage1_update && i_wb_stb && !i_wb_we;
++    wire new_read = accept_read && !match_probe;
++    wire open_now = can_open && new_read;
++    assign o_critical = split_read[3] && closing[4];
++    always @(posedge i_controller_clk) begin
++        if (!empty_pipe || instruction_address != 22 || delay_counter < 10 || i_wb_stb || start_probe)
++            quiet <= 0;
++        else
++            quiet <= {quiet[5:0], 1'b1};
++        closing <= {closing[3:0], o_activate};
++        probing <= start_probe;
++        probed_line <= {closed ? i_probe_addr[25:12] : bank_active_row_q[probe_bank], i_probe_addr[11:2]};
++        if (start_probe)
++            start_word <= i_probe_addr[1:0];
++        if (sync_rst_controller || !i_wb_cyc)
++            split_read <= 0;
++        else
++            split_read <= {split_read[3:0], match_probe && accept_read};
++    end
++    assign o_first_half = split_read[3] && !closing[4] ? (start_word[1] ? 2'b10 : 2'b01) : 0;
++
+     always @(posedge i_controller_clk) begin
+         sync_rst_controller <= !i_rst_n || reset_from_wb2 || reset_from_calibrate || reset_from_test || reset_after_rank_1;
+         current_rank_rst <= !i_rst_n || reset_from_wb2 || reset_from_calibrate || reset_from_test;
+@@ -1069,6 +1134,12 @@
+                 bank_active_row_q[index] <= bank_active_row_d[index]; 
+             end
+ 
++            if (open_now) begin
++                bank_status_q[incoming_bank] <= 1'b1;
++                bank_active_row_q[incoming_bank] <= incoming_row;
++                delay_before_precharge_counter_q[incoming_bank] <= ACTIVATE_TO_PRECHARGE_DELAY;
++            end
++
+             // stage2 can have multiple pipelined stages inside it which acts as delay before issuing the write data (after issuing write command)
+             for(index = 0; index < STAGE2_DATA_DEPTH-1; index = index+1) begin
+                 stage2_data[index+1] <= stage2_data[index]; // 0->1, 1->2           
+@@ -1438,6 +1509,19 @@
+         end
+         
+         //abort any outgoing ack when cyc is low
++        // FP-486 x16, row/bank/column. With both slots empty the
++        // incoming read can use the command slot directly. Keep address
++        // decode independent of the late cache miss decision.
++        if (empty_pipe) begin
++            stage2_bank_d = incoming_bank;
++            stage2_row_d = incoming_row;
++            stage2_col_d = {i_wb_addr[6:0], 3'b000};
++            stage2_we_d = 1'b0;
++            stage2_aux_d = i_aux;
++            stage2_pending_d = new_read;
++            stage1_pending_d = stage1_update && i_wb_stb && i_wb_we;
++        end
++
+         if(!i_wb_cyc && final_calibration_done) begin
+             stage2_pending_d = 0;
+             stage1_pending_d = 0;
+@@ -1495,6 +1579,13 @@
+         stage2_do_update_delay_before_read_after_act_d = delay_before_read_counter_d[stage2_bank_d] <= ACTIVATE_TO_READ_DELAY[$clog2(MAX_DELAY_BEFORE_READ):0];
+         stage2_do_update_delay_before_write_after_act_d = delay_before_write_counter_d[stage2_bank_d] <= ACTIVATE_TO_WRITE_DELAY[$clog2(MAX_DELAY_BEFORE_WRITE):0];
+         stage2_do_pre_d = bank_status_d[stage2_bank_d] &&  bank_active_row_d[stage2_bank_d] != stage2_row_d &&  delay_before_precharge_counter_d[stage2_bank_d] == 0 ;
++        // A pending command from an empty pipeline can only be an
++        // accepted read. No late STB dependence on the row comparator.
++        if (can_open) begin
++            stage2_do_wr_or_rd_d = 1'b1;
++            stage2_do_act_d = 1'b0;
++            stage2_do_update_delay_before_precharge_after_rd_d = 1'b0;
++        end
+         // stage 2 conditions
+         stage1_do_pre_d = bank_status_d[stage1_next_bank_d] &&  bank_active_row_d[stage1_next_bank_d] != stage1_next_row_d && delay_before_precharge_counter_d[stage1_next_bank_d] == 0;
+         stage1_do_act_d = !bank_status_d[stage1_next_bank_d] && delay_before_activate_counter_d[stage1_next_bank_d] == 0;
+@@ -1676,6 +1767,28 @@
+     //
+     //Pipeline Stages:
+     //  wishbone inputs --> stage1 --> stage2 --> cmd
++    // After two demand reads to the same bank and row, leave it open.
++    // Close isolated reads when there is no intervening activity.
++    reg [23:7] last_demand = 0;
++    reg keep_open = 0;
++    always @(posedge i_controller_clk)
++        if (accept_read && i_aux == 0) begin
++            last_demand <= i_wb_addr[23:7];
++            keep_open <= last_demand == i_wb_addr[23:7];
++        end
++    reg [3:0] close_read;
++    reg [BA_BITS-1:0] close_bank;
++    always @(posedge i_controller_clk) begin
++        if (sync_rst_controller || !final_calibration_done || instruction_address != 22)
++            close_read <= 0;
++        else if (stage2_pending || stage1_pending) begin
++            close_read <= {3'b0, stage2_pending && stage2_do_wr_or_rd &&
++                            stage2_do_rd && stage2_aux == 0 && !keep_open};
++            close_bank <= stage2_bank;
++        end else
++            close_read <= close_read << 1;
++    end
++
+     always @* begin
+         stage2_ecc_write_data_d = stage2_ecc_write_data_q;
+         stage2_ecc_write_data_mask_d = stage2_ecc_write_data_mask_q;
+@@ -1958,6 +2071,16 @@
+             end
+         end //end of stage 2 pending
+ 
++        // A separate PRE four controller ticks after READ uses the same
++        // bank timing accounting as a stage 2 conflict.
++        if (close_read[3] && !stage1_pending && !stage2_pending &&
++            instruction_address == 22 && delay_before_precharge_counter_q[close_bank] == 0) begin
++            cmd_d[PRECHARGE_SLOT] = {1'b0, CMD_PRE[2:0], cmd_odt, cmd_ck_en,
++                                     cmd_reset_n, close_bank, {ROW_BITS{1'b0}}};
++            bank_status_d[close_bank] = 1'b0;
++            delay_before_activate_counter_d[close_bank] = PRECHARGE_TO_ACTIVATE_DELAY;
++        end
++
+         // pending request on stage 1
+         // if DDR3_CLK_PERIOD == 1250, then remove this anticipate stage 1 to pass timing
+         if(DDR3_CLK_PERIOD != 1_250) begin
+@@ -2017,6 +2140,24 @@
+             end //end of stage1 anticipate
+         end
+ 
++        if (empty_pipe) begin
++            cmd_d[ACTIVATE_SLOT] = {1'b0, !open_now, 2'b11, cmd_odt,
++                                    cmd_ck_en, cmd_reset_n, incoming_bank, incoming_row};
++        end
++
++        // Reserve the split return ahead of any subsequent writes.
++        if (probing)
++            write_ack_index_d = 5;
++
++        // A slot-zero READ is two CK earlier than a normal READ.
++        // Leave the normal activate and precharge timings unchanged.
++        if (slot_free) begin
++            cmd_d[0] = {1'b0, 1'b1, !probe, 1'b1, cmd_odt, cmd_ck_en, cmd_reset_n,
++                        probe_bank, 4'b0, i_probe_addr[8:1], 2'b00};
++            cmd_d[2] = {1'b0, 1'b1, !o_activate, 1'b1, cmd_odt, cmd_ck_en, cmd_reset_n,
++                        probe_bank, 4'b0001, i_probe_addr[8:0], 1'b0};
++        end
++
+         // control stage 1 stall in advance
+         if(stage1_pending) begin // raise stall only if stage2 will still be busy next clock
+             // stall stage 1 by default if there is pending request on stage 1
+@@ -2116,7 +2257,8 @@
+     always @* begin
+         force_o_wb_stall_high_d = !final_calibration_done || !instruction[REF_IDLE];
+         force_o_wb_stall_calib_high_d = !instruction[REF_IDLE];
+-        o_wb_stall = o_wb_stall_int_q || force_o_wb_stall_high_q;
++        o_wb_stall = o_wb_stall_int_q || force_o_wb_stall_high_q ||
++                     (|closing[3:0] && !(match_probe && !i_wb_we));
+         o_wb_stall_calib = o_wb_stall_int_q || force_o_wb_stall_calib_high_q;
+     end
+ 
+@@ -2331,12 +2473,39 @@
+ 
+     generate
+         if(ECC_ENABLE == 0) begin: ecc_disabled_wishbone_out
++            // Sample on the last lane's valid edge. Earlier lanes need
++            // just one clock of history. Keep training on the original path.
++            reg [wb_data_bits-1:0] previous_data;
++            always @(posedge i_controller_clk)
++                previous_data <= i_phy_iserdes_data;
++            wire [AUX_WIDTH:0] reply = added_read_pipe_max ?
++                o_wb_ack_read_q[1] : shift_reg_read_pipe_q[0];
++            wire [wb_data_bits-1:0] aligned;
++            for (genvar n = 0; n < wb_data_bits/8; n = n+1) begin
++                assign aligned[n*8 +: 8] = added_read_pipe_max != added_read_pipe[n%LANES] ?
++                    previous_data[n*8 +: 8] : i_phy_iserdes_data[n*8 +: 8];
++            end
++            // The critical reply precedes the line fill. CPU data never
++            // needs to pass through the fill permutation.
++            assign o_aligned = aligned;
++            reg rotate;
++            integer n;
++            always @(posedge i_controller_clk)
++                rotate <= o_critical;
+             always @* begin
+-                o_wb_data = o_wb_data_q_current; // Wishbone data output
+-                o_aux = o_wb_ack_read_q[0][AUX_WIDTH:1]; // Aux output
+-                o_wb_data_uncalibrated = o_wb_data; // wishbone data is also used when not yet done calibration
+-                o_wb_ack_uncalibrated = o_wb_ack_read_q[0][0] && !final_calibration_done; // ack used during calibration
+-                o_wb_ack_q = o_wb_ack_read_q[0][0] && final_calibration_done; // ack used during normal operation
++                o_wb_data = aligned;
++                if (split_read[4]) begin
++                    if (rotate) begin
++                        for (n=0; n<4; n=n+1)
++                            o_wb_data[32*n +: 32] = aligned[32*(n^start_word) +: 32];
++                    end else
++                        o_wb_data = start_word[1] ? {previous_data[127:64], aligned[63:0]} :
++                                                  {aligned[63:0], previous_data[127:64]};
++                end
++                o_aux = split_read[4] ? 0 : final_calibration_done ? reply[AUX_WIDTH:1] : o_wb_ack_read_q[0][AUX_WIDTH:1];
++                o_wb_data_uncalibrated = o_wb_data_q_current;
++                o_wb_ack_uncalibrated = o_wb_ack_read_q[0][0] && !final_calibration_done;
++                o_wb_ack_q = (split_read[4] || reply[0]) && final_calibration_done;
+                 o_wb_err_q = 0; // no wishbone error when ECC is disabled
+             end
+         end
+--- a/ddr3_top.v
++++ b/ddr3_top.v
+@@ -77,6 +77,13 @@
+         input wire i_wb_cyc, //bus cycle active (1 = normal operation, 0 = all ongoing transaction are to be cancelled)
+         input wire i_wb_stb, //request a transfer
+         input wire i_wb_we, //write-enable (1 = write, 0 = read)
++        input wire i_probe,
++        input wire [25:0] i_probe_addr,
++        input wire i_cmd_clk,
++        output wire o_critical,
++        output wire [31:0] o_word,
++        output wire [127:0] o_aligned,
++        output wire [1:0] o_first_half,
+         input wire[wb_addr_bits - 1:0] i_wb_addr, //burst-addressable {row,bank,col} 
+         input wire[wb_data_bits - 1:0] i_wb_data, //write data, for a 4:1 controller data width is 8 times the number of pins on the device
+         input wire[wb_sel_bits - 1:0] i_wb_sel, //byte strobe for write (1 = write the byte)
+@@ -204,6 +211,7 @@
+ */
+     
+     // Wire connections between controller and phy
++    (* KEEP = "TRUE" *) wire activate, act_slot;
+     wire[cmd_len*serdes_ratio-1:0] cmd;
+     wire dqs_tri_control, dq_tri_control;
+     wire toggle_dqs;
+@@ -280,6 +288,8 @@
+             .i_wb_cyc(i_wb_cyc), //bus cycle active (1 = normal operation, 0 = all ongoing transaction are to be cancelled)
+             .i_wb_stb(i_wb_stb), //request a transfer
+             .i_wb_we(i_wb_we), //write-enable (1 = write, 0 = read)
++            .o_aligned(o_aligned), .o_word(o_word), .o_activate(activate), .o_act_slot(act_slot), .o_critical(o_critical),
++            .i_probe(i_probe), .i_probe_addr(i_probe_addr), .o_first_half(o_first_half),
+             .i_wb_addr(i_wb_addr), //burst-addressable {row,bank,col} 
+             .i_wb_data(i_wb_data), //write data, for a 4:1 controller data width is 8 times the number of pins on the device
+             .i_wb_sel(i_wb_sel), //byte strobe for write (1 = write the byte)
+@@ -303,7 +313,7 @@
+             .o_wb2_data(o_wb2_data), //read data
+             //
+             // PHY interface
+-            .i_phy_iserdes_data(iserdes_data),
++            .raw_data(iserdes_data),
+             .i_phy_iserdes_dqs(iserdes_dqs),
+             .i_phy_iserdes_bitslip_reference(iserdes_bitslip_reference),
+             .i_phy_idelayctrl_rdy(idelayctrl_rdy),
+@@ -345,6 +355,8 @@
+                 .ODELAY_SUPPORTED(ODELAY_SUPPORTED), //set to 1 when ODELAYE2 is supported
+                 .DUAL_RANK_DIMM(DUAL_RANK_DIMM) // enable dual rank DIMM (1 =  enable, 0 = disable)
+             ) ddr3_phy_inst (
++                .i_cmd_clk(i_cmd_clk), .i_act_slot(act_slot), .i_activate(activate),
++                .i_act_addr({i_probe_addr[11:9],i_probe_addr[25:12]}),
+                 .i_controller_clk(i_controller_clk), 
+                 .i_ddr3_clk(i_ddr3_clk),
+                 .i_ref_clk(i_ref_clk),

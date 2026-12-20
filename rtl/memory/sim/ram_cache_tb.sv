@@ -1,5 +1,5 @@
 // RAM cache and write-combining buffer for ram_cache_tb.cpp.
-module ram_cache_tb #(parameter int LINES = 64, parameter int WAYS = 2) (
+module ram_cache_tb #(parameter int LINES = 64) (
     input  wire         clk, reset,
     input  wire         cyc, stb, we, lock, addr_stable,
     input  wire [27:2]  addr,
@@ -16,10 +16,11 @@ module ram_cache_tb #(parameter int LINES = 64, parameter int WAYS = 2) (
     input  wire [1:0]   ddr_ack_id,
     input  wire [127:0] ddr_rdata
 );
-    ram_cache #(.LINES(LINES), .WAYS(WAYS), .COMBINE_WRITES(1'b1)) cache (
+    ram_cache #(.LINES(LINES)) cache (
         .clk, .reset, .cyc, .stb, .we, .lock, .addr_stable, .addr, .sel, .wdata, .stall, .ack, .rdata,
         .ddr_cyc, .ddr_stb, .ddr_offer(), .ddr_we, .ddr_id, .ddr_addr, .ddr_sel, .ddr_wdata,
         .ddr_stall, .ddr_ack, .ddr_ack_id, .ddr_rdata,
+        .critical(1'b0), .critical_word('0), .first_half('0), .aligned(ddr_rdata),
         .perf_hit(), .perf_fill(), .perf_read_drain(), .perf_write_drain()
     );
 endmodule

@@ -2,7 +2,7 @@
 
 ## Vivado Bitstream & Flash Details
 
-- **Place and route:** `make bitstream` runs Vivado's default directives first and falls back to exploring directives from `opt.dcp` only if timing fails ([`tools/build.tcl`](../tools/build.tcl)). Expected warnings from vendored code and deliberate constructs are demoted to INFO by [`tools/messages.tcl`](../tools/messages.tcl).
+- **Place and route:** `make bitstream` runs placement, pre-route physical optimization and routing once each. If setup or hold fails, the build leaves the timing and utilization reports and stops before writing a new routed checkpoint ([`tools/build.tcl`](../tools/build.tcl)). Expected warnings from vendored code and deliberate constructs are demoted to INFO by [`tools/messages.tcl`](../tools/messages.tcl).
 - **Fast bitstream updates:** Configuration options are applied in [`tools/bitstream.tcl`](../tools/bitstream.tcl) from `routed.dcp`, so tweaking flash/config properties rewrites only the bitstream.
 - **Quad-SPI boot:** `make flash` writes the bitstream and the firmware image (`0xC00000`) to the QMTECH core board's S25FL256L via `openFPGALoader` through the Pico's DirtyJTAG (`JTAG_CABLE`, `JTAG_FREQ`). Quad reads at 50 MHz configure the FPGA in ~0.3 s instead of ~15 s on x1 SPI. Quad reads require the flash's QE bit (factory-set on QMTECH modules; `openFPGALoader` cannot set QE on the S25FL256L).
 - **BIOS-only updates:** `make flash-firmware` rewrites only the firmware area at `0xC00000` and reloads the FPGA—no Vivado rebuild needed.

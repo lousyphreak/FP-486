@@ -1,6 +1,4 @@
-module wb_ram_arbiter #(
-    parameter bit DDR3_ENABLED = 1'b1
-) (
+module wb_ram_arbiter (
     input  wire        clk, reset,
     input  wire        cpu_cyc, cpu_stb, cpu_we, cpu_lock, cpu_addr_stable,
     input  wire [27:2] cpu_addr,
@@ -39,7 +37,7 @@ module wb_ram_arbiter #(
     logic [3:0] dma_issue = '0;
     logic [2:0] dma_waiting = '0;
     logic [1:0] dma_reply = '0;
-    wire dma_in_ram = memory_address({dma_addr, 2'b00}, DDR3_ENABLED);
+    wire dma_in_ram = memory_address({dma_addr, 2'b00});
     wire [3:0] dma_words = dma_we ? {|dma_sel[15:12], |dma_sel[11:8], |dma_sel[7:4], |dma_sel[3:0]} : 4'hf;
     wire [1:0] dma_word = dma_issue[0] ? 2'd0 : dma_issue[1] ? 2'd1 : dma_issue[2] ? 2'd2 : 2'd3;
     wire dma_send = dma_busy && dma_issue != 0 && !ram_stall;

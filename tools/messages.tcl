@@ -65,4 +65,4 @@ foreach reg {p_u_reg[1][8] p_u_reg[2][8] p_v_reg[1][8] p_v_reg[2][8]} {
 }
 # The 486 pin multicycle paths reach every register, the cache data RAMs
 # included, so physical optimization leaves those RAMs' registers alone.
-set_msg_config -id {Physopt 32-558} -string {ram/generate_ram.cached.cache/} -new_severity INFO
+set_msg_config -id {Physopt 32-558} -string {ram/cache/} -new_severity INFO

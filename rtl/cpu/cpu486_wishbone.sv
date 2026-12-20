@@ -1,11 +1,6 @@
-module cpu486_wishbone #(
-    parameter bit REGISTER_CPU_INPUTS = 1'b0,
-    parameter bit FAST_KEN = 1'b1,
-    parameter bit KEN_EXTRA_CYCLE = 1'b1
-) (
+module cpu486_wishbone (
     input  wire         clk, reset, memory_reset,
-    input  wire         sample_address, sample_write, launch_reply, complete_reply,
-    input  wire         pin_update,
+    input  wire         sample_bus, launch_reply, complete_reply,
     input  wire         cpu_ads_n, cpu_mem, cpu_dc, cpu_write, cpu_blast_n, cpu_lock_n,
     input  wire         cpu_cache_n,
     input  wire         force_read_burst, memory_cacheable, memory_writeback, post_memory_write,
@@ -22,7 +17,7 @@ module cpu486_wishbone #(
     input  wire         irq,
     input  wire [7:0]   irq_vector,
     output wire         cpu_intr, inta_start, inta_first, inta_second,
-    output logic        cpu_data_oe = 1'b0,
+    output wire [31:0]  cpu_data_t,
     output logic [31:0] cpu_data_out,
     output wire         mem_cyc, mem_stb, mem_lock, mem_we, mem_addr_stable,
     output wire [31:2]  mem_addr,
@@ -73,12 +68,11 @@ module cpu486_wishbone #(
     logic hitm_n_sampled, invalidate;
 
     always_ff @(posedge clk)
-        if (sample_address) begin
+        if (sample_bus) begin
             hold_acknowledged <= cpu_hlda;
             hitm_n_sampled <= cpu_hitm_n;
         end
 
-    wire hitm_n = REGISTER_CPU_INPUTS ? cpu_hitm_n : hitm_n_sampled;
     assign cpu_hold = snoop_state != SNOOP_IDLE && snoop_state != SNOOP_WRITEBACK &&
                       snoop_state != SNOOP_RELEASE;
     assign cpu_addr_oe = snoop_state == SNOOP_ADDRESS || snoop_state == SNOOP_STROBE;
@@ -89,7 +83,7 @@ module cpu486_wishbone #(
     always_ff @(posedge clk) begin
         if (reset)
             snoop_state <= SNOOP_IDLE;
-        else if (pin_update)
+        else if (complete_reply)
             case (snoop_state)
                 SNOOP_IDLE: if (dma_snoop_req)
                     snoop_state <= SNOOP_HOLD;
@@ -104,7 +98,7 @@ module cpu486_wishbone #(
                 SNOOP_STROBE: snoop_state <= SNOOP_WAIT;
                 SNOOP_WAIT: snoop_state <= SNOOP_RESULT;
                 SNOOP_RESULT: snoop_state <= SNOOP_CHECK;
-                SNOOP_CHECK: snoop_state <= hitm_n ? SNOOP_DMA : SNOOP_WRITEBACK;
+                SNOOP_CHECK: snoop_state <= hitm_n_sampled ? SNOOP_DMA : SNOOP_WRITEBACK;
                 // Return the bus for the dirty-line burst. Request it back
                 // once ADS# has been sampled and retry the snoop after HLDA.
                 SNOOP_WRITEBACK: if (state != IDLE && wb_we && !wb_io && burst &&
@@ -118,21 +112,13 @@ module cpu486_wishbone #(
             endcase
     end
 
-    assign cycle_start = state == IDLE && sample_address && !cpu_ads_n && !cpu_hlda && !reset;
+    assign cycle_start = state == IDLE && sample_bus && !cpu_ads_n && !cpu_hlda && !reset;
     assign cycle_pending = state != IDLE && state != RELEASE_BUS;
     wire completing = state == CPU_COMPLETE || state == CPU_COMPLETE_WAIT_ACK || state == CPU_COMPLETE_REPLY;
     assign beat_done = completing && complete_reply;
     assign cycle_done = beat_done && last_beat;
     assign beat_burst = burst;
-    if (REGISTER_CPU_INPUTS) begin : phase_irq
-        logic intr = 1'b0;
-        always_ff @(posedge clk)
-            if (reset || pin_update)
-                intr <= !reset && irq;
-        assign cpu_intr = intr;
-    end else begin : direct_irq
-        assign cpu_intr = irq && !reset;
-    end
+    assign cpu_intr = irq && !reset;
     wire inta_cycle = wb_special && !wb_we;
     assign inta_first = beat_done && inta_cycle && wb_addr[2];
     assign inta_second = beat_done && inta_cycle && !wb_addr[2];
@@ -144,34 +130,28 @@ module cpu486_wishbone #(
     wire burst_write = cpu_mem && cpu_write && !cpu_cache_n;
     wire post_write = cpu_write && post_memory_write && cpu_lock_n && !lock_held;
     wire deny_cache_fill = unlocked_read && !cpu_cache_n && !memory_cacheable;
-    wire defer_reply_for_ken = FAST_KEN ? deny_cache_fill : KEN_EXTRA_CYCLE && cache_fill;
 
-    if (FAST_KEN) begin : fast_ken
-        // Allow fills by default. Defer ready for an uncached address until
-        // the CPU has sampled the registered denial.
-        logic inhibit_fill = 1'b0;
-        always_ff @(posedge clk)
-            if (pin_update)
-                inhibit_fill <= !reset && (cycle_pending || (REGISTER_CPU_INPUTS && cycle_start)) &&
-                                !cycle_done && deny_cache_fill;
-        assign cpu_ken_n = inhibit_fill;
-    end else begin : decoded_ken
-        assign cpu_ken_n = !allow_cache;
-    end
+    // Allow fills by default. Defer ready for an uncached address until
+    // the CPU has sampled the registered denial.
+    logic inhibit_fill = 1'b0;
+    always_ff @(posedge clk)
+        if (complete_reply)
+            inhibit_fill <= !reset && cycle_pending && !cycle_done && deny_cache_fill;
+    assign cpu_ken_n = inhibit_fill;
 
     wire special_cycle = !cpu_mem && !cpu_dc;
     assign inta_start = cycle_start && special_cycle && !cpu_write && cpu_addr[2];
-    wire capture_write = state == WRITE_DATA && sample_write;
+    wire capture_write = state == WRITE_DATA && sample_bus;
     // Begin the next read when BLAST# is sampled at the acceptance boundary.
     // Keep the previous CPU data and ready stable until complete_reply.
     // The pins carry a stable address on the sample edge unless a snoop can
     // float or drive the bus. A read that starts during a snoop goes
     // through ISSUE from the captured address instead.
-    wire pins_steady = REGISTER_CPU_INPUTS || snoop_state == SNOOP_IDLE;
+    wire pins_steady = snoop_state == SNOOP_IDLE;
     wire first_read = cycle_start && cpu_mem && !cpu_write && !lock_held && pins_steady;
     // Carry LOCK# alongside the request, outside the address and enable muxes.
     wire issue_lock = first_read ? !cpu_lock_n : request_locked;
-    wire next_read = state == WAIT_CPU_EDGE && sample_address && burst && cpu_blast_n && !wb_we;
+    wire next_read = state == WAIT_CPU_EDGE && sample_bus && burst && cpu_blast_n && !wb_we;
     wire retry_read = state == CPU_COMPLETE && beat_done && !last_beat && !wb_we;
     wire [1:0] next_word = first_word ^ (beat + 2'd1);
     wire request_io = !first_read && wb_io;
@@ -192,8 +172,8 @@ module cpu486_wishbone #(
     // mem_addr meets the RAMs' setup: always when it comes from registers,
     // and on the sample edge when it comes from steady pins. The cache may
     // read its RAMs whenever it is high.
-    wire addr_from_pins = !REGISTER_CPU_INPUTS && !posted_busy && state == IDLE && !lock_held;
-    assign mem_addr_stable = !addr_from_pins || (sample_address && pins_steady);
+    wire addr_from_pins = !posted_busy && state == IDLE && !lock_held;
+    assign mem_addr_stable = !addr_from_pins || (sample_bus && pins_steady);
     assign mem_addr = posted_busy ? posted_addr : (state == IDLE && !lock_held) ? cpu_addr :
                       state == WAIT_CPU_EDGE ? {wb_addr[31:4], next_word} : wb_addr;
     assign mem_sel = posted_busy ? posted_sel : first_read ? (cache_fill ? 4'hf : ~cpu_be_n) :
@@ -202,7 +182,7 @@ module cpu486_wishbone #(
     assign mem_wdata = posted_busy ? posted_data : request_wdata;
     assign {io_addr, io_sel, io_we, io_wdata} = {wb_addr[15:2], wb_sel, wb_we, request_wdata};
 
-    assign lock_released = lock_held && state == IDLE && sample_address && (cpu_lock_n || cpu_hlda);
+    assign lock_released = lock_held && state == IDLE && sample_bus && (cpu_lock_n || cpu_hlda);
     wire request_accepted = issue && !(request_io ? io_stall : mem_stall);
     wire ack = (request_io ? io_ack : mem_ack) && (waiting_ack || request_accepted);
     wire [31:0] read_response = request_io ? io_rdata : mem_rdata;
@@ -214,11 +194,13 @@ module cpu486_wishbone #(
     // A cache hit's ACK arrives late in the clock. Everything else in the
     // launch decision comes from registers, so keep those terms as separate
     // nets and let the slave ACK enter the last LUT.
-    wire reply_gate = reply_slot && !posted_busy && !wait_for_ken && !first_read && !next_read;
-    wire ack_expected = (waiting_ack || request_accepted) && (!completing || beat_done);
+    // Memory returns only after acceptance. I/O can answer on the
+    // issue edge. Keep memory address decode off the reply enables.
+    wire reply_gate = reply_slot && !posted_busy && !wait_for_ken && (!completing || beat_done);
     (* keep = "true" *) wire reply_held = reply_gate && reply_pending;
-    (* keep = "true" *) wire reply_on_mem_ack = reply_gate && !wb_io && ack_expected;
-    (* keep = "true" *) wire reply_on_io_ack = reply_gate && wb_io && ack_expected;
+    (* keep = "true" *) wire reply_on_mem_ack = reply_gate && !wb_io && waiting_ack;
+    (* keep = "true" *) wire reply_on_io_ack = reply_gate && wb_io &&
+        (waiting_ack || (state == ISSUE && !io_stall));
     wire reply_now = reply_held || (reply_on_mem_ack && mem_ack) || (reply_on_io_ack && io_ack);
     wire state_t read_progress = ack ? REPLY : request_accepted ? WAIT_ACK : ISSUE;
 
@@ -254,7 +236,7 @@ module cpu486_wishbone #(
             posted_valid <= 1'b0;
             posted_wait_ack <= 1'b0;
         end else begin
-            if (state == WAIT_POSTED_EDGE && sample_address) begin
+            if (state == WAIT_POSTED_EDGE && sample_bus) begin
                 posted_addr <= wb_addr;
                 posted_sel <= wb_sel;
                 posted_data <= cpu_data_in;
@@ -269,24 +251,30 @@ module cpu486_wishbone #(
         end
     end
 
+    // The data and tri-state registers in each OLOGIC share reset.
+    // Release the bus through D and CE so both reset pins stay inactive.
+    wire float_bus = reset || state == RELEASE_BUS;
+    for (genvar pin = 0; pin < 32; pin++) begin : data_enable
+        (* DONT_TOUCH = "TRUE" *) FDRE #(.INIT(1'b1)) tri_state (
+            .C(clk), .R(1'b0), .CE(float_bus || reply_now || post_reply_now),
+            .D(float_bus || wb_we || (inta_cycle && wb_addr[2])), .Q(cpu_data_t[pin])
+        );
+    end
+
     always_ff @(posedge clk) begin
         if (reset) begin
             state <= IDLE;
             cpu_rdy_n <= 1'b1;
             cpu_brdy_n <= 1'b1;
             cpu_wb_wt <= 1'b1;
-            cpu_data_oe <= 1'b0;
             lock_held <= 1'b0;
             wait_for_ken <= 1'b0;
         end else begin
-            if (sample_address) begin
+            if (sample_bus) begin
                 last_beat <= !burst || !cpu_blast_n;
                 wait_for_ken <= 1'b0;
             end
-            // With registered pins, release ready before accounting for
-            // the completed transfer on the following fabric edge.
-            if (REGISTER_CPU_INPUTS ? pin_update && (state == WAIT_CPU_EDGE || state == WAIT_POSTED_EDGE)
-                                    : beat_done) begin
+            if (beat_done) begin
                 cpu_rdy_n <= 1'b1;
                 cpu_brdy_n <= 1'b1;
             end
@@ -304,7 +292,7 @@ module cpu486_wishbone #(
 
             case (state)
                 IDLE: if (cycle_start) begin
-                    wait_for_ken <= defer_reply_for_ken;
+                    wait_for_ken <= deny_cache_fill;
                     wb_addr <= cpu_addr;
                     wb_sel <= cache_fill || burst_write ? 4'hf : ~cpu_be_n;
                     wb_io <= !cpu_mem;
@@ -340,7 +328,7 @@ module cpu486_wishbone #(
                     end
                 end
                 REPLY, POST_WRITE: begin end
-                WAIT_CPU_EDGE, WAIT_POSTED_EDGE: if (sample_address) begin
+                WAIT_CPU_EDGE, WAIT_POSTED_EDGE: if (sample_bus) begin
                     state <= CPU_COMPLETE;
                     if (next_read) begin
                         beat <= beat + 2'd1;
@@ -370,13 +358,11 @@ module cpu486_wishbone #(
                     end
                 end
                 RELEASE_BUS: begin
-                    cpu_data_oe <= 1'b0;
                     state <= IDLE;
                 end
             endcase
 
             if (reply_now || post_reply_now) begin
-                cpu_data_oe <= !wb_we && !(inta_cycle && wb_addr[2]);
                 cpu_rdy_n <= burst;
                 cpu_brdy_n <= !burst;
                 // The CPU samples the cache policy with the first ready of a fill.

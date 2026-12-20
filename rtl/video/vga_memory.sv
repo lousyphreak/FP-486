@@ -149,12 +149,12 @@ module vga_memory #(parameter bit COMBINE_WRITES = 1'b0) (
     wire start_drain = (state == IDLE || state == PREPARE) && drain_ready && !enqueue;
     if (COMBINE_WRITES) begin : combined
         ddr_write_buffer buffer (
-            .clk, .reset, .store(enqueue), .addr(access_addr), .prefetch_addr(24'b0),
+            .clk, .reset, .store(enqueue), .addr(access_addr),
             .sel(write_mask), .wdata(write_data),
             .force_drain(flush_writes || (state == PREPARE && (!request_write || request_lock))),
             .drain_start(start_drain), .drain_done(draining && vram_ack),
             .ready(buffer_ready), .next_ready(), .pending(writes_pending), .submitted(draining),
-            .next_addr(24'b0), .next_dependency(), .prefetch_pending(), .drain_ready,
+            .next_addr(24'b0), .next_dependency(), .drain_ready,
             .drain_addr, .drain_sel, .drain_data
         );
     end else begin : unbuffered

@@ -2,17 +2,6 @@ VIVADO ?= vivado
 JOBS ?= $(shell nproc)
 PICO_LINK_FABRIC_MHZ ?= 200
 PICO_LINK_DIR := build/pico-link-bringup$(if $(filter-out 200,$(PICO_LINK_FABRIC_MHZ)),-$(PICO_LINK_FABRIC_MHZ))
-UBERDDR3_DIR ?= UberDDR3
-WB_MHZ ?= 100
-ifeq ($(WB_MHZ),120)
-CPU_DIV ?= 3
-ALLOW_OVERCLOCK ?= $(if $(filter 3,$(CPU_DIV)),1,0)
-RAM_CACHE ?= combine
-else
-CPU_DIV ?= $(if $(filter 100,$(WB_MHZ)),3,6)
-RAM_CACHE ?= assoc
-endif
-ALLOW_OVERCLOCK ?= 0
 # The display: the S3 ViRGE/DX (virge, rtl/video/virge), or the board's VGA
 # with its VESA extension (vga). Each has its own bitstream directory and
 # firmware image (the VGA's with a -vga suffix), whose video BIOS must match.
@@ -28,7 +17,7 @@ OMITTED := $(if $(filter 0,$(SC55)),-no-sc55)$(if $(filter 0,$(MT32)),-no-mt32)
 ifeq ($(VIDEO)-$(VIRGE_3D),virge-0)
 OMITTED := $(OMITTED)-no-3d
 endif
-BITSTREAM := build/wb-$(WB_MHZ)-div-$(CPU_DIV)$(if $(filter 1,$(ALLOW_OVERCLOCK)),-oc)-cache-$(RAM_CACHE)$(if $(filter vga,$(VIDEO)),-vga)$(OMITTED)/qmtech_486.bit
+BITSTREAM := build/qmtech_486$(if $(filter vga,$(VIDEO)),-vga)$(OMITTED)/qmtech_486.bit
 OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
 RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
@@ -56,7 +45,7 @@ VIRGE_RTL := $(addprefix rtl/video/virge/,virge_pkg.sv virge_cdc.sv virge_fifo.s
 	$(if $(filter 1,$(VIRGE_3D)),virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d_tex.sv virge_s3d.sv) \
 	virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv)
 RTL += $(VIRGE_RTL)
-DDR3_RTL := $(addprefix $(UBERDDR3_DIR)/rtl/,ddr3_top.v ddr3_controller.v ddr3_phy.v)
+DDR3_RTL := $(addprefix UberDDR3/rtl/,ddr3_top.v ddr3_controller.v ddr3_phy.v)
 SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
 # The firmware area of the configuration flash: the pieces flash_loader.sv
@@ -81,6 +70,7 @@ help:
 		'                   Set SC55=0, MT32=0 or VIRGE_3D=0 to omit individual cores' \
 		'  pico            Build Raspberry Pi Pico 2 W firmware (build/pico/fp486.uf2)' \
 		'  dos             Build FP486.EXE DOS utility (Open Watcom)' \
+		'  rambench        Build RAMBENCH.EXE memory benchmark (Open Watcom + NASM)' \
 		'  os2             Build FP486PM.EXE + FP486PM.IMG OS/2 Warp utility (Open Watcom)' \
 		'  win             Build FP486W.EXE + FP486W.IMG Windows 95/98 utility (Open Watcom)' \
 		'  program         Load bitstream into FPGA SRAM via openFPGALoader' \
@@ -104,6 +94,15 @@ bitstream: $(BITSTREAM)
 # DOS tools, built with Open Watcom (WATCOM, default /opt/watcom).
 WATCOM ?= /opt/watcom
 dos: build/dos/FP486.EXE
+
+.PHONY: rambench
+rambench: build/dos/RAMBENCH.EXE
+
+build/dos/RAMBENCH.EXE: firmware/dos/rambench.c firmware/dos/ramloops.asm
+	mkdir -p $(@D)
+	nasm -f obj -o $(@D)/ramloops.obj firmware/dos/ramloops.asm
+	WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binw:$$PATH \
+	    wcl386 -q -bt=dos -l=dos32a -4r -ox -za99 -wx -we -fo="$(@D)/*.obj" -fe=$@ $< $(@D)/ramloops.obj
 
 # SeaBIOS and the board tools read the SD card's FAT32 volume with ChaN's FatFs R0.15a
 # (BSD-1-clause style), fetched and checked; its configuration is ours.
@@ -579,7 +578,7 @@ $(FDC_REF_DIR)/fdc_qemu.o: rtl/io/sim/fdc_qemu.c rtl/io/sim/fdc_qemu_stub.h rtl/
 	    -I$(FDC_REF_DIR)/src/hw/block -Irtl/io/sim $<
 
 # A 64-line cache forces evictions. 16,384 lines in two ways matches the board.
-CACHE_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/sim/xpm_memory_sdpram.sv rtl/memory/ddr_write_buffer.sv \
+CACHE_TB_RTL := rtl/memory/sim/xpm_memory_sdpram.sv rtl/memory/ddr_write_buffer.sv \
 	rtl/memory/ram_cache.sv rtl/memory/sim/ram_cache_tb.sv
 CACHE_TB_LINES := 64 16384
 
@@ -698,7 +697,7 @@ build/loader-tb/Vflash_loader_tb: $(LOADER_TB_RTL) rtl/memory/sim/flash_loader_t
 
 build/cache-tb-%/Vram_cache_tb: $(CACHE_TB_RTL) rtl/memory/sim/ram_cache_tb.cpp
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j $(JOBS) --top-module ram_cache_tb -GLINES=$* -GWAYS=2 --Mdir $(@D) \
+	+verilator --cc --exe --build -j $(JOBS) --top-module ram_cache_tb -GLINES=$* --Mdir $(@D) \
 	    $(CACHE_TB_RTL) $(abspath rtl/memory/sim/ram_cache_tb.cpp)
 
 $(SEABIOS_OUT)/.config: firmware/seabios.config $(SEABIOS)/src/Kconfig $(SEABIOS)/vgasrc/Kconfig
@@ -758,8 +757,11 @@ ROUTED := $(dir $(BITSTREAM))routed.dcp
 $(BITSTREAM): $(ROUTED) tools/bitstream.tcl
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/bitstream.tcl
 
-$(ROUTED): $(RTL) $(DDR3_RTL) constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/messages.tcl tools/clock_config.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
-	mkdir -p "$(@D)"
+$(ROUTED): $(RTL) $(DDR3_RTL) rtl/memory/uberddr3-100.patch constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/messages.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
+	mkdir -p "$(@D)/ddr3"
 	cp rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem "$(@D)/"
-	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs "$(WB_MHZ)" "$(CPU_DIV)" "$(ALLOW_OVERCLOCK)" "$(abspath $(UBERDDR3_DIR))" \
-	    "$(RAM_CACHE)" "$(VIDEO)" "$(SC55)" "$(MT32)" "$(VIRGE_3D)" $(foreach file,$(RTL),"$(abspath $(file))")
+	cp $(DDR3_RTL) "$(@D)/ddr3/"
+	patch -d "$(@D)/ddr3" -p1 --batch --fuzz=0 < rtl/memory/uberddr3-100.patch
+	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs \
+	    "$(VIDEO)" "$(SC55)" "$(MT32)" "$(VIRGE_3D)" $(foreach file,$(RTL),"$(abspath $(file))") \
+	    $(addprefix ddr3/,$(notdir $(DDR3_RTL)))
