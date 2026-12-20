@@ -484,7 +484,7 @@ module qmtech_486 #(
             .audio_clk, .audio_samples,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr, .io_sel, .io_wdata,
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
-            .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_addr, .mem_sel, .mem_wdata,
+            .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_lock, .mem_addr, .mem_sel, .mem_wdata,
             .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
             .cfg_req(video_cfg_req), .cfg_we(video_cfg_we), .cfg_reg(video_cfg_reg), .cfg_sel(video_cfg_sel),
             .cfg_wdata(video_cfg_wdata), .cfg_ack(video_cfg_ack), .cfg_rdata(video_cfg_rdata), .irq(video_irq),

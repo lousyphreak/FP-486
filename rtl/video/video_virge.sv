@@ -9,8 +9,8 @@
 //     registers place them, wherever software moves BAR0; anything it does
 //     not claim reads all ones and drops writes, as an unmapped address;
 //   - configuration: PCI 00:02.0, forwarded by pci_config.
-// Writes are acknowledged once the core has taken them (posted, as on PCI);
-// reads when the core answers.
+// Unlocked memory writes are posted on capture. Other writes wait for the
+// core to take them, and reads wait for its response.
 //
 // The core's 4 MiB of video memory sit in DDR3 at VRAM_BASE, the board's
 // device memory. Its video BIOS ROM is not connected: the BIOS is loaded
@@ -37,7 +37,7 @@ module video_virge #(
     output logic io_ack,
     output wire io_stall,
     output wire [31:0] io_rdata,
-    input  wire mem_cyc, mem_stb, mem_we,
+    input  wire mem_cyc, mem_stb, mem_we, mem_lock,
     input  wire [31:2] mem_addr,
     input  wire [3:0] mem_sel,
     input  wire [31:0] mem_wdata,
@@ -73,7 +73,7 @@ module video_virge #(
 
     // ============================================================ host port
     typedef enum logic [1:0] {IDLE, ISSUE, READ, ACK} state_t;
-    typedef enum logic [1:0] {FROM_IO, FROM_MEMORY, FROM_CONFIG} source_t;
+    typedef enum logic [1:0] {FROM_IO, FROM_MEMORY, FROM_CONFIG, POSTED_WRITE} source_t;
     state_t state;
     source_t source;
     space_t space;
@@ -89,6 +89,7 @@ module video_virge #(
     wire take_config = cfg_req;
     wire take_io = !take_config && io_cyc && io_stb;
     wire take_memory = !take_config && !take_io && mem_cyc && mem_stb;
+    wire post_write = take_memory && mem_we && !mem_lock;
     assign io_stall = state != IDLE || take_config;
     assign mem_stall = state != IDLE || take_config || take_io;
     assign io_rdata = rdata;
@@ -113,7 +114,10 @@ module video_virge #(
                     space <= SPACE_IO;
                     {we, addr, sel, wdata} <= {io_we, 16'h0, io_addr, io_sel, io_wdata};
                 end else begin
-                    source <= FROM_MEMORY;
+                    // ISSUE holds the captured request and stalls later video
+                    // accesses while the bridge is free to start a RAM read.
+                    source <= post_write ? POSTED_WRITE : FROM_MEMORY;
+                    mem_ack <= post_write;
                     space <= SPACE_MEMORY;
                     {we, addr, sel, wdata} <= {mem_we, mem_addr, mem_sel, mem_wdata};
                 end
@@ -124,7 +128,7 @@ module video_virge #(
                 end else if (take_config || take_io || take_memory)
                     state <= ISSUE;
             end
-            ISSUE: if (host_ready) state <= we ? ACK : READ;
+            ISSUE: if (host_ready) state <= source == POSTED_WRITE ? IDLE : we ? ACK : READ;
             READ: if (host_rvalid) begin
                 rdata <= host_rdata;
                 state <= ACK;
