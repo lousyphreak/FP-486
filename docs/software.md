@@ -41,6 +41,21 @@ Setup uses the [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8
 
 All mounted disk images must be contiguous on the FAT32 volume. To add a data disk to a card using the default master, set `HDD2=DATA.IMG`. Use a separate image for each disk. If both paths point to the same image, SeaBIOS leaves the slave empty. Both hard disk selections take effect at restart. The boot order groups them under **Hard Disk**. Press **Esc** at POST to select a specific disk for one boot.
 
+## FreeDOS upper memory
+
+Let UMBM read the free range from [SeaBIOS](architecture.md#memory-map-and-flash-loader).
+Use these lines in `FDCONFIG.SYS` before the other high drivers.
+
+```ini
+DOS=HIGH,UMB
+DEVICE=C:\FREEDOS\BIN\UMBM.EXE
+DEVICEHIGH=C:\FREEDOS\BIN\HIMEMX.EXE /METHOD:ALWAYSON
+```
+
+Remove any `/I` range from UMBM. It overrides discovery and can give DOS
+writable memory that belongs to the BIOS. After reboot, `MEM /D` shows
+the upper memory blocks and the drivers loaded there.
+
 ## `FP486.EXE` (DOS Control Utility)
 
 `FP486.EXE` ([`firmware/dos/fp486/`](../firmware/dos/fp486/), built by `make dos` with Open Watcom) is a 32-bit DOS/32A utility that talks directly to the board's ports and manages the SD card's FAT32 volume via ChaN's FatFs (DOS itself sees only the mounted drives).

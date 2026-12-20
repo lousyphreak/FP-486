@@ -535,6 +535,22 @@ malloc_prepboot(void)
 
     u32 base = rom_get_max();
     memset((void*)RomEnd, 0, base-RomEnd);
+    if (CONFIG_QMTECH_486) {
+        // FreeDOS UMBM looks for the UMBPCI table at 4 KiB boundaries
+        // from C8000h. DOS can reuse the table once UMBM copies it.
+        u32 start = ALIGN(RomEnd < 0xc8000 ? 0xc8000 : RomEnd, PAGE_SIZE);
+        if (start < base) {
+            struct umb_table {
+                char signature[8];
+                u16 segment, paragraphs, terminator;
+            } *table = (void*)start;
+            *table = (struct umb_table) {
+                .signature = "$UMBTbl!",
+                .segment = start >> 4,
+                .paragraphs = (base - start) >> 4,
+            };
+        }
+    }
     if (CONFIG_MALLOC_UPPERMEMORY) {
         // Place an optionrom signature around used low mem area.
         struct rom_header *dummyrom = (void*)base;

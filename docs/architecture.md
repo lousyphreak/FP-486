@@ -22,6 +22,8 @@ The 128 KiB system ROM ends at 1 MiB. SeaBIOS relocates its initialization code,
 
 The firmware area holds pieces sequentially, each with a 12-byte header (magic `FPRM`, little-endian RAM address, and length) followed by its data; the first piece without the magic (as on erased flash) ends the load. The loader reads with single-bit Fast Read at a quarter of the Wishbone clock via `STARTUPE2` and pauses the clock while a RAM write is outstanding. A BIOS written to flash takes effect on the next full reset (`make flash-firmware VIRGE_BIOS=<image>` swaps the video BIOS without re-running Vivado). The 486 and RAM cache then treat both ranges as ordinary write-back memory so SeaBIOS can update its variables there, and ISA DMA reaches them like other RAM. The reset vector alias at `FFFF0000` maps to `F0000` (uncached by the 486). A soft reset (`SRESET`) from the Pico does not reload flash.
 
+At the end of POST, [SeaBIOS](../firmware/seabios/src/malloc.c) marks the occupied upper memory with an option ROM header. It also publishes the free span in a UMBPCI-compatible `$UMBTbl!` table for [FreeDOS UMBM](software.md#freedos-upper-memory). UMBM scans 4 KiB boundaries starting at `C8000h`. The table occupies the first such boundary after the video ROM and reports a segment and length in paragraphs up to the reserved header. UMBM copies the entry before DOS reuses the table's storage.
+
 ## ISA DMA and Cache Snooping
 
 Both AT 8237A DMA controllers are implemented ([`rtl/io/isa_dma.sv`](../rtl/io/isa_dma.sv)): channels 0–3 at `00h–0Fh`, channels 4–7 at `C0h–DEh`, and page registers at `81h–8Fh`. Channel 4 cascades, and channels 5–7 move 16-bit words within 128 KiB pages.
