@@ -45,6 +45,7 @@ module virge #(
     output logic host_rvalid,
     output logic [31:0] host_rdata,
     output wire host_hit,
+    output wire [7:0] crtc_start_high,
     // Video BIOS ROM, 32 KiB, one clock read latency.
     output logic rom_read,
     output logic [14:2] rom_addr,
@@ -334,6 +335,7 @@ module virge #(
     wire [7:0] dac_index;
     wire [17:0] dac_color;
     vga_state_t vga_state;
+    assign crtc_start_high = vga_state.crtc[12];
     wire vsync_event, vga_irq, double_clock, hdmi_vblank;
     logic vblank_pixel;
     always_ff @(posedge pixel_clk) vblank_pixel <= cy >= 10'd720;

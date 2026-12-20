@@ -6,6 +6,7 @@ module vga_registers #(parameter int WB_HZ = 100_000_000) (
     input  wire [3:0] sel,
     input  wire [31:0] wdata,
     output logic ack,
+    output wire [7:0] crtc_start_high,
     output logic [31:0] rdata,
     output vga_types::aperture_config_t aperture,
     output vga_types::display_config_t display,
@@ -14,6 +15,7 @@ module vga_registers #(parameter int WB_HZ = 100_000_000) (
 );
     import vga_types::*;
     logic [7:0] sequencer [5], graphics [9], crtc [25], attr [21];
+    assign crtc_start_high = crtc[12];
     logic [2:0] seq_index;
     logic [3:0] gfx_index;
     logic [4:0] crtc_index, attr_index;

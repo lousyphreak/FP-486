@@ -27,6 +27,7 @@ module video_virge #(
 ) (
     input  wire clk, clock_ready, ref_clk, cpu_reset,
     output wire pixel_clk, pixel_reset, opl_clk,
+    output wire [7:0] crtc_start_high,
     // The 48 kHz mix from hdmi_audio, on pixel_clk, for the HDMI audio packets.
     input  wire audio_clk,
     input  wire [15:0] audio_samples [1:0],
@@ -152,7 +153,7 @@ module video_virge #(
         .rom_read(), .rom_addr(), .rom_data(32'hffff_ffff),
         .mem_cyc(ddr_cyc), .mem_stb(ddr_stb), .mem_we(ddr_we), .mem_addr(line), .mem_sel(ddr_sel),
         .mem_wdata(ddr_wdata), .mem_stall(ddr_stall), .mem_ack(ddr_ack), .mem_rdata(ddr_rdata),
-        .irq, .config_out(),
+        .crtc_start_high, .irq, .config_out(),
         .pixel_clk, .pixel_reset, .cx, .cy, .rgb, .underrun, .emulate_refresh
     );
 endmodule

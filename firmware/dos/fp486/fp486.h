@@ -77,6 +77,7 @@ int cmd_cfg(int argc, char **argv);
 int sb_configure(unsigned config);
 int cmd_sb(int argc, char **argv);
 int cmd_synth(int argc, char **argv);
+int cmd_pace(int argc, char **argv);
 int cmd_video(int argc, char **argv);
 int cmd_info(int argc, char **argv);
 int cmd_wlan(int argc, char **argv);

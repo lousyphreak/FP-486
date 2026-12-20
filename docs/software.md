@@ -77,9 +77,16 @@ CLI commands (`FP486 /?`):
 - `SEND path [name]` — copy a guest file to a PC running `tools/sdput.py --receive DIR`. The optional name is a filename in that directory. Both `FETCH` and `SEND` accept `/NET` or `/USB` to force a transport.
 - `CFG [KEY=value ...]` — inspect or update `FP486.CFG`.
 - `VIDEO [/60|/70]` — switch vertical retrace pacing between HDMI 60 Hz and native mode rate (e.g. 70 Hz VGA).
+- `PACE [fps [bytes [gap_us [flip]]]]` — show or set the DOS game redraw rate. Use `/OFF` to disable pacing, `/CAPTURE` to record VGA writes and `/ANALYZE` to inspect them.
 - `SB [/T:3|4|6] [/I:2|5|7|10] [/D:0|1|3] [/H:5|6|7|dma8]` — configure Sound Blaster type (2.0 / Pro 2 / 16) and IRQ/DMA resources, or print the matching `BLASTER` variable.
 - `SYNTH image.pak [/L:0-7] [/NV]` — load and start a packed Roland synth image (prefix `SD:` to load straight from the SD card); `/STATUS` and `/STOP` query or halt the synth.
 - `WLAN [/SCAN | [ssid [key]] [/G|/N] [/NS] | /OFF]` — inspect Wi-Fi link, scan networks, join (saving to `FP486.CFG` unless `/NS`), or disconnect. `FP486 WLAN /G` selects 802.11b/g and `FP486 WLAN /N` allows 802.11b/g/n using the saved network and key.
+
+### Pacing DOS games
+
+Run `FP486 PACE 20` before launching a speed-sensitive game. This targets 20 large redraws per second, with an 8 KiB write threshold, a 4,096 µs idle gap and rearming on VGA page changes. The setting lasts until you change it, run `FP486 PACE /OFF` or reset the 486. HDMI and the emulated retrace setting stay unchanged.
+
+To tune a game, run `FP486 PACE /OFF`, then `FP486 PACE /CAPTURE`. Play a representative scene for a few seconds and press **Ctrl+Alt+F12** to freeze the recording. The game still receives the keys. Exit to DOS and run `FP486 PACE /ANALYZE`. The table estimates redraw rates for different write thresholds and idle gaps. Supply the intended frame rate yourself. See [game timing](game-timing.md) for the controls, hardware and measured examples.
 
 ## `FP486W.EXE` (Windows 95 / 98 Control App)
 

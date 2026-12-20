@@ -5,6 +5,7 @@ module vga_display #(
 ) (
     input  wire clk, clock_ready, ref_clk, cpu_reset,
     output wire pixel_clk, pixel_reset, opl_clk,
+    output wire [7:0] crtc_start_high,
     // The 48 kHz mix from hdmi_audio, on pixel_clk, for the HDMI audio packets.
     input  wire audio_clk,
     input  wire [15:0] audio_samples [1:0],
@@ -83,7 +84,7 @@ module vga_display #(
         .clk, .reset(cpu_reset), .pixel_clk, .legacy_refresh(legacy_refresh && vesa.format == VESA_OFF), .hdmi_vblank,
         .cyc(io_cyc && !io_timing_port && !io_vesa_port), .stb(register_stb), .we(io_we), .addr(io_addr), .sel(io_sel),
         .wdata(io_wdata), .ack(registers_ack), .rdata(registers_rdata),
-        .aperture, .display, .pixel_index, .pixel_color
+        .crtc_start_high, .aperture, .display, .pixel_index, .pixel_color
     );
 
     wire vram_cyc, vram_stb, vram_we, vram_ack;

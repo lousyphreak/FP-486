@@ -31,7 +31,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
 	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv storage/ide_busmaster.sv \
-	storage/cdrom_drive.sv storage/cd_audio.sv debug/ram_counters.sv)
+	storage/cdrom_drive.sv storage/cd_audio.sv debug/ram_counters.sv debug/vga_capture.sv video/vga_pacer.sv)
 SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
 RTL += $(if $(filter 1,$(SC55)),$(SC55_RTL))
 MT32_RTL := $(addprefix rtl/audio/mt32/,mt32.sv mcs96.sv mcs96_cpu.sv mcs96_io.sv la32_sound.sv la32.sv \
@@ -111,7 +111,7 @@ build/dos/RAMBENCH.EXE: firmware/dos/rambench.c firmware/dos/ramloops.asm
 FATFS_URL := http://elm-chan.org/fsw/ff/arc/ff15a.zip
 FATFS_SHA256 := 74737b1cafa1a67a3f722dd0d1a44767c5b54d37b6300ad3825a904cbe88fc3c
 FATFS_DIR := build/fatfs
-FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c video.c card.c cfg.c wlan.c fetch.c netlink.c usblink.c ui.c setup.c dosdir.c)
+FP486_SRC := $(addprefix firmware/dos/fp486/,fp486.c disks.c sound.c video.c pace.c card.c cfg.c wlan.c fetch.c netlink.c usblink.c ui.c setup.c dosdir.c)
 FP486_HDR := $(wildcard firmware/dos/fp486/*.h) firmware/seabios/src/hw/qmtech_cue.h firmware/seabios/src/hw/fp486_ports.h
 
 $(FATFS_DIR)/fetched:

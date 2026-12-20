@@ -315,13 +315,14 @@ module qmtech_486 #(
     wire card_active, fdc_read_only;
     wire [7:0] fdc_dor;
     wire vga_io_cyc, vga_io_ack, vga_io_stall, vga_underrun, vga_frame_visible, vga_timing_port, vesa_port;
-    wire [31:0] vga_io_rdata;
+    wire [31:0] vga_io_rdata, pace_rdata;
+    wire pace_cyc;
     wb_io_decode #(.VIRGE(VIRGE)) io_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb),
         .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel), .bmiba, .bm_io_enable,
         .nic_base, .nic_io_enable, .nic_cyc, .nic_ack, .nic_rdata,
         .com_cyc, .com_baud_port, .pic_cyc, .pic_elcr_port, .pit_cyc, .pit_system_port, .rtc_cyc,
-        .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc,
+        .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc, .pace_cyc, .pace_rdata,
         .com_ack, .pic_ack, .pit_ack, .rtc_ack, .kbd_ack, .sd_ack, .perf_ack,
         .com_rdata, .pic_rdata, .pit_rdata, .rtc_rdata, .kbd_rdata, .sd_rdata, .perf_rdata,
         .vga_cyc(vga_io_cyc), .vga_ack(vga_io_ack), .vga_rdata(vga_io_rdata),
@@ -478,14 +479,29 @@ module qmtech_486 #(
         .cd_request, .cd_valid, .cd_pcm, .audio_clk, .samples(audio_samples)
     );
 
+    // Stop only new writes to the legacy aperture. The video device
+    // continues completing earlier requests, including posted writes.
+    wire [7:0] crtc_start_high;
+    wire pace_hold, device_stall, capture_key;
+    wire aperture_write = mem_we && vga_address(mem_addr);
+    wire pace_wait = aperture_write && pace_hold;
+    wire device_stb = mem_stb && !pace_wait;
+    assign vga_mem_stall = device_stall || pace_wait;
+    vga_pacer pacer (
+        .clk(wb_clk), .reset(cpu_reset), .io_we(pace_cyc && io_stb && io_we),
+        .addr(io_addr[3:2]), .wdata(io_wdata[28:0]), .rdata(pace_rdata), .capture_key,
+        .accepted(vga_mem_cyc && mem_stb && aperture_write && !vga_mem_stall),
+        .sel(mem_sel), .crtc_start_high, .hold(pace_hold)
+    );
+
     if (VIRGE) begin : virge
         video_virge #(.WB_HZ(WB_HZ), .HDMI_INVERT(HDMI_INVERT), .VRAM_BASE(VESA_VRAM_BASE[27:22])) device (
             .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
             .audio_clk, .audio_samples,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr, .io_sel, .io_wdata,
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
-            .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_lock, .mem_addr, .mem_sel, .mem_wdata,
-            .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
+            .crtc_start_high, .mem_cyc(vga_mem_cyc), .mem_stb(device_stb), .mem_we, .mem_lock, .mem_addr, .mem_sel, .mem_wdata,
+            .mem_stall(device_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
             .cfg_req(video_cfg_req), .cfg_we(video_cfg_we), .cfg_reg(video_cfg_reg), .cfg_sel(video_cfg_sel),
             .cfg_wdata(video_cfg_wdata), .cfg_ack(video_cfg_ack), .cfg_rdata(video_cfg_rdata), .irq(video_irq),
             .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
@@ -502,9 +518,9 @@ module qmtech_486 #(
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
             .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
-            .mem_cyc(vga_mem_cyc), .mem_stb, .mem_we, .mem_lock, .mem_linear(vesa_linear_address(mem_addr)),
+            .crtc_start_high, .mem_cyc(vga_mem_cyc), .mem_stb(device_stb), .mem_we, .mem_lock, .mem_linear(vesa_linear_address(mem_addr)),
             .mem_addr(mem_addr[22:2]), .mem_sel, .mem_wdata,
-            .mem_stall(vga_mem_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
+            .mem_stall(device_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
             .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
             .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
             .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun), .frame_visible(vga_frame_visible),
@@ -700,7 +716,7 @@ module qmtech_486 #(
         .in_valid(link_rx_valid[0]), .in_data(link_rx_data[0]), .in_ready(link_rx_ready[0]),
         .out_valid(ps2_rx_valid[0]), .out_data(ps2_rx_data[0]), .out_ready(ps2_rx_ready[0]),
         .tx_done(ps2_tx_done[0]), .tx_failed(ps2_tx_failed[0]), .tx_data(ps2_tx_data),
-        .volume_up, .volume_down, .mute(board_mute)
+        .volume_up, .volume_down, .mute(board_mute), .capture_key
     );
     assign ps2_rx_valid[1] = link_rx_valid[1];
     assign ps2_rx_data[1] = link_rx_data[1];

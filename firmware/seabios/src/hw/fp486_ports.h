@@ -19,6 +19,8 @@ enum {
     WLAN_DATA = 0x55d, WLAN_CONTROL = 0x55e,
     /* CD-ROM drive configuration (rtl/storage/cdrom_drive.sv) */
     CD_CONFIG = 0x560, CD_DATA = 0x564,
+    /* VGA redraw pacing and capture (rtl/video/vga_pacer.sv) */
+    PACE_CONFIG = 0x570, PACE_CAPTURE = 0x574, PACE_DATA = 0x578,
     /* Keyboard controller, for a reboot */
     KBC_COMMAND = 0x64
 };

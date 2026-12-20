@@ -9,7 +9,7 @@ work=$2
 rm -rf "$work" && mkdir -p "$work"
 work=$(cd "$work" && pwd)
 cc -std=c99 -D_DEFAULT_SOURCE -DFP486_HOST -O1 -g -Wall -Wno-format-truncation -I"$src" -I"$fatfs" \
-    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/video.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c "$src"/fetch.c "$src"/netlink.c "$src"/usblink.c "$src"/ui.c "$src"/setup.c "$src"/dosdir.c \
+    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/video.c "$src"/pace.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c "$src"/fetch.c "$src"/netlink.c "$src"/usblink.c "$src"/ui.c "$src"/setup.c "$src"/dosdir.c \
     "$here"/host.c "$fatfs"/ff.c "$fatfs"/ffunicode.c
 
 export FP486_CARD=$work/card.img FP486_STATE=$work/state FP486_CD_LOG=$work/cd.log MTOOLS_SKIP_CHECK=1

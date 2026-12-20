@@ -39,6 +39,8 @@ Software sees an Intel i440FX host bridge (`00:00.0`), PIIX3 ISA bridge (`00:01.
 
 ## Video
 
+Both display cores share the optional [DOS game pacer and recorder](game-timing.md) on the CPU write path to `A0000h–BFFFFh`. Ports `570h`, `574h` and `578h` control pacing and read back VGA activity. Ctrl+Alt+F12 freezes a recording in hardware.
+
 ### S3 ViRGE/DX (`VIDEO=virge`, default)
 
 The default build instantiates an S3 ViRGE/DX (86C375) PCI 2D/3D accelerator at `00:02.0` ([`rtl/video/virge/README.md`](../rtl/video/virge/README.md)). SeaBIOS maps BAR0 (the 64 MiB LFB + MMIO window) at `E0000000`, routes `INTA#` to IRQ 10 through PIIX3 `PIRQB` (with a `$PIR` table), and runs the S3 option ROM at `C0000`. All VGA ports, `A0000–BFFFF`, and memory accesses outside RAM route to the core, which decodes its own BARs; the ROM BAR stays empty because the video BIOS comes from flash. The 4 MiB of VRAM occupies DDR3 `F800000–FBFFFFF`, scaled to 1280×720 HDMI. IRQ 10 is also a Sound Blaster option (`FP486 SB /I:10`); do not assign both to IRQ 10.

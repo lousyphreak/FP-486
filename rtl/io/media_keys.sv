@@ -30,7 +30,7 @@ module media_keys (
     input  wire        tx_done, tx_failed,
     input  wire [7:0]  tx_data,
     output logic       volume_up, volume_down,
-    output logic       mute
+    output logic       mute, capture_key
 );
     localparam logic [7:0] VOLUME_UP = 8'h32, VOLUME_DOWN = 8'h21, MUTE = 8'h23;
 
@@ -47,6 +47,24 @@ module media_keys (
 
     wire accept = in_valid && in_ready;
     wire media = in_data == VOLUME_UP || in_data == VOLUME_DOWN || in_data == MUTE;
+
+    // Observe Ctrl+Alt+F12 in set 2 without consuming the game's keystrokes.
+    // The E0-prefixed right modifiers use the same codes as the left ones.
+    logic ctrl_down, alt_down, key_break;
+    always_ff @(posedge clk) begin
+        capture_key <= 1'b0;
+        if (reset || kbd_reset || !set2)
+            {ctrl_down, alt_down, key_break} <= '0;
+        else if (accept) begin
+            key_break <= in_data == 8'hf0;
+            case (in_data)
+                8'h14: ctrl_down <= !key_break;
+                8'h11: alt_down <= !key_break;
+                8'h07: capture_key <= ctrl_down && alt_down && !key_break;
+                default: ;
+            endcase
+        end
+    end
 
     always_ff @(posedge clk) begin
         volume_up <= 1'b0;
