@@ -760,6 +760,17 @@ static int page_key(const MSG *m)
     return 1;
 }
 
+/* A page that hides keeps the focus. From a hidden control, Windows 95 looks
+   for the control of an Alt+letter forever, and every program stands still. */
+static void find_focus(MSG *m)
+{
+    if ((m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN) && IsChild(main_window, m->hwnd) &&
+        !IsWindowVisible(m->hwnd)) {
+        SetFocus(tabs);
+        m->hwnd = tabs;
+    }
+}
+
 int PASCAL WinMain(HINSTANCE self, HINSTANCE before, LPSTR line, int show)
 {
     WNDCLASS c;
@@ -815,6 +826,7 @@ int PASCAL WinMain(HINSTANCE self, HINSTANCE before, LPSTR line, int show)
             load_synth(image);
     }
     while (GetMessage(&m, NULL, 0, 0) > 0) {
+        find_focus(&m);
         if (page_key(&m) || (progress && IsDialogMessage(progress, &m)) || IsDialogMessage(main_window, &m))
             continue;
         TranslateMessage(&m);
