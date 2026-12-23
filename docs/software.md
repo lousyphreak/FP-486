@@ -29,7 +29,7 @@ Setup uses the [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8
 | `BOOT=` | First boot device: `HDD` (default), `FDD`, or `CD` |
 | `BOOT2=` | Second boot device. Remaining devices follow HDD, FDD, CD order with duplicates skipped. |
 | `NUMLOCK=` | `Off` (default) or `On` |
-| `VIDEO=` | `60` (default) or `70` for native VGA retrace in faster modes. HDMI stays at 60 Hz. |
+| `VIDEO=` | `60` (default) or `70` for native VGA retrace in faster modes. HDMI keeps its own rate. |
 | `SB_TYPE=` | `3` (SB 2.0), `4` (SB Pro 2) or `6` (SB16). Guest tools update the configured SB fields when changing resources. Omitted fields retain their current hardware settings. |
 | `SB_IRQ=` / `SB_DMA=` / `SB_HDMA=` | IRQ 2, 5, 7 or 10. DMA 0, 1 or 3. High DMA 5, 6, 7 or `Shared` for the low channel. |
 | `FDD_RO=On` | Write protect the floppy mounted at startup. Defaults to off. |
@@ -78,7 +78,10 @@ CLI commands (`FP486 /?`):
 - `FETCH name [path] [/G]` — copy from the PC to the SD card or, with `/G`, directly to a guest drive. Use `/Y` to replace a file and `/V` to read it back and verify it. Only SD card transfers support `/M` to mount the image and save the setting.
 - `SEND path [name]` — copy a guest file to a PC running `tools/sdput.py --receive DIR`. The optional name is a filename in that directory. Both `FETCH` and `SEND` accept `/NET` or `/USB` to force a transport.
 - `CFG [KEY=value ...]` — inspect or update `FP486.CFG`.
-- `VIDEO [/60|/70]` — switch vertical retrace pacing between HDMI 60 Hz and native mode rate (e.g. 70 Hz VGA).
+- `VIDEO [WIDTHxHEIGHT[@HZ]] [/Y]` — switch the HDMI output to one of the monitor's modes until the next reset, e.g. `VIDEO 1920x1080`. The old mode comes back unless you confirm within 15 seconds. `/Y` skips the question.
+- `VIDEO /LIST|/ALL` — list the modes that the monitor's EDID offers, or all known ones. Add `/ALL` to a size to use a mode that the monitor does not list.
+- `VIDEO [/NEAREST|/SHARP|/HQ4X] [/CRT|/NOCRT]` — how the PC's picture is scaled to the HDMI mode.
+- `VIDEO [/60|/70]` — switch vertical retrace pacing between HDMI and native mode rate (e.g. 70 Hz VGA).
 - `PACE [fps [bytes [gap_us [flip]]]]` — show or set the DOS game redraw rate. Use `/OFF` to disable pacing, `/CAPTURE` to record VGA writes and `/ANALYZE` to inspect them.
 - `SB [/T:3|4|6] [/I:2|5|7|10] [/D:0|1|3] [/H:5|6|7|dma8]` — configure Sound Blaster type (2.0 / Pro 2 / 16) and IRQ/DMA resources, or print the matching `BLASTER` variable.
 - `SYNTH image.pak [/L:0-7] [/NV]` — load and start a packed Roland synth image (prefix `SD:` to load straight from the SD card); `/STATUS` and `/STOP` query or halt the synth.
@@ -93,7 +96,7 @@ To tune a game, run `FP486 PACE /OFF`, then `FP486 PACE /CAPTURE`. Play a repres
 
 ## `FP486W.EXE` (Windows 95 / 98 Control App)
 
-`FP486W.EXE` ([`firmware/win/fp486w/`](../firmware/win/fp486w/)) exposes the same controls in a native Win32 window (Drives, SD Card, Network, Sound, System) and system-tray icon.
+`FP486W.EXE` ([`firmware/win/fp486w/`](../firmware/win/fp486w/)) exposes the same controls in a native Win32 window (Drives, SD Card, Network, Sound, Display, System) and system-tray icon.
 
 ![FP-486 Control running on Windows 95 at 1280×720](images/win95-fp486w.png)
 
@@ -102,6 +105,7 @@ To tune a game, run `FP486 PACE /OFF`, then `FP486 PACE /CAPTURE`. Play a repres
 - Because it drives board I/O ports directly (sharing core code with `FP486.EXE`), it runs on Windows 95/98 and not Windows NT. Both programs coordinate via a lock file in the Windows directory.
 - On **Drives**, use **Change** or **None** on the master or slave row. A pending change appears under the current image.
 - Prompts before swapping a floppy with open files; hard disk and Sound Blaster changes take effect on the next restart. **PC files...** on the SD card page offers **PC to SD card**, **PC to Windows** and **Windows to PC**. Enter the PC filename and the corresponding path on the board.
+- **Display** lists the HDMI modes that the monitor takes, and sets the scaling filter, the CRT look and the 70 Hz video modes. The old mode comes back unless you confirm a new one within 15 seconds.
 - **Set clock** on **Network** sets Windows' clock from the time server (`NTP_SERVER=`, else `pool.ntp.org`) through Windows' TCP/IP. Windows applies its own time zone.
 - `make win-sim` builds against the host port model for testing under Wine.
 
@@ -111,7 +115,7 @@ To tune a game, run `FP486 PACE /OFF`, then `FP486 PACE /CAPTURE`. Play a repres
 
 - **Drives** displays the live images. Set read-only and startup preferences here before opening removable media on **SD card**. Close files on the affected drive before swapping disks. Open a hard disk image on **SD card** and select **Master** or **Slave**. Review or clear either startup path on **System**. Shut down from the OS/2 desktop before restarting.
 - **SD card** opens folders, disk images and synthesizer packs. **Add file** copies from an OS/2 drive, **Save as** copies to one, and **From PC** requests a file from `tools/sdput.py --serve DIR` and verifies the copy. **PC to OS/2** saves a file directly to an OS/2 drive using the same filename as on the PC. **OS/2 to PC** sends the selected file to `tools/sdput.py --receive DIR`. TCP/IP is optional. USB uses the OS/2 COM1 driver.
-- **Network** manages the Pico's radio and saved credentials. OS/2's TCP/IP stack owns IP configuration. **Set time** sets the OS/2 clock from the time server (`NTP_SERVER=`, else `pool.ntp.org`) in the `TZ=` zone; names need the resolver in `TCP32DLL`. **Sound** sets the Sound Blaster resources and shows the synthesizer state. **System** selects the boot device and video refresh.
+- **Network** manages the Pico's radio and saved credentials. OS/2's TCP/IP stack owns IP configuration. **Set time** sets the OS/2 clock from the time server (`NTP_SERVER=`, else `pool.ntp.org`) in the `TZ=` zone; names need the resolver in `TCP32DLL`. **Sound** sets the Sound Blaster resources and shows the synthesizer state. **Display** lists the HDMI modes that the monitor takes, and sets the scaling filter, the CRT look and the video refresh. The old mode comes back unless you confirm a new one within 15 seconds. **System** selects the boot device.
 
 ### Wi-Fi and DHCP
 

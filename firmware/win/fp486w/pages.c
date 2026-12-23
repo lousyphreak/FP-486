@@ -1,4 +1,4 @@
-/* The Drives, Network, Sound and System pages, and the actions they share
+/* The Drives, Network, Sound, Display and System pages, and the actions they share
  * with the tray icon's menu. A page shows the board as the worker last saw
  * it; what the user does becomes a job. */
 #include <ctype.h>
@@ -777,6 +777,208 @@ INT_PTR CALLBACK sound_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM lparam)
     return FALSE;
 }
 
+/* ---- Display ----------------------------------------------------------------------------------------- */
+
+/* The worker's copy, for its jobs, and the one that the page shows. */
+static struct monitor monitor, shown;
+static int monitor_known;
+static int monitor_stale = 1, reading, switching;
+static struct video_mode mode_wanted, mode_old;
+
+static void work_monitor(struct job *job)
+{
+    monitor_known = hdmi_monitor(&monitor);
+    *(struct monitor *)job->context = monitor;
+}
+
+/* n 0: to mode_wanted, 1: back to mode_old. */
+static void work_mode(struct job *job)
+{
+    if (!job->n)
+        hdmi_mode(&mode_old);
+    if (!hdmi_switch(&monitor, job->n ? &mode_old : &mode_wanted)) {
+        out("The clock for this mode did not start.\n");
+        job->rc = RC_FAILED;
+    }
+}
+
+static void work_look(struct job *job)
+{
+    hdmi_look(job->n & 3, job->n & 4);
+}
+
+static INT_PTR CALLBACK keep_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    static DWORD start;
+    static int left;
+    char mode[32], text[120];
+    int now;
+    (void)lparam;
+    switch (msg) {
+    case WM_INITDIALOG:
+        start = GetTickCount();
+        left = 0;
+        SetTimer(dialog, 1, 200, NULL);
+        SendMessage(dialog, WM_TIMER, 1, 0);
+        return TRUE;
+    case WM_TIMER:
+        now = HDMI_CONFIRM_SECONDS - (int)((GetTickCount() - start) / 1000);
+        if (now <= 0)
+            EndDialog(dialog, 0);
+        else if (now != left) {
+            left = now;
+            hdmi_format(mode, sizeof(mode), &mode_wanted);
+            sprintf(text, "This is %s. Keep it?\nWithout an answer, the old mode is back in %d seconds.", mode, left);
+            SetDlgItemText(dialog, IDC_PROMPT, text);
+        }
+        return TRUE;
+    case WM_COMMAND:
+        if (LOWORD(wparam) == IDOK || LOWORD(wparam) == IDCANCEL)
+            EndDialog(dialog, LOWORD(wparam) == IDOK);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* The list's selection: the mode there is. */
+static void select_mode(void)
+{
+    int i;
+    for (i = 0; i < shown.count && !hdmi_same(&shown.modes[i], &board.hdmi_mode); i++)
+        ;
+    SendMessage(item(PAGE_DISPLAY, IDC_MODES), LB_SETCURSEL, i < shown.count ? i : -1, 0);
+}
+
+static void mode_done(struct job *job)
+{
+    if (!job->n && !job->rc && DialogBox(instance, MAKEINTRESOURCE(IDD_KEEP), main_window, keep_proc) <= 0) {
+        struct job *back = job_new("Display", "", work_mode, mode_done);
+        back->n = 1;
+        job_start(back);
+        return;
+    }
+    switching = 0;
+    select_mode();
+}
+
+static void use_mode(void)
+{
+    int n = SendMessage(item(PAGE_DISPLAY, IDC_MODES), LB_GETCURSEL, 0, 0);
+    if (n < 0 || switching || reading || hdmi_same(&shown.modes[n], &board.hdmi_mode))
+        return;
+    mode_wanted = shown.modes[n];
+    switching = 1;
+    job_start(job_new("Display", "Changing the HDMI mode", work_mode, mode_done));
+}
+
+static void monitor_done(struct job *job)
+{
+    HWND list = item(PAGE_DISPLAY, IDC_MODES);
+    char text[60], mode[32];
+    int i;
+    shown = *(struct monitor *)job->context;
+    free(job->context);
+    reading = 0;
+    SendMessage(list, LB_RESETCONTENT, 0, 0);
+    for (i = 0; i < shown.count; i++) {
+        hdmi_format(mode, sizeof(mode), &shown.modes[i]);
+        sprintf(text, "%s%s", mode, i == shown.preferred ? "  (preferred)" : "");
+        SendMessage(list, LB_ADDSTRING, 0, (LPARAM)text);
+    }
+    select_mode();
+    pages_show();
+}
+
+static void read_monitor(void)
+{
+    struct job *job;
+    if (reading || switching)
+        return;
+    reading = 1;
+    monitor_stale = 0;
+    job = job_new("Display", "Reading the monitor's modes", work_monitor, monitor_done);
+    job->context = calloc(1, sizeof(struct monitor));
+    if (!job->context) {
+        job_free(job);
+        reading = 0;
+        return;
+    }
+    job_start(job);
+}
+
+static void display_show(void)
+{
+    static const int hdmi_items[] = { IDC_MODES, IDC_USE_MODE, IDC_READ_MONITOR, IDC_FILTER, IDC_CRT };
+    static int plugged;
+    char text[200], mode[32];
+    int i, now = board.pico != 0xff && board.pico & 2;
+    for (i = 0; i < 5; i++)
+        enable(item(PAGE_DISPLAY, hdmi_items[i]), board.hdmi_present);
+    if (!board.hdmi_present)
+        strcpy(text, "This board's HDMI mode is fixed.");
+    else {
+        select_item(item(PAGE_DISPLAY, IDC_FILTER), board.hdmi_filter);
+        set_check(item(PAGE_DISPLAY, IDC_CRT), board.hdmi_crt);
+        hdmi_format(mode, sizeof(mode), &board.hdmi_mode);
+        sprintf(text, "Now: %s\n%s", mode, !shown.count ? "" :
+                monitor_known ? shown.name[0] ? shown.name : "Monitor without a name" :
+                "The monitor's EDID cannot be read. These are all known modes, it may not take them.");
+    }
+    set_text(item(PAGE_DISPLAY, IDC_MONITOR), text);
+    set_check(item(PAGE_DISPLAY, IDC_60), !board.video_70);
+    set_check(item(PAGE_DISPLAY, IDC_70), board.video_70);
+    enable(item(PAGE_DISPLAY, IDC_60), board.video_present);
+    enable(item(PAGE_DISPLAY, IDC_70), board.video_present);
+    /* Another monitor may be there after it was unplugged. */
+    if (now && !plugged)
+        monitor_stale = 1;
+    plugged = now;
+    if (monitor_stale && board.hdmi_present && IsWindowVisible(page_window(PAGE_DISPLAY)))
+        read_monitor();
+}
+
+static void set_look(int filter, int crt)
+{
+    struct job *job = job_new("Display", "", work_look, NULL);
+    job->n = filter | (crt ? 4 : 0);
+    job_start(job);
+}
+
+INT_PTR CALLBACK display_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    int n;
+    (void)lparam;
+    switch (msg) {
+    case WM_INITDIALOG:
+        fill(GetDlgItem(dialog, IDC_FILTER), hdmi_filters, 3);
+        return TRUE;
+    case WM_PICKED:
+        n = combo_picked(dialog, (int)wparam);
+        if (n >= 0)
+            set_look(n, checked(dialog, IDC_CRT));
+        return TRUE;
+    case WM_COMMAND:
+        switch (LOWORD(wparam)) {
+        case IDC_MODES:
+            if (HIWORD(wparam) == LBN_DBLCLK)
+                use_mode();
+            break;
+        case IDC_USE_MODE: use_mode(); break;
+        case IDC_READ_MONITOR: read_monitor(); break;
+        case IDC_FILTER: combo_notify(dialog, IDC_FILTER, HIWORD(wparam)); break;
+        case IDC_CRT: set_look(board.hdmi_filter, checked(dialog, IDC_CRT)); break;
+        case IDC_60:
+        case IDC_70:
+            n = LOWORD(wparam) == IDC_70;
+            if (HIWORD(wparam) == BN_CLICKED && n != board.video_70)
+                set_video(n);
+            break;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
 /* ---- System ------------------------------------------------------------------------------------------ */
 
 static const char *const devices[] = { "(as above)", "Hard disk", "Floppy drive A", "CD-ROM drive" };
@@ -787,10 +989,6 @@ static void system_show(void)
     select_item(item(PAGE_SYSTEM, IDC_BOOT), board.boot_first - 1);
     select_item(item(PAGE_SYSTEM, IDC_BOOT_ONCE), (int)board.boot_once);
     enable(item(PAGE_SYSTEM, IDC_BOOT), board.ready);
-    set_check(item(PAGE_SYSTEM, IDC_60), !board.video_70);
-    set_check(item(PAGE_SYSTEM, IDC_70), board.video_70);
-    enable(item(PAGE_SYSTEM, IDC_60), board.video_present);
-    enable(item(PAGE_SYSTEM, IDC_70), board.video_present);
     format_size(size, sizeof(size), board.sectors * 512ull);
     if (board.ready)
         sprintf(text, "SD card: %s at %u.%u MHz", size, board.hz / 1000000, board.hz / 100000 % 10);
@@ -827,12 +1025,6 @@ INT_PTR CALLBACK system_proc(HWND dialog, UINT msg, WPARAM wparam, LPARAM lparam
         case IDC_BOOT:
         case IDC_BOOT_ONCE: combo_notify(dialog, LOWORD(wparam), HIWORD(wparam)); break;
         case IDC_RESTART: restart_windows("Restart the PC?"); break;
-        case IDC_60:
-        case IDC_70:
-            n = LOWORD(wparam) == IDC_70;
-            if (HIWORD(wparam) == BN_CLICKED && n != board.video_70)
-                set_video(n);
-            break;
         case IDC_AUTOSTART: set_autostart(checked(dialog, IDC_AUTOSTART)); break;
         case IDC_TO_TRAY: set_setting("CloseToTray", checked(dialog, IDC_TO_TRAY)); break;
         }
@@ -846,5 +1038,6 @@ void pages_show(void)
     drives_show();
     network_show();
     sound_show();
+    display_show();
     system_show();
 }

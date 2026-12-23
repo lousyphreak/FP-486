@@ -65,3 +65,11 @@
 #define NOHDD2 178
 #define NEXTBOOT2 179
 #define SELECTDISK 180
+#define DISPLAY 182
+#define USEMODE 183
+#define SCREENINFO 184
+#define MODES 185
+#define FILTER 186
+#define CRT 187
+#define KEEP 188
+#define KEEPTEXT 189

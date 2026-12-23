@@ -3,6 +3,7 @@
 #define FP486_H
 
 #include "card.h"
+#include "modes.h"
 
 /* In Windows' directory: open, unshared, while a program uses the card. */
 #define CLAIM_NAME "FP486.LCK"
@@ -52,10 +53,28 @@ enum {
     SYNTH_CPU_FAULT = 0x100, SYNTH_SUB_FAULT = 0x200
 };
 
-/* The display's refresh rate (video.c): the port is there, and modes faster
-   than 60 Hz run at their own rate. */
+/* The display (video.c). Its refresh rate: the port is there, and modes
+   faster than 60 Hz run at their own rate. */
 int video_present(void);
 int video_own_rate(void);
+/* The HDMI output's mode can be changed. */
+int hdmi_present(void);
+/* The mode it has now. */
+void hdmi_mode(struct video_mode *mode);
+/* The monitor's modes. 0 if its EDID cannot be read: all known modes. */
+int hdmi_monitor(struct monitor *monitor);
+/* Switches, with the settings for this monitor. 0 if the clock did not start:
+   the old mode is back. */
+int hdmi_switch(const struct monitor *monitor, const struct video_mode *mode);
+/* "1920x1080 60 Hz" */
+void hdmi_format(char *text, size_t size, const struct video_mode *mode);
+int hdmi_same(const struct video_mode *a, const struct video_mode *b);
+extern const char *const hdmi_filters[3];
+int hdmi_filter(void);
+int hdmi_crt(void);
+void hdmi_look(int filter, int crt);
+/* How long to wait for an answer that the picture is there. */
+enum { HDMI_CONFIRM_SECONDS = 15 };
 
 #include "wlan.h"
 

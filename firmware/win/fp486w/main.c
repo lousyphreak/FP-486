@@ -28,7 +28,7 @@ static char note[160];
 static const struct { const char *name; int dialog; DLGPROC proc; } page_list[PAGES] = {
     { "Drives", IDD_DRIVES, drives_proc },   { "SD Card", IDD_CARD, card_proc },
     { "Network", IDD_NETWORK, network_proc }, { "Sound", IDD_SOUND, sound_proc },
-    { "System", IDD_SYSTEM, system_proc },
+    { "Display", IDD_DISPLAY, display_proc }, { "System", IDD_SYSTEM, system_proc },
 };
 
 int message(UINT style, const char *title, const char *format, ...)
@@ -418,6 +418,7 @@ void show_page(int n)
     page = n;
     TabCtrl_SetCurSel(tabs, n);
     ShowWindow(pages[n], SW_SHOW);
+    pages_show();
 }
 
 static void status_text(int part, const char *text)

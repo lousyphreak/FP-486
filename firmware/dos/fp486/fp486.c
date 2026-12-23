@@ -19,7 +19,7 @@
  *   FP486 CFG [KEY=value]      show or change FP486.CFG
  *   FP486 SB [/T:n] [/I:n] [/D:n] [/H:n]        Sound Blaster type and resources
  *   FP486 SYNTH [file|SD:path] [/L:n] [/NV] | /STOP | /STATUS
- *   FP486 VIDEO [/60 | /70]    the refresh rate of 70 Hz video modes
+ *   FP486 VIDEO [size[@Hz]] [/LIST] [/filter] [/CRT] [/60 | /70]    the HDMI output
  *   FP486 PACE [fps [bytes [gap_us [flip]]]] | /OFF | /CAPTURE | /ANALYZE
  *   FP486 WLAN [ssid [key]] [/G|/N] [/NS] | /SCAN | /OFF
  *   FP486 TIME [/SYNC [server] | /ZONE [n|rule]]   the clock from a time server
@@ -71,7 +71,10 @@ static const struct command {
     { "SB", cmd_sb, "SB [/T:3|4|6] [/I:2|5|7|10] [/D:0|1|3] [/H:5|6|7]  Sound Blaster type, IRQ, DMA" },
     { "SYNTH", cmd_synth, "SYNTH file|SD:path [/L:n] [/NV]  load and start an MT-32 or SC-55 image\n"
                           "SYNTH /STOP | /STATUS" },
-    { "VIDEO", cmd_video, "VIDEO [/60 | /70]          70 Hz video modes: in step with HDMI's 60 Hz (usual),\n"
+    { "VIDEO", cmd_video, "VIDEO 1920x1080[@60] [/Y]  the HDMI mode, until a reset (/Y: do not ask)\n"
+                          "VIDEO /LIST | /ALL         the monitor's modes, or all known ones\n"
+                          "VIDEO [/NEAREST|/SHARP|/HQ4X] [/CRT|/NOCRT]  how the picture is scaled\n"
+                          "VIDEO [/60 | /70]          70 Hz video modes: in step with HDMI (usual),\n"
                           "                           or at 70 Hz, for games that run too slow" },
     { "PACE", cmd_pace, "PACE [fps [bytes [gap_us [flip]]]]  defaults 8192 4096 1\n"
                         "PACE /OFF                  disable redraw pacing\n"

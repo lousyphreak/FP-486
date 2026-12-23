@@ -54,6 +54,8 @@ int ui_key(u32 ticks);
 /* Dialogs over the current screen, which they put back. */
 void ui_message(const char *title, const char *text, int error);
 int ui_confirm(const char *title, const char *text);
+/* The same, but no if there is no key for this many ticks. */
+int ui_confirm_within(const char *title, const char *text, u32 ticks);
 /* Edits text (size bytes with the NUL); masked shows asterisks. 1 or 0
    (cancelled). */
 int ui_input(const char *title, const char *prompt, char *text, int size, int masked);

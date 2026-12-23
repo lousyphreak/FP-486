@@ -524,6 +524,9 @@ static int buttons_width(const char *const *labels, int count)
 }
 
 /* A box with text and buttons: the button chosen, or -1 for Esc. */
+/* Without a key for so long, a dialog is cancelled. 0: never. */
+static u32 dialog_ticks;
+
 static int dialog(const char *title, const char *text, const char *const *labels, int count, int selected,
                   u8 attr)
 {
@@ -549,8 +552,8 @@ static int dialog(const char *title, const char *text, const char *const *labels
         bx = x + (w - buttons_width(labels, count)) / 2;
         by = y + h - 2;
         buttons_draw(bx, by, labels, count, selected, attr);
-        key = ui_key(0);
-        if (key == K_ESC) {
+        key = ui_key(dialog_ticks);
+        if (key == K_ESC || key == 0) {
             restore_screen();
             return -1;
         }
@@ -596,6 +599,15 @@ int ui_confirm(const char *title, const char *text)
 {
     static const char *const yes_no[] = { "Yes", "No" };
     return dialog(title, text, yes_no, 2, 1, A_BOX) == 0;
+}
+
+int ui_confirm_within(const char *title, const char *text, u32 ticks)
+{
+    int yes;
+    dialog_ticks = ticks;
+    yes = ui_confirm(title, text);
+    dialog_ticks = 0;
+    return yes;
 }
 
 int ui_input(const char *title, const char *prompt, char *text, int size, int masked)

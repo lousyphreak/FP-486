@@ -21,6 +21,8 @@
 #define IDD_NAME 113
 #define IDD_JOIN 114
 #define IDD_PROGRESS 115
+#define IDD_DISPLAY 116
+#define IDD_KEEP 117
 
 #define IDC_TABS 200
 #define IDC_STATUS 201
@@ -98,4 +100,11 @@
 #define IDC_PC_GUEST 299
 #define IDC_GUEST_PC 300
 #define IDC_SET_CLOCK 301
+#define IDC_HDMI 302
+#define IDC_MONITOR 303
+#define IDC_MODES 304
+#define IDC_FILTER 305
+#define IDC_CRT 306
+#define IDC_USE_MODE 307
+#define IDC_READ_MONITOR 308
 #define IDC_STATIC -1

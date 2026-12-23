@@ -562,27 +562,88 @@ static void sound_act(int id, int key)
 
 /* ---- Display ------------------------------------------------------------------------------ */
 
-enum { V_RATE = 1 };
+enum { V_RATE = 1, V_MODE, V_FILTER, V_CRT };
 
 static void video_build(void)
 {
+    if (hdmi_present()) {
+        struct video_mode mode;
+        char text[32];
+        hdmi_mode(&mode);
+        hdmi_format(text, sizeof(text), &mode);
+        heading("HDMI output");
+        add(V_MODE, "Resolution",
+            "The mode of the HDMI output, from those that the monitor takes. The PC's picture is scaled to it.\n\n"
+            "A new mode has to be confirmed, or the old one comes back.", "[%s]", text);
+        add(V_FILTER, "Filter",
+            "NEAREST: plain pixels.\n\nSHARP: pixels with smooth edges, all of the same size.\n\n"
+            "HQ4X: redraws the outlines of low resolution pictures that are shown at 4 times their size or more.",
+            "[%s]", hdmi_filters[hdmi_filter()]);
+        add(V_CRT, "CRT look", "Scan lines and colour stripes, as on a tube monitor.", "[%s]", hdmi_crt() ? "On" : "Off");
+        gap();
+    }
     heading("Refresh rate");
     add(V_RATE, "70 Hz video modes",
-        "HDMI runs at 60 Hz. VGA's text and 320x200 modes ran at 70 Hz on old monitors.\n\n"
+        "HDMI runs at 60 Hz in most modes. VGA's text and 320x200 modes ran at 70 Hz on old monitors.\n\n"
         "60 Hz: programs see HDMI's retrace, so the picture is smooth.\n\n"
         "70 Hz: emulated, for games that would run too slow. May flicker.",
         "[%s]", video_own_rate() ? "70 Hz, emulated" : "60 Hz, as HDMI");
     gap();
     add(0, "", NULL, "Other modes always run in step with HDMI.")->attr = A_DIM;
-    add(0, "", NULL, "A restart of the PC restores 60 Hz.")->attr = A_DIM;
+    add(0, "", NULL, "A restart of the PC restores 720p and these settings.")->attr = A_DIM;
+}
+
+static void video_choose(void)
+{
+    static struct monitor monitor;
+    static char texts[96][32];
+    static const char *items[96];
+    struct video_mode old;
+    char text[100];
+    int i, choice, now = 0;
+    hdmi_mode(&old);
+    if (!hdmi_monitor(&monitor) &&
+        !ui_confirm("Resolution", "The monitor's EDID cannot be read. Choose from all known modes? "
+                                  "It may not take them."))
+        return;
+    for (i = 0; i < monitor.count; i++) {
+        hdmi_format(texts[i], sizeof(texts[i]), &monitor.modes[i]);
+        items[i] = texts[i];
+        if (hdmi_same(&monitor.modes[i], &old))
+            now = i;
+    }
+    choice = ui_list(monitor.name[0] ? monitor.name : "Resolution", NULL, items, monitor.count, now, NULL, NULL);
+    if (choice < 0)
+        return;
+    if (!hdmi_switch(&monitor, &monitor.modes[choice])) {
+        ui_message("Resolution", "The clock for this mode did not start.", 1);
+        return;
+    }
+    snprintf(text, sizeof(text), "This is %s. Keep it? Without an answer, the old mode is back in %d seconds.",
+             items[choice], HDMI_CONFIRM_SECONDS);
+    if (!ui_confirm_within("Resolution", text, HDMI_CONFIRM_SECONDS * 182 / 10))
+        hdmi_switch(&monitor, &old);
 }
 
 static void video_act(int id, int key)
 {
     static const char *const rates[] = { "60 Hz, as HDMI", "70 Hz, emulated" };
     int choice;
-    (void)id;
     (void)key;
+    if (id == V_MODE) {
+        video_choose();
+        return;
+    }
+    if (id == V_CRT) {
+        run("Display", cmd_video, hdmi_crt() ? "/NOCRT" : "/CRT");
+        return;
+    }
+    if (id == V_FILTER) {
+        choice = ui_list("Filter", NULL, hdmi_filters, 3, hdmi_filter(), NULL, NULL);
+        if (choice >= 0)
+            run("Display", cmd_video, "/%s", hdmi_filters[choice]);
+        return;
+    }
     choice = ui_list("70 Hz video modes", NULL, rates, 2, video_own_rate(), NULL, NULL);
     if (choice >= 0)
         run("Display", cmd_video, choice ? "/70" : "/60");

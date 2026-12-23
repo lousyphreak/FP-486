@@ -3,7 +3,7 @@
  * board's ports, which those Windows leave to programs.
  *
  *   main.c   the window, the tray icon, the settings and setup
- *   pages.c  the Drives, Network, Sound and System pages
+ *   pages.c  the Drives, Network, Sound, Display and System pages
  *   files.c  the SD Card page and the dialogs about its files
  *   work.c   the thread that alone touches the board
  *   links.c  FETCH's ways to the PC through Windows
@@ -45,6 +45,8 @@ struct board {
     int synth_present;
     unsigned synth;                     /* synth_state() */
     int video_present, video_70;
+    int hdmi_present, hdmi_filter, hdmi_crt;
+    struct video_mode hdmi_mode;
     unsigned pico;                      /* 558h */
     int wlan_present, wlan_answers;
     struct wlan_info wlan;
@@ -85,7 +87,7 @@ struct job {
     int argc;
     char args[JOB_ARGS][PATH_LEN];
     int n;
-    void *context;
+    void *context;              /* the caller's, not freed */
     int rc;
     char text[1200];
     int fresh;                  /* board holds the state after it */
@@ -138,7 +140,7 @@ extern HINSTANCE instance;
 extern HWND main_window;
 extern HFONT bold_font;
 
-enum { PAGE_DRIVES, PAGE_CARD, PAGE_NETWORK, PAGE_SOUND, PAGE_SYSTEM, PAGES };
+enum { PAGE_DRIVES, PAGE_CARD, PAGE_NETWORK, PAGE_SOUND, PAGE_DISPLAY, PAGE_SYSTEM, PAGES };
 void show_page(int page);
 HWND page_window(int page);
 /* Shows board on the status line and every page. */
@@ -166,6 +168,7 @@ INT_PTR CALLBACK drives_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lp
 INT_PTR CALLBACK card_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam);
 INT_PTR CALLBACK network_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam);
 INT_PTR CALLBACK sound_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam);
+INT_PTR CALLBACK display_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam);
 INT_PTR CALLBACK system_proc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam);
 void pages_show(void);
 void card_size(void);           /* the page's size changed */

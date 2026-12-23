@@ -9,7 +9,7 @@ work=$2
 rm -rf "$work" && mkdir -p "$work"
 work=$(cd "$work" && pwd)
 cc -std=c99 -D_DEFAULT_SOURCE -DFP486_HOST -O1 -g -Wall -Wno-format-truncation -I"$src" -I"$fatfs" \
-    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/video.c "$src"/pace.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c "$src"/fetch.c "$src"/netlink.c "$src"/ntp.c "$src"/clock.c "$src"/usblink.c "$src"/ui.c "$src"/setup.c "$src"/dosdir.c \
+    -o "$work/fp486" "$src"/fp486.c "$src"/disks.c "$src"/sound.c "$src"/video.c "$src"/modes.c "$src"/pace.c "$src"/card.c "$src"/cfg.c "$src"/wlan.c "$src"/fetch.c "$src"/netlink.c "$src"/ntp.c "$src"/clock.c "$src"/usblink.c "$src"/ui.c "$src"/setup.c "$src"/dosdir.c \
     "$here"/host.c "$fatfs"/ff.c "$fatfs"/ffunicode.c
 
 export FP486_CARD=$work/card.img FP486_STATE=$work/state FP486_CD_LOG=$work/cd.log MTOOLS_SKIP_CHECK=1
@@ -105,12 +105,42 @@ fp CFG
 fp SB /T:4 /I:7
 fp SB
 fp VIDEO > "$work/out.txt"
-expect '60 Hz in every mode' "$work/out.txt"
+expect 'in step with HDMI in every mode' "$work/out.txt"
 fp VIDEO /70 > "$work/out.txt"
 expect 'emulated at 70 Hz' "$work/out.txt"
 fp VIDEO /60 > "$work/out.txt"
-expect '60 Hz in every mode' "$work/out.txt"
+expect 'in step with HDMI in every mode' "$work/out.txt"
 fails_with VIDEO /75
+# The HDMI mode: from the monitor's EDID, or all known ones without it.
+expect '1280x720 60 Hz, filter NEAREST$' "$work/out.txt"
+fp VIDEO /LIST > "$work/out.txt"
+expect 'EDID cannot be read' "$work/out.txt"
+expect '1920x1200 60 Hz *154.00 MHz$' "$work/out.txt"
+python3 "$here/make_edid.py" "$work/edid.bin"
+export FP486_EDID=$work/edid.bin
+fp VIDEO /LIST > "$work/out.txt"
+cat "$work/out.txt"
+expect '^TEST, HDMI. Modes' "$work/out.txt"
+expect '1920x1200 60 Hz *154.00 MHz  preferred$' "$work/out.txt"
+expect '1280x720 60 Hz *74.25 MHz  now$' "$work/out.txt"
+check '[ $(grep -c MHz "$work/out.txt") = 9 ]'
+fails_with VIDEO 1680x1050
+fails_with VIDEO 1920x1080@75
+# No answer: the old mode is back.
+fails_with VIDEO 1920x1080
+fp VIDEO > "$work/out.txt"
+expect '1280x720 60 Hz' "$work/out.txt"
+FP486_ANSWER=y fp VIDEO 1920x1080
+fp VIDEO 1920x1080@50 /Y > "$work/out.txt"
+fp VIDEO > "$work/out.txt"
+expect '1920x1080 50 Hz' "$work/out.txt"
+fp VIDEO 1680x1050 /ALL /Y /HQ4X /CRT
+fp VIDEO > "$work/out.txt"
+expect '1680x1050 59.9 Hz, filter HQ4X, CRT look' "$work/out.txt"
+(export FP486_NO_LOCK=1; fails_with VIDEO 1920x1200 /Y)
+fp VIDEO 1920x1200 /Y /SHARP /NOCRT
+fp VIDEO > "$work/out.txt"
+expect '1920x1200 60 Hz, filter SHARP$' "$work/out.txt"
 # WLAN: scan, a wrong key, a short key, a join saved for the BIOS, leaving.
 fp WLAN /SCAN
 fp WLAN Home wrongkey1
@@ -147,8 +177,13 @@ ui "c:34,0 snap enter up enter esc"
 expect 'Sound Blaster at 220h' "$work/ui.txt"
 fp SB
 check '[ "$(od -An -tu4 -j 68 -N 4 "$FP486_STATE" | tr -d " ")" = $((0x5176)) ]'
-# Display: 70 Hz, from a list.
-ui "tab tab tab enter down enter snap esc"
+# Display: a resolution from the monitor's list, kept, and one that is not.
+ui "tab tab tab enter up enter left enter snap esc"
+expect '1920x1080 60 Hz' "$work/ui.txt"
+ui "tab tab tab enter up enter enter snap esc"
+expect '1920x1080 60 Hz' "$work/ui.txt"
+# 70 Hz, from a list.
+ui "tab tab tab down down down enter down enter snap esc"
 expect '70 Hz, emulated' "$work/ui.txt"
 fp VIDEO > "$work/out.txt"
 expect 'emulated at 70 Hz' "$work/out.txt"

@@ -37,6 +37,7 @@ static u32 card_sectors_;
 static struct {
     u32 base[SLOT_COUNT], count[SLOT_COUNT], read_only[SLOT_COUNT], locked[SLOT_COUNT], boot, sb_config;
     u32 wlan_state, video_timing;
+    u32 hdmi[8], hdmi_new[8], hdmi_read, hdmi_set;
     u8 wlan_ssid[33], wlan_allow_n;
     u8 cmos[128], cmos_index;
 } state = { .sb_config = 0x5156 };
@@ -150,6 +151,52 @@ static u32 pci_address;
 static u32 synth_control, synth_at;
 static u8 synth_window[0x400000];
 
+/* The HDMI output's mode, 720p at first. With FP486_NO_LOCK, no clock starts. */
+static void hdmi_reset(void)
+{
+    static const u32 start[8] = { 0x56000001, 110 << 13 | 1280, 1650 << 13 | 40, 5 << 12 | 720, 750 << 12 | 5, 0xc20,
+                                  10 << 17 | 297 << 7 | 2, 0 };
+    memcpy(state.hdmi, start, sizeof(start));
+    memcpy(state.hdmi_new, start, sizeof(start));
+    state.hdmi_set = 1;
+}
+
+static void hdmi_port(u32 value)
+{
+    u32 reg = value >> 28, count;
+    if (!state.hdmi_set)
+        hdmi_reset();
+    value &= 0xfffffff;
+    if (!reg)
+        state.hdmi_read = value;
+    else if (reg == 7)
+        state.hdmi[7] = value;
+    else if (reg < 7)
+        state.hdmi_new[reg] = value;
+    if (reg != 6)
+        return;
+    count = state.hdmi[0] + 0x10;
+    if (getenv("FP486_NO_LOCK"))
+        count += 0x100;
+    else
+        memcpy(state.hdmi + 1, state.hdmi_new + 1, 6 * 4);
+    state.hdmi[0] = 0x56000001 | (count & 0xff0);
+}
+
+/* The monitor's EDID from the file FP486_EDID. */
+static u8 edid[256];
+static unsigned edid_at, edid_ready;
+
+static void edid_read(unsigned block)
+{
+    const char *path = getenv("FP486_EDID");
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    edid_at = (block & 1) * 128;
+    edid_ready = f && fread(edid, 1, sizeof(edid), f) > 127;
+    if (f)
+        fclose(f);
+}
+
 unsigned in32(unsigned port)
 {
     host_init();
@@ -161,6 +208,10 @@ unsigned in32(unsigned port)
     case SD_CLOCK: return 25000000;
     case SD_BOOT: return state.boot;
     case VIDEO_TIMING: return state.video_timing;
+    case HDMI_MODE:
+        if (!state.hdmi_set)
+            hdmi_reset();
+        return state.hdmi[state.hdmi_read & 7];
     case CD_CONFIG: return CD_MAGIC;
     case SYNTH_ID: return getenv("FP486_SYNTH") ? 0x544e5953u : 0;
     case SYNTH_CONTROL: return (synth_control & 0xe) | (synth_control & 1 ? 0x10 : 0);
@@ -186,6 +237,7 @@ void out32(unsigned port, unsigned value)
     case SYNTH_CONTROL: synth_control = value; break;
     case SYNTH_ADDRESS: synth_at = value; break;
     case VIDEO_TIMING: state.video_timing = value & 1; break;
+    case HDMI_MODE: hdmi_port(value); break;
     case 0xcf8: pci_address = value; break;
     case CD_CONFIG: if (cd_log) fprintf(cd_log, "cmd %u\n", value); break;
     case CD_DATA: if (cd_log) fprintf(cd_log, "  %u\n", value); break;
@@ -604,7 +656,9 @@ unsigned inp(unsigned port)
     if (net >= 0 && port >= NIC && port < NIC + 32)
         return nic_read(port - NIC);
     if (port == PICO_STATUS)
-        return 0x11;
+        return 0x11 | (getenv("FP486_EDID") ? 2 : 0) | edid_ready << 3;
+    if (port == PICO_EDID)
+        return edid[edid_at++ & 255];
     if (port == WLAN_CONTROL)
         return 0x80 | 0x40 | 0x08 | 0x02 | (state.wlan_state == 2 ? 0x04 : 0);
     if (port == WLAN_DATA)
@@ -630,6 +684,8 @@ void outp(unsigned port, unsigned value)
         com_write(port, value);
     if (net >= 0 && port >= NIC && port < NIC + 32)
         nic_write(port - NIC, value);
+    if (port == PICO_STATUS)
+        edid_read(value);
     if (port == WLAN_DATA && wlan_count < sizeof(wlan_command))
         wlan_command[wlan_count++] = (u8)value;
     if (port == WLAN_CONTROL && value & 1)

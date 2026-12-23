@@ -209,6 +209,12 @@ static void look(struct board *b)
         b->synth = synth_state();
     b->video_present = video_present();
     b->video_70 = video_own_rate();
+    b->hdmi_present = hdmi_present();
+    if (b->hdmi_present) {
+        hdmi_mode(&b->hdmi_mode);
+        b->hdmi_filter = hdmi_filter();
+        b->hdmi_crt = hdmi_crt();
+    }
     b->pico = inp(PICO_STATUS);
     b->wlan_present = wlan_present();
     b->wlan_answers = b->wlan_present && !wlan_query(&b->wlan, 9);

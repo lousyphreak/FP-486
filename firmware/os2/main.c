@@ -15,7 +15,7 @@
 
 #define TITLE "FP-486 Board Manager"
 #define DONE (WM_USER + 1)
-static HWND dialog, book, drives, files, network, sound, system_page;
+static HWND dialog, book, drives, files, network, sound, display, system_page;
 static ULONG file_page;
 static char directory[260];
 static const char *boot_names[] = { "Hard disk", "Floppy A", "CD-ROM" };
@@ -219,11 +219,70 @@ static void refresh_settings(void)
     WinSetDlgItemText(sound, SYNTH, !present ? "Unavailable in this FPGA image" :
                       state & SYNTH_RUNNING ? synth_model(state) : "Stopped");
     WinEnableWindow(WinWindowFromID(sound, STOP), !!(state & SYNTH_RUNNING));
-    select_item(system_page, RATE, video_own_rate());
     snprintf(text, sizeof(text), "Pico link %s     HDMI %s     Clock %s",
              pico & 1 ? "up" : "down", pico & 2 ? "connected" : "unplugged",
              pico & 0x10 ? (pico & 0x20 ? "error" : "set") : "not set");
     WinSetDlgItemText(system_page, BOARD, text);
+}
+
+/* The HDMI output: what the worker last read for the page, and what the page
+   chose. The worker uses them while it runs, the window otherwise. */
+static struct monitor monitor;
+static struct video_mode mode_now, mode_old, mode_wanted;
+static int look_now, look_wanted;
+
+static void refresh_display(int read)
+{
+    static const int items[] = { MODES, FILTER, CRT, USEMODE };
+    int i, known, present = hdmi_present();
+    char text[160], mode[32];
+    select_item(display, RATE, video_own_rate());
+    for (i = 0; i < 4; i++)
+        WinEnableWindow(WinWindowFromID(display, items[i]), present);
+    if (!present) {
+        WinSetDlgItemText(display, SCREENINFO, "The HDMI mode of this FPGA image is fixed.");
+        return;
+    }
+    hdmi_mode(&mode_now);
+    look_now = hdmi_filter() | (hdmi_crt() ? 4 : 0);
+    select_item(display, FILTER, look_now & 3);
+    WinCheckButton(display, CRT, look_now >> 2);
+    if (read) {
+        known = hdmi_monitor(&monitor);
+        WinSetDlgItemText(display, SCREENINFO, !known ? "The monitor's EDID cannot be read. It may not take all of these modes." :
+                          monitor.name[0] ? monitor.name : "Monitor without a name");
+        WinSendDlgItemMsg(display, MODES, LM_DELETEALL, 0, 0);
+        for (i = 0; i < monitor.count; i++) {
+            hdmi_format(mode, sizeof(mode), &monitor.modes[i]);
+            snprintf(text, sizeof(text), "%s%s", mode, i == monitor.preferred ? "  (preferred)" : "");
+            insert(display, MODES, text);
+        }
+    }
+    for (i = 0; i < monitor.count; i++)
+        if (hdmi_same(&monitor.modes[i], &mode_now))
+            select_item(display, MODES, i);
+}
+
+static int use_mode(int argc, char **argv)
+{
+    char text[32];
+    (void)argc;
+    (void)argv;
+    if (look_wanted != look_now)
+        hdmi_look(look_wanted & 3, look_wanted & 4);
+    hdmi_format(text, sizeof(text), &mode_wanted);
+    if (!hdmi_same(&mode_wanted, &mode_now) && !hdmi_switch(&monitor, &mode_wanted)) {
+        out("The clock for %s did not start.\n", text);
+        return 1;
+    }
+    out("HDMI output: %s\n", text);
+    return 0;
+}
+
+/* The same, but nobody asks about the mode that was there before. */
+static int go_back(int argc, char **argv)
+{
+    return use_mode(argc, argv);
 }
 
 /* One worker owns FatFs and the board until DONE. Its PM queue lets it
@@ -246,8 +305,10 @@ static void worker(void *unused)
     if (!scanning && (!command || command == cmd_put || (command == cmd_fetch && count == 3) || command == cmd_del ||
                       command == cmd_md || command == cmd_new || command == cmd_ren))
         show_directory();
-    if (!scanning && (!command || command == cmd_sb || command == cmd_synth || command == cmd_video))
+    if (!scanning && (!command || command == cmd_sb || command == cmd_synth))
         refresh_settings();
+    if (!scanning && (!command || command == cmd_video || command == use_mode || command == go_back))
+        refresh_display(!command);
     if (command == cmd_wlan && !failed)
         *message = 0; /* The network page shows the result of joining. */
     if (!command || command == cmd_wlan)
@@ -308,6 +369,35 @@ static MRESULT EXPENTRY prompt(HWND wnd, ULONG msg, MPARAM a, MPARAM b)
         WinDismissDlg(wnd, DID_OK);
         return 0;
     }
+    return WinDefDlgProc(wnd, msg, a, b);
+}
+
+/* Without an answer in time, the old mode comes back. */
+static MRESULT EXPENTRY keep_mode(HWND wnd, ULONG msg, MPARAM a, MPARAM b)
+{
+    static u32 start;
+    static int left;
+    if (msg == WM_INITDLG) {
+        start = pm_ticks();
+        left = 0;
+        WinStartTimer(WinQueryAnchorBlock(wnd), wnd, 1, 200);
+        center(wnd);
+        WinSendMsg(wnd, WM_TIMER, MPFROMSHORT(1), 0);
+    } else if (msg == WM_TIMER && SHORT1FROMMP(a) == 1) {
+        int now = HDMI_CONFIRM_SECONDS - (int)((pm_ticks() - start) * 10 / 182);
+        char text[120], mode[32];
+        if (now <= 0)
+            WinDismissDlg(wnd, DID_CANCEL);
+        else if (now != left) {
+            left = now;
+            hdmi_format(mode, sizeof(mode), &mode_wanted);
+            snprintf(text, sizeof(text), "This is %s. Keep it?\nWithout an answer, the old mode is back in %d seconds.",
+                     mode, left);
+            WinSetDlgItemText(wnd, KEEPTEXT, text);
+        }
+        return 0;
+    } else if (msg == WM_DESTROY)
+        WinStopTimer(WinQueryAnchorBlock(wnd), wnd, 1);
     return WinDefDlgProc(wnd, msg, a, b);
 }
 
@@ -464,9 +554,17 @@ static void action(int id)
         start(cmd_boot, WinQueryButtonCheckstate(system_page, ONCE) ? 2 : 1);
         break;
     case SETRATE:
-        strcpy(args[0], selected(system_page, RATE) ? "/70" : "/60");
+        strcpy(args[0], selected(display, RATE) ? "/70" : "/60");
         start(cmd_video, 1);
         break;
+    case USEMODE: {
+        int n = selected(display, MODES);
+        mode_old = mode_now;
+        mode_wanted = n >= 0 && n < monitor.count ? monitor.modes[n] : mode_now;
+        look_wanted = selected(display, FILTER) | (WinQueryButtonCheckstate(display, CRT) ? 4 : 0);
+        start(use_mode, 0);
+        break;
+    }
     case SETSB:
         if (!confirm("Reset the Sound Blaster and change its resources? OS/2 drivers must use the same settings."))
             break;
@@ -489,8 +587,8 @@ static MRESULT EXPENTRY page_proc(HWND wnd, ULONG msg, MPARAM a, MPARAM b)
         action(SHORT1FROMMP(a));
         return 0;
     }
-    if (msg == WM_CONTROL && SHORT1FROMMP(a) == LIST && SHORT2FROMMP(a) == LN_ENTER) {
-        action(USE);
+    if (msg == WM_CONTROL && SHORT2FROMMP(a) == LN_ENTER && (SHORT1FROMMP(a) == LIST || SHORT1FROMMP(a) == MODES)) {
+        action(SHORT1FROMMP(a) == LIST ? USE : USEMODE);
         return 0;
     }
     return WinDefDlgProc(wnd, msg, a, b);
@@ -519,13 +617,15 @@ static MRESULT EXPENTRY manager(HWND wnd, ULONG msg, MPARAM a, MPARAM b)
         files = page(FILES, "SD card");
         network = page(NETWORK, "Network");
         sound = page(SOUND, "Sound");
+        display = page(DISPLAY, "Display");
         system_page = page(SYSTEMPAGE, "System");
         choices(sound, MODEL, models, 3);
         choices(sound, IRQNUM, irqs, 4);
         choices(sound, DMA8, channels, 3);
         choices(sound, DMA16, channels, 6);
         choices(system_page, BOOT, boot_names, 3);
-        choices(system_page, RATE, rates, 2);
+        choices(display, RATE, rates, 2);
+        choices(display, FILTER, (const char **)hdmi_filters, 3);
         WinCheckButton(network, REMEMBER, TRUE);
         WinSendDlgItemMsg(network, PASSWORD, EM_SETTEXTLIMIT, MPFROMSHORT(64), 0);
         center(wnd);
@@ -561,6 +661,13 @@ static MRESULT EXPENTRY manager(HWND wnd, ULONG msg, MPARAM a, MPARAM b)
         result[strcspn(result, "\r\n")] = 0;
         WinSetDlgItemText(wnd, STATUS, cancelled ? "Cancelled" : SHORT1FROMMP(a) ? "Operation failed" :
                           *result ? result : "Ready");
+        if (SHORT1FROMMP(a))
+            return 0;
+        if (command == use_mode && !hdmi_same(&mode_wanted, &mode_old) &&
+            WinDlgBox(HWND_DESKTOP, wnd, keep_mode, 0, KEEP, NULL) != DID_OK) {
+            mode_wanted = mode_old;
+            start(go_back, 0);
+        }
         return 0;
     }
     case WM_CLOSE:
