@@ -73,7 +73,7 @@ If the clock does not start with new settings, the last mode that worked comes b
 
 The display reads DDR3 through its own port of [`ddr_arbiter.sv`](../rtl/memory/ddr_arbiter.sv). It gets a turn of up to 16 lines after every other owner's turn. When a row is late, the others are cut to 2 requests a turn. That covers 1920×1200 with 32 bits (553 MB/s) beside random traffic from all other masters.
 
-On Linux, [`tools/hdmi_view.sh`](../tools/hdmi_view.sh) and [`tools/hdmi_grab.sh`](../tools/hdmi_grab.sh) are optional V4L2/PipeWire helpers for viewing or grabbing 1280×720 frames from a MacroSilicon USB HDMI capture dongle (`HDMI_DEVICE`).
+On Linux, [`tools/hdmi_view.sh`](../tools/hdmi_view.sh) and [`tools/hdmi_grab.sh`](../tools/hdmi_grab.sh) are optional V4L2/PipeWire helpers for viewing or grabbing 1920×1080 frames from a MacroSilicon USB HDMI capture dongle (`HDMI_DEVICE`).
 
 ## Storage
 

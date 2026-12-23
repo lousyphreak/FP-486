@@ -43,7 +43,7 @@ else
     # opening; frame 420 at 60 fps is safely past that.
     tmp=$(mktemp "$out/grab.XXXXXX.jpg")
     ffmpeg -hide_banner -loglevel error -nostdin \
-           -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 60 -i "$device" \
+           -f v4l2 -input_format mjpeg -video_size 1920x1080 -framerate 60 -i "$device" \
            -map 0:v -c copy -bsf:v "noise=drop=lt(n\,420)" -frames:v 1 -update 1 -y "$tmp"
     save "$tmp"
     rm -f "$tmp"

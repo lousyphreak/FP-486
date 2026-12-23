@@ -52,7 +52,7 @@ quiet() {
 }
 
 capture=(ffmpeg -hide_banner -loglevel error -nostats -nostdin
-         -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 60 -i "$device"
+         -f v4l2 -input_format mjpeg -video_size 1920x1080 -framerate 60 -i "$device"
          -map 0:v -c copy -f image2 -update 1 -atomic_writing 1 "$frame")
 
 if (( headless )); then
