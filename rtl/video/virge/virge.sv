@@ -59,10 +59,25 @@ module virge #(
     input  wire [127:0] mem_rdata,
     output wire irq,
     output virge_pkg::ext_config_t config_out,
-    // Display, at the HDMI pixel clock: raster position in, colour out.
+    // The reads of the display, in runs of up to 16 lines. The replies come in order.
+    output wire display_request,
+    input  wire display_ready,
+    output virge_pkg::line_t display_line,
+    output wire [4:0] display_count,
+    input  wire display_reply,
+    input  wire [127:0] display_data,
+    output wire display_urgent,
+    // The video mode only changes during display_restart. See display.sv.
+    input  wire display_restart,
+    input  hdmi_pkg::video_mode_t video_mode,
+    input  display_pkg::filter_t filter,
+    input  wire crt, crt_write,
+    input  wire [4:0] crt_address,
+    input  wire [15:0] crt_data,
+    // At the HDMI pixel clock: raster position in, colour out.
     input  wire pixel_clk, pixel_reset,
-    input  wire [10:0] cx,
-    input  wire [9:0] cy,
+    input  wire [12:0] cx,
+    input  wire [11:0] cy,
     output wire [23:0] rgb,
     output wire underrun,
     // The vertical retrace follows HDMI's; with this set, modes faster than
@@ -337,9 +352,6 @@ module virge #(
     vga_state_t vga_state;
     assign crtc_start_high = vga_state.crtc[12];
     wire vsync_event, vga_irq, double_clock, hdmi_vblank;
-    logic vblank_pixel;
-    always_ff @(posedge pixel_clk) vblank_pixel <= cy >= 10'd720;
-    virge_cdc_single vblank_crossing (.src_in(vblank_pixel), .dest_clk(clk), .dest_out(hdmi_vblank));
     virge_vga_regs #(.CLK_HZ(CLK_HZ)) vga_regs (
         .clk, .reset, .cfg, .io_write, .io_read, .io_port, .io_wdata,
         .io_hit(vga_io_hit), .io_rdata(vga_io_rdata), .latches, .aperture, .state(vga_state), .double_clock,
@@ -429,7 +441,6 @@ module virge #(
     wire [7:0] timeouts [CLIENTS];
     assign timeouts[CLIENT_CPU] = cfg.misc_timeout[7:0];
     assign timeouts[CLIENT_S3D] = cfg.misc_timeout[15:8];
-    assign timeouts[CLIENT_STREAM] = cfg.streams_timeout[15:8];
 
     // Graphics controller, then the CPU port.
     logic gc_rd_valid;
@@ -463,25 +474,25 @@ module virge #(
     );
 
     // ================================================================ display
-    wire stream_urgent;
+    // The streams timeout does not matter: the picture does not go through the MIU.
     virge_display scanout (
-        .clk, .reset, .vga(vga_state), .cfg,
+        .clk, .vga(vga_state), .cfg,
         .primary_control(streams[5'h00]), .primary_fb0(streams[5'h10]), .primary_fb1(streams[5'h11]),
         .primary_stride(streams[5'h12]), .buffer_control(streams[5'h13]), .primary_size(streams[5'h1D]),
         // Every line write the MIU issues, whichever client made it.
         .font_write(mem_stb && mem_we && !mem_stall), .font_line(mem_addr), .font_sel(mem_sel),
         .font_data(mem_wdata),
-        .req_valid(miu_req_valid[CLIENT_STREAM]), .req_ready(miu_req_ready[CLIENT_STREAM]),
-        .req(miu_req[CLIENT_STREAM]), .rsp_valid(miu_rsp_valid[CLIENT_STREAM]), .rsp_data(miu_rsp_data),
-        .urgent(stream_urgent),
-        .pixel_clk, .pixel_reset, .cx, .cy, .pixel_index(dac_index), .pixel_color(dac_color), .rgb, .underrun,
+        .request(display_request), .request_ready(display_ready), .request_address(display_line),
+        .request_count(display_count), .reply(display_reply), .reply_data(display_data), .urgent(display_urgent),
+        .mode(video_mode), .restart(display_restart), .filter, .crt, .crt_write, .crt_address, .crt_data,
+        .vblank(hdmi_vblank), .pixel_clk, .pixel_reset, .cx, .cy, .pixel_index(dac_index), .pixel_color(dac_color), .rgb, .underrun,
         .double_clock
     );
 
     virge_miu #(.OUTSTANDING(OUTSTANDING)) miu (
         .clk, .reset,
         .req_valid(miu_req_valid), .req_ready(miu_req_ready), .req(miu_req),
-        .stream_urgent, .timeout(timeouts),
+        .timeout(timeouts),
         .rsp_valid(miu_rsp_valid), .rsp_data(miu_rsp_data), .write_done(miu_write_done),
         .snoop_valid, .snoop_client, .snoop_line,
         .mem_cyc, .mem_stb, .mem_we, .mem_addr, .mem_sel, .mem_wdata, .mem_stall, .mem_ack, .mem_rdata

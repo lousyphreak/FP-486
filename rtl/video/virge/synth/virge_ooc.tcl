@@ -1,5 +1,5 @@
 # Out-of-context implementation of the ViRGE/DX core on the board's
-# XC7K325T at 100 MHz (the Wishbone clock) and 74.25 MHz (HDMI pixels).
+# XC7K325T at 100 MHz (the Wishbone clock) and 154 MHz (HDMI pixels at 1920x1200).
 #
 #   vivado -mode batch -source virge_ooc.tcl -tclargs <virge dir> <rtl files...>
 #
@@ -13,9 +13,9 @@ foreach f [lrange $argv 1 end] { lappend files [file join $dir $f] }
 read_verilog -sv $files
 synth_design -top virge -part xc7k325tffg676-1 -mode out_of_context -flatten_hierarchy rebuilt
 create_clock -period 10.000 -name clk [get_ports clk]
-# The HDMI pixel clock, 74.25 MHz. The two domains meet only in the
-# synchronisers and handshakes of virge_cdc.sv.
-create_clock -period 13.468 -name pixel_clk [get_ports pixel_clk]
+# The HDMI pixel clock at 1920x1200. The two domains meet only in the
+# synchronisers and handshakes of display_sync.sv.
+create_clock -period 6.493 -name pixel_clk [get_ports pixel_clk]
 set_clock_groups -asynchronous -group clk -group pixel_clk
 report_utilization -file utilization_synth.rpt
 opt_design

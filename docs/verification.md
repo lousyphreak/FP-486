@@ -21,7 +21,9 @@ Individual test targets and mutation suites:
 | --- | --- |
 | `make loader-test` | `flash_loader.sv` against a SPI flash model through the RAM arbiter and cache into a DDR3 model, with CPU and ISA DMA accesses to the loaded BIOS images. |
 | `make cache-test` | `ram_cache.sv` and `ddr_write_buffer.sv` (both 64-line and board-sized 16,384-line 2-way) against a memory model with random stalls/latency, verifying data and fabric-clock hit/miss/post latencies. |
-| `make arbiter-test` | `ddr_arbiter.sv` with random RAM cache, video, and synth traffic: checks field routing, ACK routing, starvation bounds (two 16-request turns), and locked CPU priority. |
+| `make arbiter-test` | `ddr_arbiter.sv` with random RAM cache, video, synth and display traffic: checks field routing, ACK routing, starvation bounds of every master, the display's share when it is late, and locked CPU priority. |
+| `make display-bandwidth-test` | The display's reads at 1920×1200 with 32 bits against ten loads from the other masters, on the real DDR3 controller with its PHY replaced. Every row must arrive within its line. |
+| `make vga-test` | The board's VGA and the HDMI output's port `554h`: 20,000 random register sets must give the same picture settings as the ViRGE's display, small pictures in five formats must match pixel for pixel, and a CPU reset must bring 720p back. |
 | `make dma-test` / `dma-mutate` | Dual 8237A ISA DMA behind I/O decode, RAM arbiter, and cache with snoop model vs. an 8237A reference across 8 parallel seeds + port fuzzing. `dma-mutate` injects 29 RTL faults. |
 | `make pci-test` | `pci_config.sv` behind `wb_io_decode.sv` with random dword/partial `CF8h`/`CFCh` traffic, BAR4/NIC relocation, and command enable bits. |
 | `make net-test` | `rtl8029.sv` + Pico mailbox + link PHY vs. a pin-level Pico model (`net.c`), testing PROM/EEPROM, remote DMA widths, address/broadcast/multicast/promiscuous filters, runts, ring wrap/full, WLAN commands, and Pico disconnect recovery (4 seeds). |

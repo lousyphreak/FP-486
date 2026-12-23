@@ -16,6 +16,9 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
     input  wire         nic_io_enable,
     output wire         pace_cyc,
     input  wire [31:0]  pace_rdata,
+    // Video mode of the HDMI output (video_output)
+    output wire         video_port_cyc,
+    input  wire [31:0]  video_port_rdata,
     output wire         nic_cyc,
     input  wire         nic_ack,
     input  wire [31:0]  nic_rdata,
@@ -37,7 +40,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
     output wire [31:0]  rdata
 );
     typedef struct packed {
-        logic vga, vga_timing, vesa, vga_status, pace;
+        logic vga, vga_timing, vesa, vga_status, pace, video_port;
         logic pic, pic_elcr, pit_system, pit, rtc, dma_page, dma, mixer, opl, dsp, mpu, sc55, sbcfg, pico;
         logic fast_a20, kbd, com_baud, com, sd, perf, ide_cmd, ide_ctrl, fdc, pci, bm, cd, nic;
         logic [1:0] cd_region;
@@ -54,6 +57,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
                                 port_addr[15:4] == 12'h03d || d.vga_timing || d.vesa);
         // Local dword ports use the same one-cycle reply as VGA status.
         d.pace = VGA_ENABLED && port_addr[15:4] == 12'h057 && port_addr[3:2] != 3 && &sel;
+        d.video_port = VGA_ENABLED && port_addr == 16'h0554 && &sel;
         d.vga_status = VGA_ENABLED && port_addr == 16'h0524;
         d.pic_elcr = port_addr == 16'h04d0 && |sel[1:0];
         d.pic = ((port_addr == 16'h0020 || port_addr == 16'h00a0) && |sel[1:0]) || d.pic_elcr;
@@ -113,6 +117,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
     assign vga_timing_port = d.vga_timing;
     assign vesa_port = d.vesa;
     assign pace_cyc = cyc && d.pace;
+    assign video_port_cyc = cyc && d.video_port;
     wire vga_status = d.vga_status;
     assign vga_cyc = cyc && vga_selected;
     wire pic_selected = d.pic;
@@ -194,6 +199,7 @@ module wb_io_decode #(parameter bit VGA_ENABLED = 1'b1, parameter bit VIRGE = 1'
                    cd_selected ? cd_rdata :
                    pci_selected ? pci_rdata :
                    d.pace ? pace_rdata :
+                   d.video_port ? video_port_rdata :
                    vga_status ? {30'b0, vga_frame_visible, vga_underrun} :
                    vga_selected ? vga_rdata :
                    com_selected ? com_rdata :

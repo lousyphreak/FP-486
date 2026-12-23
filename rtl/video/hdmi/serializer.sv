@@ -1,8 +1,7 @@
 module serializer
 #(
     parameter int NUM_CHANNELS = 3,
-    parameter real VIDEO_RATE,
-    parameter bit XILINX_TMDS_INVERT = 1'b0
+    parameter real VIDEO_RATE
 )
 (
     input logic clk_pixel,
@@ -18,12 +17,9 @@ module serializer
         `ifndef ALTERA_RESERVED_QIS
             // https://www.xilinx.com/support/documentation/user_guides/ug471_7Series_SelectIO.pdf
             logic tmds_plus_clock [NUM_CHANNELS:0];
-            assign {tmds_clock, tmds} = {tmds_plus_clock[3], tmds_plus_clock[2],
-                                        tmds_plus_clock[1], tmds_plus_clock[0]};
+            assign tmds_plus_clock = '{tmds_clock, tmds[2], tmds[1], tmds[0]};
             logic [9:0] tmds_internal_plus_clock [NUM_CHANNELS:0];
-            localparam logic [9:0] POLARITY = {10{XILINX_TMDS_INVERT}};
-            assign tmds_internal_plus_clock = '{10'b0000011111 ^ POLARITY,
-                tmds_internal[2] ^ POLARITY, tmds_internal[1] ^ POLARITY, tmds_internal[0] ^ POLARITY};
+            assign tmds_internal_plus_clock = '{10'b0000011111, tmds_internal[2], tmds_internal[1], tmds_internal[0]};
             logic [1:0] cascade [NUM_CHANNELS:0];
 
             // this is requried for OSERDESE2 to work
@@ -114,7 +110,7 @@ module serializer
             endgenerate
         `endif
     `elsif GW_IDE
-        OSER10 gwSer0(
+        OSER10 gwSer0( 
             .Q( tmds[ 0 ] ),
             .D0( tmds_internal[ 0 ][ 0 ] ),
             .D1( tmds_internal[ 0 ][ 1 ] ),
@@ -130,7 +126,7 @@ module serializer
             .FCLK( clk_pixel_x5 ),
             .RESET( reset ) );
 
-        OSER10 gwSer1(
+        OSER10 gwSer1( 
           .Q( tmds[ 1 ] ),
           .D0( tmds_internal[ 1 ][ 0 ] ),
           .D1( tmds_internal[ 1 ][ 1 ] ),
@@ -146,7 +142,7 @@ module serializer
           .FCLK( clk_pixel_x5 ),
           .RESET( reset ) );
 
-        OSER10 gwSer2(
+        OSER10 gwSer2( 
           .Q( tmds[ 2 ] ),
           .D0( tmds_internal[ 2 ][ 0 ] ),
           .D1( tmds_internal[ 2 ][ 1 ] ),
@@ -161,9 +157,9 @@ module serializer
           .PCLK( clk_pixel ),
           .FCLK( clk_pixel_x5 ),
           .RESET( reset ) );
-
+          
         assign tmds_clock = clk_pixel;
-
+  
     `else
         logic [9:0] tmds_reversed [NUM_CHANNELS-1:0];
         genvar i, j;

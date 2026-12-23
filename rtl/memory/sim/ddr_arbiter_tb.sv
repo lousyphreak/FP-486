@@ -1,5 +1,5 @@
 // The DDR3 port arbiter beside a copy of the previous two-master owner logic,
-// which must match while the SC-55 master is idle.
+// which must match while the SC-55 and the display are idle.
 module ddr_arbiter_tb (
     input  wire         clk, reset,
     input  wire         ram_cyc, ram_stb, ram_offer, ram_lock, ram_we,
@@ -19,6 +19,9 @@ module ddr_arbiter_tb (
     input  wire [15:0]  sc55_sel,
     input  wire [127:0] sc55_wdata,
     output wire         sc55_stall, sc55_ack,
+    input  wire         display_cyc, display_stb, display_urgent,
+    input  wire [27:4]  display_addr,
+    output wire         display_stall, display_ack,
     output wire         ctl_cyc, ctl_stb, ctl_we,
     output wire [27:4]  ctl_addr,
     output wire [15:0]  ctl_sel,

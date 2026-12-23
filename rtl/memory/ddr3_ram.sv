@@ -21,6 +21,11 @@ module ddr3_ram (
     input  wire [127:0] sc55_wdata,
     output wire         sc55_stall, sc55_ack,
     output wire [127:0] sc55_rdata,
+    // The reads of the display.
+    input  wire         display_cyc, display_stb, display_urgent,
+    input  wire [27:4]  display_addr,
+    output wire         display_stall, display_ack,
+    output wire [127:0] display_rdata,
     output wire         ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write,
     output wire         ddr_reply_we,
     output wire         perf_hit, perf_fill, perf_read_drain, perf_write_drain,
@@ -45,6 +50,7 @@ module ddr3_ram (
     assign ddr_reply_we = ddr_ack_id[1];
     assign video_rdata = ddr_rdata;
     assign sc55_rdata = ddr_rdata;
+    assign display_rdata = ddr_rdata;
     assign ddr_full_write = &ddr_sel;
 
     ram_cache cache (
@@ -69,6 +75,7 @@ module ddr3_ram (
         .video_stall, .video_ack,
         .sc55_cyc, .sc55_stb, .sc55_we, .sc55_addr, .sc55_sel, .sc55_wdata,
         .sc55_stall, .sc55_ack,
+        .display_cyc, .display_stb, .display_urgent, .display_addr, .display_stall, .display_ack,
         .ctl_cyc(controller_cyc), .ctl_stb(controller_stb), .ctl_we(controller_we),
         .ctl_addr(controller_addr), .ctl_sel(controller_sel), .ctl_wdata(controller_wdata),
         .ctl_aux(controller_aux), .ctl_stall(controller_stall), .ctl_ack(controller_ack),

@@ -22,15 +22,10 @@
 // their own rate (70 Hz in VGA's text and 320x200 modes). A reset clears it.
 module video_virge #(
     parameter int WB_HZ = 100_000_000,
-    parameter bit HDMI_INVERT = 1'b1,
     parameter logic [27:22] VRAM_BASE = 6'h3e
 ) (
-    input  wire clk, clock_ready, ref_clk, cpu_reset,
-    output wire pixel_clk, pixel_reset, opl_clk,
+    input  wire clk, clock_ready, cpu_reset,
     output wire [7:0] crtc_start_high,
-    // The 48 kHz mix from hdmi_audio, on pixel_clk, for the HDMI audio packets.
-    input  wire audio_clk,
-    input  wire [15:0] audio_samples [1:0],
     input  wire io_cyc, io_stb, io_we,
     input  wire [15:2] io_addr,
     input  wire [3:0] io_sel,
@@ -59,18 +54,24 @@ module video_virge #(
     output wire [127:0] ddr_wdata,
     input  wire ddr_stall, ddr_ack,
     input  wire [127:0] ddr_rdata,
-    output wire underrun,
-    output wire [2:0] hdmi_p, hdmi_n,
-    output wire hdmi_clk_p, hdmi_clk_n
+    // The reads of the display
+    output wire display_cyc, display_stb, display_urgent,
+    output wire [27:4] display_addr,
+    input  wire display_stall, display_ack,
+    input  wire [127:0] display_rdata,
+    // The raster of video_output
+    input  wire pixel_clk, pixel_reset, display_restart,
+    input  wire hdmi_pkg::video_mode_t video_mode,
+    input  wire display_pkg::filter_t filter,
+    input  wire crt, crt_write,
+    input  wire [4:0] crt_address,
+    input  wire [15:0] crt_data,
+    input  wire [12:0] cx,
+    input  wire [11:0] cy,
+    output wire [23:0] rgb,
+    output wire underrun
 );
     import virge_pkg::*;
-    wire [10:0] cx;
-    wire [9:0] cy;
-    wire [23:0] rgb;
-    video_output #(.HDMI_INVERT(HDMI_INVERT)) output_stage (
-        .clock_ready, .ref_clk, .pixel_clk, .pixel_reset, .opl_clk, .audio_clk, .audio_samples,
-        .rgb, .cx, .cy, .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
-    );
 
     // ============================================================ host port
     typedef enum logic [1:0] {IDLE, ISSUE, READ, ACK} state_t;
@@ -144,7 +145,14 @@ module video_virge #(
     end
 
     // ================================================================= core
-    virge_pkg::line_t line;
+    virge_pkg::line_t line, display_line;
+    wire display_request, display_ready;
+    wire [4:0] display_count;
+    display_port display_reads (
+        .clk, .reset(!clock_ready), .request(display_request), .request_ready(display_ready),
+        .request_address({VRAM_BASE, display_line}), .request_count(display_count),
+        .cyc(display_cyc), .stb(display_stb), .addr(display_addr), .stall(display_stall), .ack(display_ack)
+    );
     assign ddr_addr = {VRAM_BASE, line};
     virge #(.CLK_HZ(WB_HZ)) core (
         .clk, .reset(cpu_reset),
@@ -154,6 +162,9 @@ module video_virge #(
         .mem_cyc(ddr_cyc), .mem_stb(ddr_stb), .mem_we(ddr_we), .mem_addr(line), .mem_sel(ddr_sel),
         .mem_wdata(ddr_wdata), .mem_stall(ddr_stall), .mem_ack(ddr_ack), .mem_rdata(ddr_rdata),
         .crtc_start_high, .irq, .config_out(),
+        .display_request, .display_ready, .display_line, .display_count, .display_reply(display_ack),
+        .display_data(display_rdata), .display_urgent, .display_restart, .video_mode,
+        .filter, .crt, .crt_write, .crt_address, .crt_data,
         .pixel_clk, .pixel_reset, .cx, .cy, .rgb, .underrun, .emulate_refresh
     );
 endmodule

@@ -3,13 +3,12 @@
 // single-line writes with byte enables. The arbiter grants one client at a
 // time. Once another client waits, the owner keeps the grant until its
 // timeout (MM8208/MM820C, in clocks) expires; the next owner is the
-// highest-priority waiter: primary stream when urgent, CPU, S3d engine, then
-// primary stream. Grants change only between requests, so a client's replies
+// highest-priority waiter: CPU, then S3d engine. The primary stream has its
+// own port to memory (virge_display.sv). Grants change only between requests, so a client's replies
 // stay in order. Granted requests pass through a two-entry queue, so the
 // DDR3 stall never reaches a client combinationally. The issue stage expands
 // runs into consecutive lines, keeps up to OUTSTANDING lines in flight and
-// routes each acknowledge back through a tag queue. 64 lines cover a 32 bpp
-// 640-pixel row inside one HDMI line even at 400 clocks of DDR3 latency.
+// routes each acknowledge back through a tag queue.
 module virge_miu #(
     parameter int OUTSTANDING = 64
 ) (
@@ -17,7 +16,6 @@ module virge_miu #(
     input  wire [virge_pkg::CLIENTS-1:0] req_valid,
     output logic [virge_pkg::CLIENTS-1:0] req_ready,
     input  virge_pkg::mem_request_t req [virge_pkg::CLIENTS],
-    input  wire stream_urgent,
     input  wire [7:0] timeout [virge_pkg::CLIENTS],
     // Read data returns in request order per client. Clients reserve room
     // for a run before requesting it, so these are never refused.
@@ -37,7 +35,7 @@ module virge_miu #(
     input  wire [127:0] mem_rdata
 );
     import virge_pkg::*;
-    localparam int TAG_WIDTH = 3;
+    localparam int TAG_WIDTH = 2;
 
     // ---------------------------------------------------------------- grant
     client_t owner;
@@ -60,10 +58,7 @@ module virge_miu #(
         candidates = owner_valid && req_valid[owner] && |others && timed_out ? others : req_valid;
         pick_valid = |req_valid;
         if (owner_continues) pick = owner;
-        else if (candidates[CLIENT_STREAM] && stream_urgent) pick = CLIENT_STREAM;
-        else if (candidates[CLIENT_CPU]) pick = CLIENT_CPU;
-        else if (candidates[CLIENT_S3D]) pick = CLIENT_S3D;
-        else pick = CLIENT_STREAM;
+        else pick = candidates[CLIENT_CPU] ? CLIENT_CPU : CLIENT_S3D;
     end
 
     typedef struct packed {
@@ -148,8 +143,8 @@ module virge_miu #(
         .clk, .reset, .push(accepted), .push_data({issue_we, issue_client}), .full(tags_full),
         .pop(mem_ack), .pop_data(tag_head), .empty(tags_empty), .count()
     );
-    wire tag_we = tag_head[2];
-    wire [1:0] tag_client = tag_head[1:0];
+    wire tag_we = tag_head[1];
+    wire tag_client = tag_head[0];
 
     always_ff @(posedge clk) begin
         rsp_data <= mem_rdata;
@@ -161,8 +156,8 @@ module virge_miu #(
             snoop_valid <= 1'b0;
         end else begin
             for (int c = 0; c < CLIENTS; c++) begin
-                rsp_valid[c] <= mem_ack && !tag_we && tag_client == 2'(c);
-                write_done[c] <= mem_ack && tag_we && tag_client == 2'(c);
+                rsp_valid[c] <= mem_ack && !tag_we && tag_client == 1'(c);
+                write_done[c] <= mem_ack && tag_we && tag_client == 1'(c);
             end
             snoop_valid <= accepted && issue_we;
         end

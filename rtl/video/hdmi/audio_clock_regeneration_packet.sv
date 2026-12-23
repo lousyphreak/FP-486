@@ -4,12 +4,12 @@
 // See HDMI 1.4b Section 5.3.3
 module audio_clock_regeneration_packet
 #(
-    parameter real VIDEO_RATE = 25.2E6,
     parameter int AUDIO_RATE = 48e3
 )
 (
     input logic clk_pixel,
     input logic clk_audio,
+    input logic reset,
     output logic clk_audio_counter_wrap = 0,
     output logic [23:0] header,
     output logic [55:0] sub [3:0]
@@ -33,25 +33,35 @@ begin
         clk_audio_counter <= clk_audio_counter + 1'd1;
 end
 
-logic [1:0] clk_audio_counter_wrap_synchronizer_chain = 2'd0;
+// clk_audio may be asynchronous to clk_pixel, so the first stage must not be used directly.
+(* ASYNC_REG = "TRUE" *) logic [2:0] clk_audio_counter_wrap_synchronizer_chain = 3'd0;
 always_ff @(posedge clk_pixel)
-    clk_audio_counter_wrap_synchronizer_chain <= {internal_clk_audio_counter_wrap, clk_audio_counter_wrap_synchronizer_chain[1]};
+    clk_audio_counter_wrap_synchronizer_chain <= {internal_clk_audio_counter_wrap, clk_audio_counter_wrap_synchronizer_chain[2:1]};
 
-localparam bit [19:0] CYCLE_TIME_STAMP_COUNTER_IDEAL = 20'(int'(VIDEO_RATE * int'(N) / 128 / AUDIO_RATE));
-localparam int CYCLE_TIME_STAMP_COUNTER_WIDTH = $clog2(20'(int'(real'(CYCLE_TIME_STAMP_COUNTER_IDEAL) * 1.1))); // Account for 10% deviation in audio clock
-
+// CTS is measured: it is the number of pixel clocks in N / 128 audio clocks. It therefore follows any pixel clock.
 logic [19:0] cycle_time_stamp = 20'd0;
-logic [CYCLE_TIME_STAMP_COUNTER_WIDTH-1:0] cycle_time_stamp_counter = CYCLE_TIME_STAMP_COUNTER_WIDTH'(0);
+logic [19:0] cycle_time_stamp_counter = 20'd0;
+// The first interval after a reset is incomplete, so it must not be sent.
+logic cycle_time_stamp_counter_valid = 1'b0;
 always_ff @(posedge clk_pixel)
 begin
-    if (clk_audio_counter_wrap_synchronizer_chain[1] ^ clk_audio_counter_wrap_synchronizer_chain[0])
+    if (reset)
     begin
-        cycle_time_stamp_counter <= CYCLE_TIME_STAMP_COUNTER_WIDTH'(0);
-        cycle_time_stamp <= {(20-CYCLE_TIME_STAMP_COUNTER_WIDTH)'(0), cycle_time_stamp_counter + CYCLE_TIME_STAMP_COUNTER_WIDTH'(1)};
-        clk_audio_counter_wrap <= !clk_audio_counter_wrap;
+        cycle_time_stamp_counter <= 20'd0;
+        cycle_time_stamp_counter_valid <= 1'b0;
+    end
+    else if (clk_audio_counter_wrap_synchronizer_chain[1] ^ clk_audio_counter_wrap_synchronizer_chain[0])
+    begin
+        cycle_time_stamp_counter <= 20'd0;
+        cycle_time_stamp_counter_valid <= 1'b1;
+        if (cycle_time_stamp_counter_valid)
+        begin
+            cycle_time_stamp <= cycle_time_stamp_counter + 20'd1;
+            clk_audio_counter_wrap <= !clk_audio_counter_wrap;
+        end
     end
     else
-        cycle_time_stamp_counter <= cycle_time_stamp_counter + CYCLE_TIME_STAMP_COUNTER_WIDTH'(1);
+        cycle_time_stamp_counter <= cycle_time_stamp_counter + 20'd1;
 end
 
 // "An HDMI Sink shall ignore bytes HB1 and HB2 of the Audio Clock Regeneration Packet header."

@@ -38,9 +38,23 @@ source [file join $project_dir constraints cpu_placement.tcl]
 # 48 kHz. Vivado keeps periods in single precision, which holds 20833.334
 # to within a picosecond but not 20833.333.
 create_clock -name audio_sample -period 20833.334 [get_pins -hier -filter {NAME =~ */audio_clock_q_reg/Q}]
+# The serial clock of 1920x1200 is faster than BUFIO's 1.408 ns rating. It works
+# on this board up to 770 MHz, so accept it up to there. No paths are timed with
+# this clock, only that rating, so declaring it at the rating hides nothing else.
+set serial_pin [get_pins hdmi_output/clocks/mmcm/CLKOUT0]
+set serial_period [get_property PERIOD [get_clocks -of_objects $serial_pin]]
+if {$serial_period < 1.298} {
+    error "The serial clock period of $serial_period ns is shorter than what was tested (1.299 ns)"
+}
+# Vivado warns that this replaces the clock it derived.
+set_msg_config -id {Constraints 18-1056} -string {{serial_clock}} -suppress
+set_msg_config -id {Timing 38-3} -string {{hdmi_output/clocks/mmcm/CLKOUT0}} -suppress
+create_clock -name serial_clock -period 1.409 $serial_pin
 set pixel_clock [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */pixel_buffer/O}]]
 set opl_clock [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */opl_buffer/O}]]
-set_clock_groups -asynchronous -group [get_clocks audio_sample] -group $pixel_clock
+# The samples change half a period before the clock edge that takes them.
+set_clock_groups -asynchronous -group [get_clocks audio_sample]
+set_false_path -to [get_pins {hdmi_output/clocks/pixel_reset_sync_reg[*]/PRE hdmi_output/clocks/locked_sync_reg[0]/D}]
 # The config and row buses stay stable across a full CDC handshake.
 # Bound their routing time independently of the unrelated clock edges.
 set wb_period [get_property PERIOD $wb_clock]
@@ -48,7 +62,6 @@ set_max_delay -datapath_only $wb_period -from $wb_clock -to $pixel_clock
 set_max_delay -datapath_only $wb_period -from $pixel_clock -to $wb_clock
 set_max_delay -datapath_only $wb_period -from $wb_clock -to $opl_clock
 set_max_delay -datapath_only $wb_period -from $opl_clock -to $wb_clock
-set_max_delay -datapath_only [get_property PERIOD $pixel_clock] -from $opl_clock -to $pixel_clock
 # The Pico link is the only logic on the 200 MHz reference clock. It hands
 # buffers to and from the fabric with toggles synchronized in two registers,
 # and the data that goes with a toggle holds until the next one. Bound each

@@ -11,8 +11,8 @@ package virge_pkg;
     // Memory clients. Databook 7.5 orders them primary stream (high), CPU,
     // S3d engine, primary stream (low); the stream's urgency picks its slot.
     // The secondary stream, cursor, LPB and DMA slots are not built.
-    typedef enum logic [1:0] {CLIENT_CPU, CLIENT_S3D, CLIENT_STREAM} client_t;
-    localparam int CLIENTS = 3;
+    typedef enum logic {CLIENT_CPU, CLIENT_S3D} client_t;
+    localparam int CLIENTS = 2;
 
     // A client request: a read run of 1-16 consecutive lines, or one line
     // written with byte enables. Runs never cross a 2 KiB DDR3 row.

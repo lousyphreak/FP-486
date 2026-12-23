@@ -7,7 +7,7 @@ FP-486 is a Kintex-7 FPGA motherboard, PCI chipset, and peripheral suite for a r
 ## Features
 
 - **CPU, Memory & Chipset:** Real 3.3 V PGA-169 486 at 33.3 MHz, 224 MiB DDR3 RAM behind a 2-way 256 KiB cache with a write-combining buffer, dual AT 8237A ISA DMA with hardware cache snooping, Intel i440FX + PIIX3 PCI chipset, and SeaBIOS loaded from quad-SPI flash at reset. Press **Del** or **F2** for [BIOS Setup](docs/software.md#bios-setup).
-- **Video:** S3 ViRGE/DX (`86C375`) 2D/3D PCI accelerator (`VIDEO=virge`, default, runs S3's video BIOS) or standalone VGA/VESA (`VIDEO=vga`, SeaVGABIOS), scaled to 1280×720 60 Hz HDMI.
+- **Video:** S3 ViRGE/DX (`86C375`) 2D/3D PCI accelerator (`VIDEO=virge`, default, runs S3's video BIOS) or standalone VGA/VESA (`VIDEO=vga`, SeaVGABIOS), scaled to HDMI at 1280×720, or any mode of the monitor up to 1920×1200 at 60 Hz.
 - **Storage:** Up to two ATA-4 hard disks on primary IDE with SFF-8038i bus-master DMA (`HDD` and `HDD2` in `FP486.CFG`), secondary IDE ATAPI CD-ROM with streaming Red Book CD-DA audio (`CD.CUE`/`CD.ISO`, PicoRV32 firmware), and 82077AA floppy controller (`FDD.IMG`), all backed by contiguous images on a FAT32 microSD card.
 - **Sound & MIDI:** Switchable Sound Blaster 16 / Pro 2 / 2.0 DSP + CT1745 mixer + OPL3, intelligent-mode MPU-401, PC speaker, PS/2 keyboard volume keys, and cycle-accurate Roland SC-55 (Mk I/Mk II/ST) and MT-32 / CM-32L / LAPC-I synths (from user-supplied ROM dumps), resampled and mixed into 48 kHz HDMI audio.
 - **Network & I/O:** Realtek RTL8029AS (PCI NE2000) bridged over the Pico 2 W's 2.4 GHz Wi-Fi radio, COM1 16550 UART over USB CDC, dedicated SeaBIOS serial console, dual PS/2 + dual USB-A host (translated to PS/2), and RX8130CE RTC with CR2032 backup.
@@ -143,7 +143,7 @@ FP-486 is licensed under the **GNU General Public License v3.0** ([LICENSE](LICE
 | ATAPI CD-ROM firmware (86Box port) | `firmware/cdrom/` | GPL-2.0-or-later |
 | SeaBIOS & SeaVGABIOS | `firmware/seabios/` | LGPL-3.0 / GPL-3.0 |
 | [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8f756ad) POST and Setup | `firmware/seabios/src/award.c`, `award_logo.h` | LGPL-3.0 |
-| HDMI transmitter (`hdl-util/hdmi`) | `rtl/video/hdmi/` | MIT / Apache-2.0 |
+| HDMI transmitter (`hdl-util/hdmi`, with runtime video modes) | `rtl/video/hdmi/` | MIT / Apache-2.0 |
 | PicoRV32 | `rtl/cpu/picorv32.v` | ISC |
 | Pico SDK & `picotool` | `firmware/pico/pico-sdk/`, `picotool/` (submodules) | BSD-3-Clause |
 | Pico DirtyJTAG & Pico-PIO-USB | `firmware/pico/pico-dirtyJtag/`, `pico-pio-usb/` (submodules) | MIT |

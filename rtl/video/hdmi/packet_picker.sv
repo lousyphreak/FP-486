@@ -3,8 +3,6 @@
 
 module packet_picker
 #(
-    parameter int VIDEO_ID_CODE = 4,
-    parameter real VIDEO_RATE = 0,
     parameter bit IT_CONTENT = 1'b0,
     parameter int AUDIO_BIT_WIDTH = 0,
     parameter int AUDIO_RATE = 0,
@@ -16,6 +14,8 @@ module packet_picker
     input logic clk_pixel,
     input logic clk_audio,
     input logic reset,
+    input logic [6:0] video_id_code,
+    input logic [1:0] rgb_quantization_range,
     input logic video_field_end,
     input logic packet_enable,
     input logic [4:0] packet_pixel_counter,
@@ -48,7 +48,7 @@ assign subs[0][3] = 56'dX;
 
 // Audio Clock Regeneration Packet
 logic clk_audio_counter_wrap;
-audio_clock_regeneration_packet #(.VIDEO_RATE(VIDEO_RATE), .AUDIO_RATE(AUDIO_RATE)) audio_clock_regeneration_packet (.clk_pixel(clk_pixel), .clk_audio(clk_audio), .clk_audio_counter_wrap(clk_audio_counter_wrap), .header(headers[1]), .sub(subs[1]));
+audio_clock_regeneration_packet #(.AUDIO_RATE(AUDIO_RATE)) audio_clock_regeneration_packet (.clk_pixel(clk_pixel), .clk_audio(clk_audio), .reset(reset), .clk_audio_counter_wrap(clk_audio_counter_wrap), .header(headers[1]), .sub(subs[1]));
 
 // Audio Sample packet
 localparam bit [3:0] SAMPLING_FREQUENCY = AUDIO_RATE == 32000 ? 4'b0011
@@ -71,9 +71,10 @@ begin
     audio_sample_word_transfer_control <= !audio_sample_word_transfer_control;
 end
 
-logic [1:0] audio_sample_word_transfer_control_synchronizer_chain = 2'd0;
+// clk_audio may be asynchronous to clk_pixel, so the first stage must not be used directly.
+(* ASYNC_REG = "TRUE" *) logic [2:0] audio_sample_word_transfer_control_synchronizer_chain = 3'd0;
 always_ff @(posedge clk_pixel)
-    audio_sample_word_transfer_control_synchronizer_chain <= {audio_sample_word_transfer_control, audio_sample_word_transfer_control_synchronizer_chain[1]};
+    audio_sample_word_transfer_control_synchronizer_chain <= {audio_sample_word_transfer_control, audio_sample_word_transfer_control_synchronizer_chain[2:1]};
 
 logic sample_buffer_current = 1'b0;
 logic [1:0] samples_remaining = 2'd0;
@@ -108,6 +109,12 @@ begin
         else
             samples_remaining <= samples_remaining + 1'd1;
     end
+
+    if (reset) // Do not mix samples from before and after the reset
+    begin
+        samples_remaining <= 2'd0;
+        sample_buffer_ready <= 1'b0;
+    end
 end
 
 logic [23:0] audio_sample_word_packet [3:0] [1:0];
@@ -132,9 +139,8 @@ audio_sample_packet #(.SAMPLING_FREQUENCY(SAMPLING_FREQUENCY), .WORD_LENGTH({{WO
 
 
 auxiliary_video_information_info_frame #(
-    .VIDEO_ID_CODE(7'(VIDEO_ID_CODE)),
     .IT_CONTENT(IT_CONTENT)
-) auxiliary_video_information_info_frame(.header(headers[130]), .sub(subs[130]));
+) auxiliary_video_information_info_frame(.clk_pixel(clk_pixel), .video_id_code(video_id_code), .rgb_quantization_range(rgb_quantization_range), .header(headers[130]), .sub(subs[130]));
 
 
 source_product_description_info_frame #(.VENDOR_NAME(VENDOR_NAME), .PRODUCT_DESCRIPTION(PRODUCT_DESCRIPTION), .SOURCE_DEVICE_INFORMATION(SOURCE_DEVICE_INFORMATION)) source_product_description_info_frame(.header(headers[131]), .sub(subs[131]));
@@ -159,6 +165,8 @@ begin
         auxiliary_video_information_info_frame_sent <= 1'b0;
         source_product_description_info_frame_sent <= 1'b0;
         packet_type <= 8'dx;
+        if (reset)
+            last_clk_audio_counter_wrap <= clk_audio_counter_wrap; // Do not send a CTS from before the reset
     end
     else if (packet_enable)
     begin

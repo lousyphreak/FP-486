@@ -1,5 +1,4 @@
 module qmtech_486 #(
-    parameter bit HDMI_INVERT = 1'b0,
     // The display: the board's VGA with its VESA extension (0), or the S3
     // ViRGE/DX with its 2D and 3D engine (1, rtl/video/virge). The video BIOS
     // in the flash's firmware area must match: SeaVGABIOS or an S3 BIOS.
@@ -38,11 +37,11 @@ module qmtech_486 #(
     import memory_map_pkg::*;
     localparam int WB_HZ = 100_000_000;
 
-    wire wb_clk, cmd_clk, ddr_clk, ref_clk, clock_ready, kbd_restart, shadow_busy, pico_boot_wait;
+    wire wb_clk, cmd_clk, ddr_clk, ref_clk, opl_clk, clock_ready, kbd_restart, shadow_busy, pico_boot_wait;
     wire sample_bus, launch_reply, complete_reply;
     qmtech_clocks clocks (
         .clk50, .restart_cpu(kbd_restart), .hold_reset(shadow_busy || pico_boot_wait),
-        .wb_clk, .cmd_clk, .ddr_clk, .ref_clk, .clock_ready, .cpu_clk, .cpu_reset,
+        .wb_clk, .cmd_clk, .ddr_clk, .ref_clk, .opl_clk, .clock_ready, .cpu_clk, .cpu_reset,
         .sample_bus, .launch_reply, .complete_reply
     );
 
@@ -157,6 +156,9 @@ module qmtech_486 #(
     wire [27:4] sc55_addr;
     wire [15:0] sc55_sel;
     wire [127:0] sc55_wdata, sc55_rdata;
+    wire display_cyc, display_stb, display_urgent, display_stall, display_ack;
+    wire [27:4] display_addr;
+    wire [127:0] display_rdata;
     wire ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write;
     wire ddr_reply_we;
     wire perf_hit, perf_fill, perf_read_drain, perf_write_drain;
@@ -216,6 +218,7 @@ module qmtech_486 #(
         .video_stall, .video_ack, .video_rdata,
         .sc55_cyc, .sc55_stb, .sc55_we, .sc55_addr, .sc55_sel, .sc55_wdata,
         .sc55_stall, .sc55_ack, .sc55_rdata,
+        .display_cyc, .display_stb, .display_urgent, .display_addr, .display_stall, .display_ack, .display_rdata,
         .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_reply_we,
         .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,
         .ddr3_ck_p, .ddr3_ck_n, .ddr3_reset_n, .ddr3_cke, .ddr3_odt,
@@ -315,14 +318,14 @@ module qmtech_486 #(
     wire card_active, fdc_read_only;
     wire [7:0] fdc_dor;
     wire vga_io_cyc, vga_io_ack, vga_io_stall, vga_underrun, vga_frame_visible, vga_timing_port, vesa_port;
-    wire [31:0] vga_io_rdata, pace_rdata;
-    wire pace_cyc;
+    wire [31:0] vga_io_rdata, pace_rdata, video_port_rdata;
+    wire pace_cyc, video_port_cyc;
     wb_io_decode #(.VIRGE(VIRGE)) io_bus (
         .clk(wb_clk), .reset(cpu_reset), .cyc(io_cyc), .stb(io_stb),
         .load(io_load), .load_addr(bridge_io_addr), .load_sel(bridge_io_sel), .bmiba, .bm_io_enable,
         .nic_base, .nic_io_enable, .nic_cyc, .nic_ack, .nic_rdata,
         .com_cyc, .com_baud_port, .pic_cyc, .pic_elcr_port, .pit_cyc, .pit_system_port, .rtc_cyc,
-        .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc, .pace_cyc, .pace_rdata,
+        .kbd_cyc, .fast_a20_port, .sd_cyc, .perf_cyc, .pace_cyc, .pace_rdata, .video_port_cyc, .video_port_rdata,
         .com_ack, .pic_ack, .pit_ack, .rtc_ack, .kbd_ack, .sd_ack, .perf_ack,
         .com_rdata, .pic_rdata, .pit_rdata, .rtc_rdata, .kbd_rdata, .sd_rdata, .perf_rdata,
         .vga_cyc(vga_io_cyc), .vga_ack(vga_io_ack), .vga_rdata(vga_io_rdata),
@@ -392,7 +395,7 @@ module qmtech_486 #(
         .tx(), .byte_valid(midi_byte_valid), .byte_data(midi_byte)
     );
 
-    wire pixel_clk, pixel_reset, opl_clk, fm_valid;
+    wire fm_valid;
     wire signed [15:0] fm_pcm [1:0];
     // The SC-55 or MT-32 family synth survives CPU resets. Its output
     // reaches the mixer's line input through the resampler.
@@ -453,7 +456,7 @@ module qmtech_486 #(
     );
     wire opl_legacy_alias = {io_addr, 2'b00} == 16'h0228;
     sbpro_fm #(.WB_HZ(WB_HZ)) fm (
-        .clk(wb_clk), .reset(cpu_reset), .opl_clk, .pixel_clk,
+        .clk(wb_clk), .reset(cpu_reset), .opl_clk,
         .cyc(opl_cyc), .stb(io_stb), .we(io_we),
         .sel(opl_legacy_alias ? {2'b00, io_sel[1:0]} : io_sel), .wdata(io_wdata),
         .ack(opl_ack), .rdata(opl_rdata), .sample_valid(fm_valid), .sample_pcm(fm_pcm)
@@ -474,7 +477,7 @@ module qmtech_486 #(
     wire audio_clk;
     wire [15:0] audio_samples [1:0];
     hdmi_audio audio (
-        .wb_clk, .speaker, .pixel_clk, .pixel_reset, .controls(mixer_controls), .board_mute,
+        .clk(wb_clk), .reset(!clock_ready), .speaker, .controls(mixer_controls), .board_mute,
         .fm_valid, .fm_pcm, .voice_request, .voice_valid, .voice_pcm, .line_request, .line_valid, .line_pcm,
         .cd_request, .cd_valid, .cd_pcm, .audio_clk, .samples(audio_samples)
     );
@@ -494,10 +497,25 @@ module qmtech_486 #(
         .sel(mem_sel), .crtc_start_high, .hold(pace_hold)
     );
 
+    wire pixel_clk, pixel_reset, display_restart, crt, crt_write;
+    hdmi_pkg::video_mode_t video_mode;
+    display_pkg::filter_t filter;
+    wire [4:0] crt_address;
+    wire [15:0] crt_data;
+    wire [12:0] cx;
+    wire [11:0] cy;
+    wire [23:0] rgb;
+    video_output hdmi_output (
+        .clk(wb_clk), .reset(!clock_ready), .ref_clk, .cpu_reset,
+        .io_write(video_port_cyc && io_stb && io_we), .io_wdata, .io_rdata(video_port_rdata),
+        .pixel_clk, .pixel_reset, .restart(display_restart), .mode(video_mode),
+        .filter, .crt, .crt_write, .crt_address, .crt_data, .underrun(vga_underrun),
+        .audio_clk, .audio_samples, .rgb, .cx, .cy, .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
+    );
+
     if (VIRGE) begin : virge
-        video_virge #(.WB_HZ(WB_HZ), .HDMI_INVERT(HDMI_INVERT), .VRAM_BASE(VESA_VRAM_BASE[27:22])) device (
-            .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
-            .audio_clk, .audio_samples,
+        video_virge #(.WB_HZ(WB_HZ), .VRAM_BASE(VESA_VRAM_BASE[27:22])) device (
+            .clk(wb_clk), .clock_ready, .cpu_reset,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr, .io_sel, .io_wdata,
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
             .crtc_start_high, .mem_cyc(vga_mem_cyc), .mem_stb(device_stb), .mem_we, .mem_lock, .mem_addr, .mem_sel, .mem_wdata,
@@ -506,15 +524,15 @@ module qmtech_486 #(
             .cfg_wdata(video_cfg_wdata), .cfg_ack(video_cfg_ack), .cfg_rdata(video_cfg_rdata), .irq(video_irq),
             .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
             .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
-            .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun),
-            .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
+            .ddr_ack(video_ack), .ddr_rdata(video_rdata),
+            .display_cyc, .display_stb, .display_urgent, .display_addr, .display_stall, .display_ack, .display_rdata,
+            .pixel_clk, .pixel_reset, .display_restart, .video_mode, .filter, .crt, .crt_write, .crt_address, .crt_data,
+            .cx, .cy, .rgb, .underrun(vga_underrun)
         );
         assign vga_frame_visible = 1'b1;
     end else begin : vga
-        vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(1'b1),
-                      .HDMI_INVERT(HDMI_INVERT)) device (
-            .clk(wb_clk), .clock_ready, .ref_clk, .cpu_reset, .pixel_clk, .pixel_reset, .opl_clk,
-            .audio_clk, .audio_samples,
+        vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(1'b1)) device (
+            .clk(wb_clk), .clock_ready, .cpu_reset,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr(io_addr[5:2]), .io_sel, .io_wdata,
             .io_timing_port(vga_timing_port), .io_vesa_port(vesa_port),
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
@@ -523,8 +541,10 @@ module qmtech_486 #(
             .mem_stall(device_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
             .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
             .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
-            .ddr_ack(video_ack), .ddr_rdata(video_rdata), .underrun(vga_underrun), .frame_visible(vga_frame_visible),
-            .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
+            .ddr_ack(video_ack), .ddr_rdata(video_rdata),
+            .display_cyc, .display_stb, .display_urgent, .display_addr, .display_stall, .display_ack, .display_rdata,
+            .pixel_clk, .pixel_reset, .display_restart, .video_mode, .filter, .crt, .crt_write, .crt_address, .crt_data,
+            .cx, .cy, .rgb, .underrun(vga_underrun), .frame_visible(vga_frame_visible)
         );
         assign {video_cfg_ack, video_cfg_rdata, video_irq} = '0;
     end

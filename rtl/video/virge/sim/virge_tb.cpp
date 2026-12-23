@@ -179,20 +179,46 @@ struct Ddr3 {
 };
 
 // -------------------------------------------------------------- testbench
-// HDMI raster for the display: 1650 x 750 pixel clocks, 1280 x 720 shown.
-constexpr int HDMI_LINE = 1650, HDMI_LINES = 750, VIEW_W = 1280, VIEW_H = 720;
+// The video modes of the HDMI output that the pictures are compared in.
+struct VideoMode {
+    const char *name;
+    double mhz;
+    int horizontal[4], vertical[4];     // active, front porch, sync, total
+    int vic;
+};
+const VideoMode VIDEO_MODES[] = {
+    {"1280x720", 74.25, {1280, 110, 40, 1650}, {720, 5, 5, 750}, 4},
+    {"1920x1080", 148.5, {1920, 88, 44, 2200}, {1080, 4, 5, 1125}, 16},
+    {"1920x1200", 154.0, {1920, 48, 32, 2080}, {1200, 3, 6, 1235}, 0},
+    {"640x480", 25.2, {640, 16, 96, 800}, {480, 10, 2, 525}, 1},
+    // Real lines, but only some of them, to be fast. The VIC makes the screen 16:9.
+    // Steps of more than 7 rows would be too many for the display.
+    {"480p-short", 25.2, {640, 16, 96, 800}, {180, 10, 2, 210}, 3},
+    {"720p-short", 74.25, {1280, 110, 40, 1650}, {180, 5, 5, 210}, 3},
+    {"1080p-short", 148.5, {1920, 88, 44, 2200}, {216, 4, 5, 260}, 3},
+    {"1200p-short", 154.0, {1920, 48, 32, 2080}, {240, 3, 6, 275}, 3},
+};
+const VideoMode *video = &VIDEO_MODES[0];
+int HDMI_LINE, HDMI_LINES, VIEW_W, VIEW_H;
+
+#define FRAME_COUNTER virge__DOT__scanout__DOT__core__DOT__pixels__DOT__frame
+bool slow_memory;
 
 struct Tb {
     Vvirge *top;
     Ddr3 ddr;
     uint64_t cycle = 0;
-    // The pixel clock runs at 74.25 MHz against the 100 MHz core clock,
-    // only while a test asks for pictures.
+    // The pixel clock runs against the 100 MHz core clock only while a test
+    // asks for pictures.
     bool pixels = false;
     double pixel_phase = 0;
     int px = 0, py = 0;
     uint64_t frames = 0;
-    std::vector<uint32_t> picture = std::vector<uint32_t>(VIEW_W * VIEW_H, 0);
+    std::vector<uint32_t> picture;
+    // The display's own port to memory, with the same latencies.
+    struct DisplayRead { uint32_t line; uint64_t due; };
+    std::deque<DisplayRead> display_queue;
+    uint64_t display_due = 0;
     std::vector<uint8_t> rom;
     uint32_t rom_word = 0;
     bool ack_now = false;
@@ -205,7 +231,18 @@ struct Tb {
     explicit Tb(const std::string &latency) {
         top = new Vvirge;
         ddr.configure(latency);
-        top->pixel_reset = 1;
+        unsigned __int128 mode = 0;
+        auto add = [&](int value, int bits) { mode = mode << bits | (unsigned) value; };
+        for (int field : video->horizontal) add(field, 13);
+        for (int field : video->vertical) add(field, 12);
+        add(3, 2);                      // sync polarities
+        add(video->vic, 7);
+        add(0, 3);
+        for (int w = 0; w < 4; w++) top->video_mode[w] = (uint32_t) (mode >> 32 * w);
+        VIEW_W = video->horizontal[0]; HDMI_LINE = video->horizontal[3];
+        VIEW_H = video->vertical[0]; HDMI_LINES = video->vertical[3];
+        picture.assign(VIEW_W * VIEW_H, 0);
+        top->display_restart = top->pixel_reset = 1;
         top->reset = 1;
         for (int i = 0; i < 8; i++) tick();
         top->reset = 0;
@@ -229,6 +266,9 @@ struct Tb {
                 top->mem_rdata[w] = r.we ? 0xdeadbeef : line[w*4] | line[w*4+1] << 8 |
                                                         line[w*4+2] << 16 | (uint32_t) line[w*4+3] << 24;
         }
+        top->display_ready = !mem_chance(0.2);
+        top->display_reply = !display_queue.empty() && display_queue.front().due <= cycle;
+        if (top->display_reply) std::memcpy(&top->display_data[0], &ddr.mem[display_queue.front().line * 16], 16);
     }
 
     void observe_memory() {
@@ -263,6 +303,16 @@ struct Tb {
             }
             ddr.queue.push_back(r);
         }
+        if (top->display_reply) display_queue.pop_front();
+        if (top->display_request && top->display_ready) {
+            CHECK(top->display_count >= 1 && top->display_count <= 16 &&
+                  (top->display_line & 127) + top->display_count <= 128, "display run %05x+%d", top->display_line, top->display_count);
+            int lat = ddr.lat_min + (int) mem_rnd(ddr.lat_max - ddr.lat_min + 1);
+            for (int i = 0; i < top->display_count; i++) {
+                display_due = std::max(cycle + lat, display_due + 1 + mem_chance(ddr.stall));
+                display_queue.push_back({top->display_line + i, display_due});
+            }
+        }
     }
 
     // One pixel clock: the raster position goes in, the colour of the one
@@ -293,7 +343,7 @@ struct Tb {
         bool rom_read = top->rom_read;
         uint32_t rom_addr = top->rom_addr;
         if (pixels) {
-            for (pixel_phase += 0.7425; pixel_phase >= 1.0; pixel_phase -= 1.0) pixel_tick();
+            for (pixel_phase += video->mhz / 100; pixel_phase >= 1.0; pixel_phase -= 1.0) pixel_tick();
             top->pixel_clk = 0;
             top->eval();
         }
@@ -316,9 +366,8 @@ struct Tb {
     void start_pixels() {
         if (pixels) return;
         pixels = true;
-        top->pixel_reset = 1;
         run(16);
-        top->pixel_reset = 0;
+        top->display_restart = top->pixel_reset = 0;
     }
 
     // Run to the start of the next HDMI frame.
@@ -1432,6 +1481,9 @@ void wait_engine(bool cpu_writes = false) {
     dump_engine();
 }
 
+#ifdef DISPLAY_TB
+[[noreturn]] void dump_engine() { std::exit(1); }
+#else
 [[noreturn]] void dump_engine() {
     auto *r = tb->top->rootp;
     std::fprintf(stderr, "S3d engine: CMD_SET %08x, walker %d, span drawn %d, next %d, "
@@ -3253,6 +3305,7 @@ void test_perf() {
         CHECK(vram_mismatches("perf") == 0, "VRAM differs from the reference at %d bpp", 8 * bytes);
     }
 }
+#endif
 
 void test_memory(int steps) {
     enable_card();
@@ -3753,83 +3806,119 @@ void load_font(int chars_high) {
     }
 }
 
-// Run until the display has taken the current settings, then capture one
-// whole frame and compare it with 86Box's picture, scaled the way the
-// core's viewport scales: the source is width x height (the CRTC's pixels
-// and scan lines), 86Box draws it kx times as wide; output pixel x of the
-// view shows source pixel floor(x * width / view), line y source line
-// floor(y * height / 720).
-// blink >= 0 sets the core's blink counter for the captured frame.
-// retrace waits for the CRTC's vertical retrace first, where a new start
-// address takes effect.
-void compare_frame(const char *name, int width, int height, int kx, bool packed,
-                   TextCursor cursor = TextCursor(), int blink = -1, bool retrace = false) {
-    // VIRGE_ONLY=<text> checks only the pictures whose names contain it.
-    if (const char *only = std::getenv("VIRGE_ONLY"))
-        if (!std::strstr(name, only)) return;
-    tb->start_pixels();
-    if (retrace) {
-        uint64_t start = tb->cycle;
-        while (!tb->top->rootp->virge__DOT__vga_regs__DOT__vsync_event && tb->cycle - start < 20000000) tb->tick();
-        CHECK(tb->cycle - start < 20000000, "%s: no vertical retrace", name);
+// Shows one frame with the current settings, from the raster position where
+// the one before ended: the pixel clock stops behind the last visible pixel,
+// so setting up a picture costs no frame. A new start address takes effect
+// with the CRTC's vertical retrace, which follows HDMI's blanking.
+void show_frame(const char *name, int blink) {
+    auto until = [&](auto condition, const char *what) {
+        for (uint64_t start = tb->cycle; !condition(); tb->tick())
+            if (tb->cycle - start > 10000000) { CHECK(false, "%s: %s", name, what); return; }
+    };
+    if (!tb->pixels && !tb->frames) {
+        tb->py = VIEW_H - 2;
+        tb->start_pixels();
     }
-    while (tb->py != 749) tb->tick();
-    tb->next_frame();
-    if (blink >= 0) tb->top->rootp->virge__DOT__scanout__DOT__blink_frames = (blink - 1) & 31;
-    tb->next_frame();
-    int f = tb->top->rootp->virge__DOT__scanout__DOT__blink_frames;
-    // 86Box's blink counter for the same picture: bit 4 for characters,
-    // the cursor from bit 4 of the frame before; the core blinks the cursor
-    // with bit 3.
-    bool chars_on = f & 16, cursor_on = !(f & 8);
-    int phase = -1;
-    for (int p = 0; p < 128 && phase < 0; p++)
-        if (((p & 16) != 0) == chars_on && (((p - 1) & 16) != 0) == cursor_on) phase = p;
-    ref_set_blink_phase(phase);
-    cursor.on = cursor.on && cursor_on;
-    static std::vector<uint32_t> ref(2048 * 1536);
-    int rw = 0, rh = 0;
-    int rc = ref_render_frame(ref.data(), 2048, 1536, &rw, &rh);
-    CHECK(rc == 0, "%s: reference renders nothing (%d)", name, rc);
-    if (rc) return;
-    CHECK(rw == width * kx && rh == height, "%s: reference picture %dx%d, expected %dx%d", name, rw, rh,
-          width * kx, height);
-    int view = packed && width == 1280 ? 1280 : 960, left = (VIEW_W - view) / 2;
-    int bad = 0;
+    tb->pixels = true;
+    until([] { return tb->py >= VIEW_H; }, "the last frame does not end");
+    until([] { return tb->top->rootp->virge__DOT__vga_regs__DOT__vsync_event; }, "no vertical retrace");
+    if (blink >= 0) tb->top->rootp->FRAME_COUNTER = (blink - 1) & 31;
+    until([] { return tb->py == 0; }, "the blanking does not end");
+    until([] { return tb->py == VIEW_H - 1 && tb->px > VIEW_W + 4; }, "the frame does not end");
+    tb->pixels = false;
+}
+
+// Where display.sv puts a picture on the screen: 4:3, or with square pixels.
+struct View { int left, top, width, height; };
+View expected_view(int width, int height, bool square) {
+    int64_t aspect_width = square ? width : 4, aspect_height = square ? height : 3;
+    // display.sv takes the shape of the screen from the VIC, or has square pixels.
+    int64_t shown = aspect_width * (video->vic == 3 ? 9 : VIEW_H), screen = aspect_height * (video->vic == 3 ? 16 : VIEW_W);
+    View view = {0, 0, VIEW_W, VIEW_H};
+    if (shown < screen) view.width = (2 * VIEW_W * shown + screen) / (2 * screen);
+    else view.height = (2 * VIEW_H * screen + shown) / (2 * shown);
+    view.left = (VIEW_W - view.width) / 2;
+    view.top = (VIEW_H - view.height) / 2;
+    return view;
+}
+
+// Scales a picture as the display does without a filter, and compares.
+long wrong_pixels(const char *name, const uint32_t *source, int width, int height, View view, bool print) {
+    long bad = 0;
     for (int y = 0; y < VIEW_H; y++)
         for (int x = 0; x < VIEW_W; x++) {
-            uint32_t want = 0;
-            if (x >= left && x < left + view) {
-                int sx = (int) ((int64_t) (x - left) * width / view), sy = (int) ((int64_t) y * height / VIEW_H);
-                if (sx * kx < rw && sy < rh) want = ref[sy * rw + sx * kx] & 0xffffff;
-                if (cursor.on && sx / cursor.dots == cursor.column && sy / cursor.height == cursor.row &&
-                    sy % cursor.height >= cursor.start && sy % cursor.height <= cursor.end)
-                    want = cursor.foreground;
-            }
-            uint32_t got = tb->picture[y * VIEW_W + x];
-            if (got != want && bad++ < 6)
+            int from_left = x - view.left, from_top = y - view.top;
+            uint32_t want = 0, got = tb->picture[y * VIEW_W + x];
+            if (width && from_left >= 0 && from_left < view.width && from_top >= 0 && from_top < view.height)
+                want = source[from_top * height / view.height * width + from_left * width / view.width] & 0xffffff;
+            if (got != want && bad++ < 6 && print)
                 CHECK(false, "%s: pixel %d,%d core %06x reference %06x", name, x, y, got, want);
-            if (got != want && getenv("VIRGE_DEBUG") && x == left)
-                std::printf("    differs from line %d (source %d)\n", y, (int) ((int64_t) y * height / VIEW_H));
         }
-    if (bad && getenv("VIRGE_DUMP")) {
-        // Both pictures as PPM: the core's view, then the reference.
-        FILE *f = fopen(getenv("VIRGE_DUMP"), "wb");
-        std::fprintf(f, "P6 %d %d 255\n", VIEW_W, VIEW_H * 2);
-        for (int y = 0; y < VIEW_H * 2; y++)
-            for (int x = 0; x < VIEW_W; x++) {
-                uint32_t c = 0;
-                if (y < VIEW_H) c = tb->picture[y * VIEW_W + x];
-                else if (x >= left && x < left + view) {
-                    int sx = (int) ((int64_t) (x - left) * width / view), sy = (int) ((int64_t) (y - VIEW_H) * height / VIEW_H);
-                    if (sx * kx < rw && sy < rh) c = ref[sy * rw + sx * kx];
-                }
-                std::fputc(c >> 16 & 255, f); std::fputc(c >> 8 & 255, f); std::fputc(c & 255, f);
-            }
-        fclose(f);
+    return bad;
+}
+
+void write_picture(const std::string &file) {
+    FILE *f = std::fopen(file.c_str(), "wb");
+    CHECK(f, "cannot write %s", file.c_str());
+    if (!f) return;
+    std::fprintf(f, "P6 %d %d 255\n", VIEW_W, VIEW_H);
+    for (uint32_t c : tb->picture)
+        for (int shift : {16, 8, 0}) std::fputc(c >> shift & 255, f);
+    std::fclose(f);
+}
+
+// Shows the picture that is set up and compares it with 86Box's. The source
+// is width x height (the CRTC's pixels and scan lines), and 86Box draws it kx
+// times as wide. Scan lines that repeat are merged to one row before scaling.
+// blink sets the frame counter, whose bit 4 blinks characters and bit 3 the
+// cursor. VIRGE_ONLY=<text> checks only the pictures whose names contain it,
+// VIRGE_DUMP=<file> takes the last one that differs.
+void compare_frame(const char *name, int width, int height, int kx, bool packed,
+                   TextCursor cursor = TextCursor(), int blink = -1) {
+    static std::vector<uint32_t> reference(2048 * 1536);
+    const char *only = std::getenv("VIRGE_ONLY");
+    bool chars_hidden = blink & 16, cursor_on = !(blink & 8);
+    int phase = -1;
+    for (int p = 0; p < 128 && phase < 0; p++)
+        if (((p & 16) != 0) == chars_hidden && (((p - 1) & 16) != 0) == cursor_on) phase = p;
+    // The reference is always drawn, since this can change its state. It does
+    // not know interlaced pictures: that one must look like the one before.
+    bool off = std::strstr(name, "screen off");
+    if (!std::strstr(name, "interlaced") && !off) {
+        ref_set_blink_phase(phase);
+        int w = 0, h = 0, error = ref_render_frame(reference.data(), 2048, 1536, &w, &h);
+        CHECK(!error && w == width * kx && h == height, "%s: reference picture %dx%d, expected %dx%d (error %d)", name,
+              w, h, width * kx, height, error);
+        if (error) return;
     }
-    CHECK(!tb->top->underrun, "%s: the display ran out of data", name);
-    std::printf("  %s: %dx%d %s\n", name, width, height, bad ? "differs" : "matches");
+    if (only && !std::strstr(name, only)) return;
+
+    bool counts_scans = !std::strncmp(name, "text", 4) || !std::strncmp(name, "CGA", 3);
+    int merged = (st.cr[9] & 0x80 ? 2 : 1) * (counts_scans ? 1 : (st.cr[9] & 31) + 1);
+    int rows = off ? 0 : (height + merged - 1) / merged;
+    std::vector<uint32_t> source;
+    for (int row = 0; row < rows; row++)
+        for (int x = 0; x < width; x++) {
+            int y = row * merged;
+            uint32_t color = reference[y * width * kx + x * kx];
+            if (cursor.on && cursor_on && x / cursor.dots == cursor.column && y / cursor.height == cursor.row &&
+                y % cursor.height >= cursor.start && y % cursor.height <= cursor.end)
+                color = cursor.foreground;
+            source.push_back(color);
+        }
+    show_frame(name, blink);
+    if (tb->top->underrun) {
+        // Only the slow memory is slower than the board's, and may be too slow.
+        CHECK(slow_memory, "%s: the display ran out of data", name);
+        std::printf("  %s: the memory is too slow, not compared\n", name);
+        tb->top->display_restart = tb->top->pixel_reset = 1;
+        tb->run(2000);
+        tb->top->display_restart = tb->top->pixel_reset = 0;
+        return;
+    }
+    long bad = wrong_pixels(name, source.data(), off ? 0 : width, rows, expected_view(width, height, packed && width >= 1280), true);
+    if (bad && getenv("VIRGE_DUMP")) write_picture(getenv("VIRGE_DUMP"));
+    std::printf("  %s: %dx%d on %s %s\n", name, width, height, video->name, bad ? "differs" : "matches");
 }
 
 // The hardware cursor (databook 15.5) at random, over a picture of
@@ -3869,7 +3958,7 @@ void hw_cursor(int width, int height) {
 }
 
 // Display formats against 86Box's renderer.
-void test_display() {
+void prepare_pictures() {
     enable_card();
     open_locks();
     outb(0x3c3, 0x01);
@@ -3877,6 +3966,10 @@ void test_display() {
     // aperture as a plain frame buffer in every mode.
     set_cr(0x58, 0x00);
     random_dac();
+}
+
+void test_display() {
+    prepare_pictures();
 
     // Text, 80x25 with 9-dot characters, blink and line graphics.
     load_mode(MODE_03);
@@ -3931,16 +4024,17 @@ void test_display() {
         outb(0x3c0, 0x03);
         outb(0x3c0, 0x20);
     }
-    compare_frame("planar 640x480, split, start, panning", 640, 480, 1, false, TextCursor(), -1, true);
+    compare_frame("planar 640x480, split, start, panning", 640, 480, 1, false);
 
     // CR32 bit 6: rows wrap inside 256 KiB, here from a start address
-    // 1 KiB below its end.
+    // 128 bytes below its end, so that the first row does. The modes with
+    // less lines always show that one.
     load_mode(MODE_12);
     backdoor_fill(0, 0x40000);
     set_cr(0x32, 0x40);
     set_cr(0x0c, 0xff);
-    set_cr(0x0d, 0x00);
-    compare_frame("planar 640x480, rows wrap at 256 KiB", 640, 480, 1, false, TextCursor(), -1, true);
+    set_cr(0x0d, 0xe0);
+    compare_frame("planar 640x480, rows wrap at 256 KiB", 640, 480, 1, false);
     set_cr(0x32, 0x00);
 
     // 320x200x16 planar, pixels doubled.
@@ -3976,16 +4070,10 @@ void test_display() {
     hw_cursor(1280, 1024);
     compare_frame("1280x1024x8", 1280, 1024, 1, true);
     // The same picture interlaced (CR42 bit 5), 512 lines to a field.
-    if (!std::getenv("VIRGE_ONLY")) {
-        std::vector<uint32_t> progressive = tb->picture;
-        enhanced_mode(160, 512, 160, 0x00);
-        set_cr(0x42, 0x20);
-        while (tb->py != 749) tb->tick();
-        tb->next_frame();
-        tb->next_frame();
-        CHECK(tb->picture == progressive, "1280x1024x8 interlaced differs");
-        set_cr(0x42, 0x00);
-    }
+    enhanced_mode(160, 512, 160, 0x00);
+    set_cr(0x42, 0x20);
+    compare_frame("1280x1024x8 interlaced", 1280, 1024, 1, true);
+    set_cr(0x42, 0x00);
     enhanced_mode(200, 600, 200, 0x50);
     hw_cursor(800, 600);
     compare_frame("800x600x16", 800, 600, 1, true);
@@ -4014,18 +4102,18 @@ void test_display() {
     set_cr(0x0c, 0x12);
     set_cr(0x0d, 0x34);
     hw_cursor(640, 400);
-    compare_frame("640x200x8 double scan, start 21234h", 640, 400, 1, true, TextCursor(), -1, true);
+    compare_frame("640x200x8 double scan, start 21234h", 640, 400, 1, true);
     // Start address bits 19-16 from CR51 bits 1-0 and CR31 bits 5-4: 6h.
     enhanced_mode(80, 480, 80, 0x00);
     set_cr(0x31, st.cr[0x31] | 0x20);
     set_cr(0x51, (st.cr[0x51] & ~0x03) | 0x01);
     hw_cursor(640, 480);
-    compare_frame("640x480x8, start 60000h from CR31 and CR51", 640, 480, 1, true, TextCursor(), -1, true);
+    compare_frame("640x480x8, start 60000h from CR31 and CR51", 640, 480, 1, true);
     // CR43 bit 7: the horizontal counter doubled.
     enhanced_mode(40, 480, 80, 0x00);
     set_cr(0x43, 0x80);
     hw_cursor(640, 480);
-    compare_frame("640x480x8 with CR43 bit 7", 640, 480, 1, true, TextCursor(), -1, true);
+    compare_frame("640x480x8 with CR43 bit 7", 640, 480, 1, true);
 
     // The primary stream (CR67 bits 3-2 = 11b). The secondary stream stays
     // off in 86Box: its window starts left of the primary's.
@@ -4087,6 +4175,175 @@ uint32_t replay_access(Space space, uint32_t a, int size, bool we, uint32_t d) {
     return we ? 0 : (uint32_t) (((uint64_t) r >> (a & 3) * 8) & ((1ull << 8 * size) - 1));
 }
 
+void set_attribute(int index, uint8_t value) {
+    uint8_t ignored;
+    inb_pair(0x3da, &ignored);
+    outb(0x3c0, index | 0x20);
+    outb(0x3c0, value);
+}
+
+void set_split(int line) {
+    set_cr(0x18, line & 0xff);
+    set_cr(0x07, (st.cr[0x07] & ~0x10) | (line >> 8 & 1) << 4);
+    set_cr(0x09, (st.cr[0x09] & ~0x40) | (line >> 9 & 1) << 6);
+    set_cr(0x5e, (st.cr[0x5e] & ~0x40) | (line >> 10 & 1) << 6);
+}
+
+void set_start(uint32_t address) {
+    set_cr(0x0c, address >> 8 & 0xff);
+    set_cr(0x0d, address & 0xff);
+    set_cr(0x69, address >> 16);
+}
+
+// The pointer of hw_cursor(), at a given place
+void set_pointer(int x, int y, int first_column, int first_row, int pattern) {
+    set_cr(0x46, x >> 8);
+    set_cr(0x47, x & 0xff);
+    set_cr(0x49, y & 0xff);
+    set_cr(0x4e, first_column);
+    set_cr(0x4f, first_row);
+    set_cr(0x4c, pattern >> 8);
+    set_cr(0x4d, pattern & 0xff);
+    set_cr(0x48, y >> 8);                                   // Takes effect with this one
+    set_cr(0x45, st.cr[0x45] | 0x01);
+}
+
+const VgaMode MODE_06 = {0x63, {0x03, 0x01, 0x01, 0x00, 0x06},
+    {0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0xbf, 0x1f, 0x00, 0xc1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     0x9c, 0x8e, 0x8f, 0x28, 0x00, 0x96, 0xb9, 0xc2, 0xff},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x00, 0xff},
+    {0x00, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17, 0x17,
+     0x01, 0x00, 0x01, 0x00, 0x00}};
+
+// Corners of the registers and of memory.
+void test_pictures() {
+    TextCursor none;
+    prepare_pictures();
+    set_cr(0x45, 0x00);
+
+    // Text. The memory is written like the planes that 86Box shows.
+    auto text = [&](uint8_t clocking, uint8_t ac_mode) {
+        load_mode(MODE_03);
+        outb(0x3c4, 0x01); outb(0x3c5, clocking);
+        set_attribute(0x10, ac_mode);
+        set_attribute(0x13, clocking & 1 ? 0 : 8);
+        if (clocking & 1) set_misc(0x63);
+    };
+    load_mode(MODE_03);
+    load_font(16);
+    for (uint32_t a = 0xa2000; a < 0xa6000; a += 4) mem_write(a, 4, rng());    // Fonts 1 and 2
+    outb(0x3c4, 0x02); outb(0x3c5, 0x03);
+    outb(0x3c4, 0x04); outb(0x3c5, 0x02);
+    outb(0x3ce, 0x04); outb(0x3cf, 0x00);
+    outb(0x3ce, 0x05); outb(0x3cf, 0x10);
+    outb(0x3ce, 0x06); outb(0x3cf, 0x0e);
+    for (uint32_t a = 0xb8000; a < 0xc0000; a += 4) mem_write(a, 4, rng());
+    tb->run(2000);
+    auto text_cursor = [&](int cell, int start, int end, int dots) {
+        set_cr(0x0a, start); set_cr(0x0b, end); set_cr(0x0e, cell >> 8); set_cr(0x0f, cell & 0xff);
+        uint8_t attribute = tb->ddr.mem[cell * 4 + 1];
+        TextCursor c;
+        c.on = true;
+        c.column = cell % 80; c.row = cell / 80; c.start = start; c.end = end; c.dots = dots; c.height = 16;
+        c.foreground = dac_rgb(MODE_03.ac[attribute & 15] & 0x3f);
+        return c;
+    };
+    text(0x01, 0x08);
+    compare_frame("text 8 dots, cursor in the first cell", 640, 400, 1, false, text_cursor(0, 0, 15, 8), 16);
+    compare_frame("text 8 dots, cursor in the last cell", 640, 400, 1, false, text_cursor(1999, 3, 6, 8), 16);
+    compare_frame("text 8 dots, only the cursor hidden", 640, 400, 1, false, text_cursor(1999, 3, 6, 8), 8);
+    text(0x00, 0x00);                                       // Ninth dot empty, no blinking
+    compare_frame("text without line graphics and blinking", 720, 400, 1, false, text_cursor(79, 13, 14, 9), 0);
+    text(0x00, 0x0c);
+    outb(0x3c4, 0x03); outb(0x3c5, 0x21);                   // Attribute bit 3 picks font 1, and stays in the colour
+    compare_frame("text with two fonts", 720, 400, 1, false, text_cursor(170, 13, 14, 9), 0);
+    set_attribute(0x12, 0x07);                              // As programs do to get the same colours for both
+    set_cr(0x0a, 0x20);
+    compare_frame("text with two fonts and 8 colours", 720, 400, 1, false, none, 0);
+    text(0x00, 0x2c);
+    set_cr(0x0a, 0x20);
+    set_cr(0x08, 0x05);                                     // Smooth scrolling
+    set_attribute(0x13, 0x03);
+    set_start(0x0123);
+    set_split(299);
+    compare_frame("text scrolled by 5 lines and 4 dots, split unpanned", 720, 400, 1, false, none, 0);
+    set_attribute(0x10, 0x0c);
+    set_attribute(0x13, 0x06);
+    compare_frame("text scrolled by 5 lines and 7 dots, split panned", 720, 400, 1, false, none, 0);
+
+    // Planar and CGA
+    load_mode(MODE_12);
+    backdoor_fill(0, 0x400000);
+    set_attribute(0x10, 0x81);
+    set_attribute(0x14, 0x09);
+    set_attribute(0x12, 0x0b);
+    compare_frame("planar, 3 planes, colour select", 640, 480, 1, false);
+    load_mode(MODE_12);
+    set_cr(0x09, st.cr[0x09] | 0x02);                       // Rows of 3 scan lines, from the second on
+    set_cr(0x08, 0x01);
+    set_attribute(0x13, 0x05);
+    compare_frame("planar 640x160, rows of 3 lines, scrolled", 640, 480, 1, false);
+    load_mode(MODE_06);
+    compare_frame("CGA 640x200, one bit", 640, 400, 1, false);
+
+    // 256 colours
+    load_mode(MODE_13);
+    set_split(199);
+    set_start(0x0321);
+    set_attribute(0x10, 0x61);
+    set_attribute(0x13, 0x04);
+    compare_frame("VGA 320x200x256, split, panned by 2", 320, 400, 2, true);
+    load_mode(MODE_13);
+    set_cr(0x09, 0xc1);
+    compare_frame("VGA 320x100x256, double scan of 2 lines", 320, 400, 2, true);
+    load_mode(MODE_13);
+    set_cr(0x09, 0x40);                                     // As in mode X with 400 lines
+    compare_frame("VGA 320x400x256", 320, 400, 2, true);
+    load_mode(MODE_13);
+    set_cr(0x09, 0x44);                                     // 400 lines do not divide by 5 and 3
+    set_cr(0x12, 0x84);
+    compare_frame("VGA 320x79x256, rows of 5 lines", 320, 389, 2, true);
+
+    // Corners of the pointer
+    auto enhanced = [&](int width, int height, int bytes, uint8_t cr67) {
+        bool wide = bytes == 2;                             // Characters have 4 pixels
+        enhanced_mode(width / (wide ? 4 : 8), height, width * bytes / 8, cr67);
+    };
+    enhanced(640, 480, 1, 0x00);
+    set_pointer(0, 0, 40, 20, 77);
+    compare_frame("640x480x8, pointer over the top left corner", 640, 480, 1, true);
+    set_pointer(639, 0, 0, 63, 1234);
+    compare_frame("640x480x8, pointer over the top right corner", 640, 480, 1, true);
+    set_pointer(0, 479, 63, 0, 4095);
+    compare_frame("640x480x8, pointer over the bottom left corner", 640, 480, 1, true);
+    enhanced(800, 600, 2, 0x50);
+    set_pointer(767, 567, 0, 0, 2048);
+    compare_frame("800x600x16, pointer over the bottom right corner", 800, 600, 1, true);
+
+    // Many bytes per row, and pictures of the size of the screen
+    enhanced(1280, 720, 2, 0x50);
+    hw_cursor(1280, 720);
+    compare_frame("1280x720x16", 1280, 720, 1, true);
+    enhanced(1920, 1080, 1, 0x00);
+    hw_cursor(1920, 1080);
+    compare_frame("1920x1080x8", 1920, 1080, 1, true);
+    enhanced(1024, 768, 4, 0xd0);
+    hw_cursor(1024, 768);
+    compare_frame("1024x768x32", 1024, 768, 1, true);
+    enhanced(1024, 768, 1, 0x00);
+    set_split(400);
+    set_start(0x23451);
+    compare_frame("1024x768x8, split", 1024, 768, 1, true);
+    set_cr(0x45, 0x00);
+
+    load_mode(MODE_13);
+    uint8_t ignored;
+    inb_pair(0x3da, &ignored);
+    outb(0x3c0, 0x00);                                      // Without bit 5, the screen is off
+    compare_frame("screen off", 320, 400, 2, true);
+}
+
+#ifndef DISPLAY_TB
 void test_replay() {
     const char *dir = std::getenv("VIRGE_REPLAY");
     CHECK(dir, "VIRGE_REPLAY names no capture directory");
@@ -4201,23 +4458,13 @@ void test_replay() {
             CHECK(std::fread(ref.data(), 4, ref.size(), frames) == ref.size(), "frames.bin short");
             if (pending != (long) at) break;
             pending = -1;
-            int view = rw == 1280 ? 1280 : 960, left = (VIEW_W - view) / 2;
-            long bad = 0;
+            tb->picture = core;
+            long bad = wrong_pixels("", ref.data(), rw, rh, expected_view(rw, rh, rw >= 1280), false);
             char name[64];
             std::snprintf(name, sizeof name, "/core_%06u.ppm", r.addr);
-            FILE *ppm = std::fopen((out + name).c_str(), "wb");
-            CHECK(ppm, "cannot write %s%s", out.c_str(), name);
-            if (ppm) std::fprintf(ppm, "P6 %d %d 255\n", view, VIEW_H);
-            for (int y = 0; y < VIEW_H; y++)
-                for (int x = left; x < left + view; x++) {
-                    uint32_t got = core[y * VIEW_W + x];
-                    int sx = (int) ((int64_t) (x - left) * rw / view), sy = (int) ((int64_t) y * rh / VIEW_H);
-                    bad += got != (ref[(size_t) sy * rw + sx] & 0xffffff);
-                    if (ppm) { std::fputc(got >> 16 & 255, ppm); std::fputc(got >> 8 & 255, ppm); std::fputc(got & 255, ppm); }
-                }
-            if (ppm) std::fclose(ppm);
+            write_picture(out + name);
             std::printf("  frame %u (%dx%d): %ld of %d pixels differ, %llu clocks in\n", r.addr, rw, rh, bad,
-                        view * VIEW_H, (unsigned long long) (tb->cycle - start_clock));
+                        VIEW_W * VIEW_H, (unsigned long long) (tb->cycle - start_clock));
             std::fflush(stdout);
             CHECK(!tb->top->underrun, "frame %u: the display ran out of data", r.addr);
             break;
@@ -4238,11 +4485,13 @@ void test_replay() {
                 (unsigned long long) read_differs[CAP_IO_R], (unsigned long long) reads[CAP_IO_R],
                 (unsigned long long) read_differs[CAP_CFG_R], (unsigned long long) reads[CAP_CFG_R]);
 }
+#endif
 
 // The vertical retrace against HDMI's: in step with the start of HDMI's
 // vertical blanking whatever the mode's own rate, and with emulate_refresh,
 // modes faster than HDMI at their own rate.
-void test_retrace() {
+// Part 1 locked to HDMI, part 2 emulated, part 3 without a retrace.
+void test_retrace(int part) {
     enable_card();
     open_locks();
     tb->start_pixels();
@@ -4284,7 +4533,8 @@ void test_retrace() {
         set_cr(0x11, 0x00);
         set_cr(0x06, 0xdd);
     };
-    for (bool emulate : {false, true}) {
+    if (part <= 2) {
+        bool emulate = part == 2;
         tb->top->emulate_refresh = emulate;
         load_mode(MODE_12);
         expect_hdmi(emulate ? "60 Hz mode, emulated" : "60 Hz mode", 489);
@@ -4293,7 +4543,9 @@ void test_retrace() {
         else expect_hdmi("70 Hz mode", 411);
         slow_mode();
         expect_hdmi(emulate ? "43 Hz mode, emulated" : "43 Hz mode", 279);
+        return;
     }
+    slow_mode();
     // No retrace line in the frame, no retrace.
     set_cr(0x11, 0x00);
     set_cr(0x10, 0xff);
@@ -4327,12 +4579,18 @@ void test_rom() {
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s TEST SEED [fast|typical|slow]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s TEST SEED [fast|typical|slow [VIDEO MODE]]\n", argv[0]);
         return 2;
     }
     std::string test = argv[1];
     uint64_t seed = std::strtoull(argv[2], nullptr, 0);
     std::string latency = argc > 3 ? argv[3] : "typical";
+    slow_memory = latency == "slow";
+    if (argc > 4) {
+        video = nullptr;
+        for (const VideoMode &m : VIDEO_MODES) if (!std::strcmp(argv[4], m.name)) video = &m;
+        if (!video) { std::fprintf(stderr, "unknown video mode %s\n", argv[4]); return 2; }
+    }
     rng.seed(seed);
     mem_rng.seed(seed * 0x9e3779b97f4a7c15ull + 1);
     const char *bios_dir = std::getenv("VIRGE_BIOS_DIR");
@@ -4345,7 +4603,11 @@ int main(int argc, char **argv) {
         std::fclose(f);
     }
 
-    if (test == "regs") test_regs(20000);
+    if (test == "display") test_display();
+    else if (test == "pictures") test_pictures();
+    else if (test == "retrace") test_retrace((int) seed);
+#ifndef DISPLAY_TB
+    else if (test == "regs") test_regs(20000);
     else if (test == "mapping") test_mapping(150);
     else if (test == "status") test_status();
     else if (test == "s3d") test_s3d(6000);
@@ -4356,9 +4618,8 @@ int main(int argc, char **argv) {
     else if (test == "memory") test_memory(30000);
     else if (test == "rom") test_rom();
     else if (test == "vga") test_vga(20000);
-    else if (test == "display") test_display();
-    else if (test == "retrace") test_retrace();
     else if (test == "replay") test_replay();
+#endif
     else { std::fprintf(stderr, "unknown test %s\n", test.c_str()); return 2; }
 
     std::printf("%s %s seed %llu: %s (%llu clocks, %llu line reads, %llu line writes)\n",

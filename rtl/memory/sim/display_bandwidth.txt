@@ -1,0 +1,10 @@
++ram=0
++ram=-1
++ram=1 +writes=30
++ram=1 +writes=100
++ram=1 +video=1 +sc55=1
++ram=1 +video=1 +sc55=1 +writes=50
++ram=8 +video=16 +sc55=1 +writes=30
++ram=-1 +video=16 +sc55=-1 +writes=30
++ram=-1 +video=1 +sc55=-1 +writes=50
++ram=16 +video=16

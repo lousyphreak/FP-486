@@ -1,22 +1,24 @@
 module qmtech_clocks (
     input  wire clk50, restart_cpu, hold_reset,
-    output wire wb_clk, cmd_clk, ddr_clk, ref_clk, clock_ready,
+    output wire wb_clk, cmd_clk, ddr_clk, ref_clk, opl_clk, clock_ready,
     output wire cpu_clk, cpu_reset,
     output wire sample_bus, launch_reply, complete_reply
 );
     wire wb_locked, ref_locked, forward_clk;
-    wire feedback, raw_clk, raw_cmd, raw_ddr, raw_forward;
+    wire feedback, raw_clk, raw_cmd, raw_ddr, raw_forward, raw_opl;
     // 800 MHz VCO. Forward the CPU clock 1.875 ns ahead of the fabric.
     MMCME2_BASE #(
         .CLKIN1_PERIOD(5.0), .DIVCLK_DIVIDE(1), .CLKFBOUT_MULT_F(4.0),
         .CLKOUT0_DIVIDE_F(8.0), .CLKOUT1_DIVIDE(2),
-        .CLKOUT2_DIVIDE(8), .CLKOUT2_PHASE(292.5), .CLKOUT3_DIVIDE(4)
+        .CLKOUT2_DIVIDE(8), .CLKOUT2_PHASE(292.5), .CLKOUT3_DIVIDE(4),
+        .CLKOUT4_DIVIDE(32)
     ) wb_mmcm (
         .CLKIN1(ref_clk), .CLKFBIN(feedback), .CLKFBOUT(feedback),
         .CLKOUT0(raw_clk), .CLKOUT1(raw_ddr), .LOCKED(wb_locked), .PWRDWN(1'b0), .RST(!ref_locked),
         .CLKFBOUTB(), .CLKOUT0B(), .CLKOUT1B(), .CLKOUT2(raw_forward), .CLKOUT2B(), .CLKOUT3(raw_cmd), .CLKOUT3B(),
-        .CLKOUT4(), .CLKOUT5(), .CLKOUT6()
+        .CLKOUT4(raw_opl), .CLKOUT5(), .CLKOUT6()
     );
+    BUFG opl_buffer (.I(raw_opl), .O(opl_clk));
     BUFG cmd_buffer (.I(raw_cmd), .O(cmd_clk));
     BUFG forward_buffer (.I(raw_forward), .O(forward_clk));
     BUFG wb_clock_buffer (.I(raw_clk), .O(wb_clk));

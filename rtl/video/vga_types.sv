@@ -38,8 +38,4 @@ package vga_types;
         logic [7:0] dac_mask;
         logic [95:0] attribute_palette;
     } display_config_t;
-
-    function automatic logic [7:0] expand_dac(input logic [5:0] component);
-        return {component, component[5:4]};
-    endfunction
 endpackage

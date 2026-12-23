@@ -45,13 +45,33 @@ Both display cores share the optional [DOS game pacer and recorder](game-timing.
 
 The default build instantiates an S3 ViRGE/DX (86C375) PCI 2D/3D accelerator at `00:02.0` ([`rtl/video/virge/README.md`](../rtl/video/virge/README.md)). SeaBIOS maps BAR0 (the 64 MiB LFB + MMIO window) at `E0000000`, routes `INTA#` to IRQ 10 through PIIX3 `PIRQB` (with a `$PIR` table), and runs the S3 option ROM at `C0000`. All VGA ports, `A0000–BFFFF`, and memory accesses outside RAM route to the core, which decodes its own BARs; the ROM BAR stays empty because the video BIOS comes from flash. The 4 MiB of VRAM occupies DDR3 `F800000–FBFFFFF`, scaled to 1280×720 HDMI. IRQ 10 is also a Sound Blaster option (`FP486 SB /I:10`); do not assign both to IRQ 10.
 
-Programs see vertical retrace synchronized to HDMI's 60 Hz in every mode so page-flipping games do not tear. For DOS games paced to VGA's 70 Hz text/320×200 retrace, `FP486 VIDEO /70` (bit 0 of port `528h`) gives modes faster than 60 Hz their native retrace rate until `FP486 VIDEO /60` or reset. Modes 1280 pixels wide fill the HDMI frame horizontally, and 1280×720 displays 1:1.
+Programs see vertical retrace synchronized to HDMI in every mode so page-flipping games do not tear. For DOS games paced to VGA's 70 Hz text/320×200 retrace, `FP486 VIDEO /70` (bit 0 of port `528h`) gives faster modes their native retrace rate until `FP486 VIDEO /60` or reset. Modes at least 1280 pixels wide have square pixels on the HDMI frame, and a mode of its size displays 1:1. All others are shown as 4:3.
 
 ### Legacy VGA/VESA (`VIDEO=vga`)
 
 `VIDEO=vga` builds the standalone VGA core ([`rtl/video/vga_display.sv`](../rtl/video/vga_display.sv)) driven by SeaVGABIOS (no proprietary video BIOS required). It exposes custom VESA registers at `540h–550h`, places VGA planar memory at DDR3 `F7C0000` and the VESA frame buffer at `F800000`, and has no PCI function.
 
 ### Linux HDMI Capture Helpers
+
+### HDMI output
+
+Both display devices draw through the same core, [`rtl/video/display`](../rtl/video/display), which scales the PC's picture to the HDMI mode. [`rtl/video/video_output.sv`](../rtl/video/video_output.sv) starts in 720p at 60 Hz and changes to any other timing up to 1920×1200 at 60 Hz (154 MHz) at runtime, by reprogramming the video MMCM. A PC reset goes back to 720p. The sound does not depend on the video clock: it runs from the 100 MHz system clock.
+
+Port `554h` controls it, with dword accesses only. A write has the register in bits 31:28 and the value below. Reads return the register last selected through register 0, with the values that are active.
+
+| Register | Value |
+| --- | --- |
+| 0 | Write: register to read. Read: status, `56h` in bits 31:24, clock losses (15:12), modes that did not start (11:8), switches (7:4), a late row since the last switch (1), picture on (0) |
+| 1, 2 | Horizontal: active (12:0) and front porch (25:13), sync (12:0) and total (25:13) |
+| 3, 4 | Vertical: active (11:0) and front porch (23:12), sync (11:0) and total (23:12) |
+| 5 | Positive hsync (11) and vsync (10), VIC (9:3), RGB range (2:1), DVI (0) |
+| 6 | Reference divider (23:17), multiplier in eighths (16:7) and serial divider (6:0) for a pixel clock of 200 MHz / divider × multiplier / serial divider / 5. Writing it switches to the mode in 1 to 6. |
+| 7 | CRT look (2), filter (1:0): 0 nearest, 1 sharp bilinear, 2 hq4x |
+| 8 | Write only: index (20:16) and gains (15:0) of the CRT look ([`crt_pkg.sv`](../rtl/video/display/crt_pkg.sv)) |
+
+If the clock does not start with new settings, the last mode that worked comes back. `FP486 VIDEO` offers the modes in the monitor's EDID.
+
+The display reads DDR3 through its own port of [`ddr_arbiter.sv`](../rtl/memory/ddr_arbiter.sv). It gets a turn of up to 16 lines after every other owner's turn. When a row is late, the others are cut to 2 requests a turn. That covers 1920×1200 with 32 bits (553 MB/s) beside random traffic from all other masters.
 
 On Linux, [`tools/hdmi_view.sh`](../tools/hdmi_view.sh) and [`tools/hdmi_grab.sh`](../tools/hdmi_grab.sh) are optional V4L2/PipeWire helpers for viewing or grabbing 1280×720 frames from a MacroSilicon USB HDMI capture dongle (`HDMI_DEVICE`).
 

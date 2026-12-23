@@ -44,10 +44,11 @@
 `default_nettype none
 
 package opl3_pkg;
-    // QMTECH uses a spare output of the 742.5 MHz video MMCM.
-    localparam real CLK_OUT_DIVIDE = 58.375;
-    localparam real CLK_FREQ = 742.5e6 / CLK_OUT_DIVIDE;
-    localparam int CLK_DIV_COUNT = 256;
+    // qmtech_clocks.sv makes this clock from the same MMCM as the Wishbone clock.
+    localparam real CLK_FREQ = 25.0e6;
+    // The YMF262 makes a sample every 288 periods of its 315/22 MHz clock, which are
+    // 502 6/7 periods of this one.
+    localparam int SAMPLE_CLKS_X7 = 3520;
     localparam int DAC_OUTPUT_WIDTH = 16;
     localparam bit INSTANTIATE_SAMPLE_SYNC_TO_DAC_CLK = 1;
 

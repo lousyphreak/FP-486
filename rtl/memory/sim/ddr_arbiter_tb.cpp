@@ -1,10 +1,10 @@
-// Random traffic from the RAM cache, video and SC-55 masters through the DDR3
+// Random traffic from the RAM cache, video, SC-55 and display masters through the DDR3
 // port arbiter into an in-order controller model. Checks that each accepted
 // request carries its master's fields, that every ACK reaches the master
 // that issued the request, how many requests from other masters pass a
 // waiting master, that a locked RAM sequence regains the port after at most
 // one other request, and that the owner matches the previous two-master
-// logic while the SC-55 is idle.
+// logic while the SC-55 and the display are idle.
 #include "Vddr_arbiter_tb.h"
 #include <cinttypes>
 #include <cstdint>
@@ -19,7 +19,7 @@ static int errors = 0;
 #define CHECK(c, ...) do { if (!(c)) { if (errors++ < 20) { std::printf("FAIL line %d at %" PRIu64 ": ", __LINE__, now); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
 static bool chance(int percent) { return int(rng() % 100) < percent; }
 
-enum Master { RAM = 0, VIDEO = 1, SC55 = 2 };
+enum Master { RAM = 0, VIDEO = 1, SC55 = 2, DISPLAY = 3, MASTERS = 4 };   // As in AUX
 struct Request { uint32_t addr; bool we; uint16_t sel; uint32_t data[4]; int id; uint64_t serial; };
 static uint64_t next_serial = 1;
 static Request make(bool we, int id = 0)
@@ -41,7 +41,9 @@ struct Port {
     uint64_t max_passed = 0;
     bool lock_seen = false;    // a locked sequence ran while this request waited
 };
-static Port ports[3];
+static Port ports[MASTERS];
+static bool urgent = false;    // Of the display, and for long enough to count
+static uint64_t urgent_passed[MASTERS], urgent_max[MASTERS];
 
 // RAM lock: a locked read and write pair keeps CYC and LOCK until the write's ACK.
 static int lock_phase = 0;     // 0 none, 1 issuing, 2 waiting for the last ACK
@@ -51,10 +53,10 @@ static uint64_t locks = 0;
 struct Op { Master master; Request request; uint64_t ready; };
 static std::deque<Op> controller;
 static uint64_t last_ready = 0;
-static uint64_t accepted[3];
+static uint64_t accepted[MASTERS];
 
 static int stall_percent = 20;
-static void clock_cycle(bool sc55_enabled, int load)
+static void clock_cycle(bool all_enabled, int load)
 {
     // Masters queue new work.
     if (load == 0) {
@@ -77,16 +79,19 @@ static void clock_cycle(bool sc55_enabled, int load)
         const bool we = chance(20);
         for (int i = 0; i < beats; ++i) ports[VIDEO].queue.push_back(make(we));
     }
-    if (load && sc55_enabled && ports[SC55].queue.empty() && ports[SC55].outstanding.empty() && chance(load / 2 + 1))
+    if (load && all_enabled && ports[SC55].queue.empty() && ports[SC55].outstanding.empty() && chance(load / 2 + 1))
         // Mostly single refills, sometimes a pipelined run of up to 24 requests.
         for (int i = chance(80) ? 1 : 2 + int(rng() % 23); i > 0; --i)
             ports[SC55].queue.push_back(make(chance(30)));
 
+    if (load && all_enabled && ports[DISPLAY].queue.empty() && chance(load / 4 + 1))
+        for (int i = 1 + int(rng() % 200); i > 0; --i)
+            ports[DISPLAY].queue.push_back(make(false));
+
     // Controller replies in order.
     const bool reply = !controller.empty() && controller.front().ready <= now;
     t.ctl_ack = reply;
-    t.ctl_ack_aux = reply ? (controller.front().master == SC55 ? 8 : controller.front().master == VIDEO ? 4 : 0) |
-                            controller.front().request.id : 0;
+    t.ctl_ack_aux = reply ? controller.front().master << 2 | controller.front().request.id : 0;
     t.ctl_stall = chance(stall_percent);
 
     const bool locked = lock_phase != 0;
@@ -115,6 +120,11 @@ static void clock_cycle(bool sc55_enabled, int load)
         t.sc55_addr = s ? s->addr : 0;
         t.sc55_sel = s ? s->sel : 0;
         for (int i = 0; i < 4; ++i) t.sc55_wdata[i] = s ? s->data[i] : 0;
+        const Request *d = ports[DISPLAY].queue.empty() ? nullptr : &ports[DISPLAY].queue.front();
+        t.display_stb = d != nullptr;
+        t.display_cyc = d || !ports[DISPLAY].outstanding.empty();
+        t.display_addr = d ? d->addr : 0;
+        t.display_urgent = urgent;
     };
     t.clk = 0;
     drive(false);
@@ -124,18 +134,17 @@ static void clock_cycle(bool sc55_enabled, int load)
     t.eval();
 
     if (!t.reset) {
-        const bool owner_video = t.ctl_aux & 4, owner_sc55 = t.ctl_aux & 8;
-        if (!sc55_enabled)
-            CHECK(owner_video == bool(t.reference_video_owner), "video owner %d, previous logic %d",
-                  int(owner_video), int(t.reference_video_owner));
-        CHECK(!(owner_video && owner_sc55), "two owners");
+        const int owner = t.ctl_aux >> 2;
+        if (!all_enabled)
+            CHECK(owner == (t.reference_video_owner ? VIDEO : RAM), "owner %d, previous logic %d",
+                  owner, int(t.reference_video_owner));
 
         // ACK routing.
         if (reply) {
             const Op &op = controller.front();
-            CHECK(int(t.ram_ack) + int(t.video_ack) + int(t.sc55_ack) == 1, "ACK reaches %d masters",
-                  int(t.ram_ack) + int(t.video_ack) + int(t.sc55_ack));
-            const Master m = t.ram_ack ? RAM : t.video_ack ? VIDEO : SC55;
+            const int acks = int(t.ram_ack) + int(t.video_ack) + int(t.sc55_ack) + int(t.display_ack);
+            CHECK(acks == 1, "ACK reaches %d masters", acks);
+            const Master m = t.ram_ack ? RAM : t.video_ack ? VIDEO : t.sc55_ack ? SC55 : DISPLAY;
             CHECK(m == op.master, "ACK for master %d reached master %d", op.master, m);
             Port &p = ports[op.master];
             CHECK(!p.outstanding.empty() && p.outstanding.front().serial == op.request.serial,
@@ -145,29 +154,36 @@ static void clock_cycle(bool sc55_enabled, int load)
             if (op.master == RAM && lock_phase == 2 && p.outstanding.empty() && p.queue.empty()) lock_phase = 0;
             controller.pop_front();
         } else {
-            CHECK(!t.ram_ack && !t.video_ack && !t.sc55_ack, "ACK without a reply");
+            CHECK(!t.ram_ack && !t.video_ack && !t.sc55_ack && !t.display_ack, "ACK without a reply");
         }
 
         // Acceptance and request fields.
-        const bool stbs[3] = {bool(t.ram_stb), bool(t.video_stb), bool(t.sc55_stb)};
-        const bool stalls[3] = {bool(t.ram_stall), bool(t.video_stall), bool(t.sc55_stall)};
+        const bool stbs[] = {bool(t.ram_stb), bool(t.video_stb), bool(t.sc55_stb), bool(t.display_stb)};
+        const bool stalls[] = {bool(t.ram_stall), bool(t.video_stall), bool(t.sc55_stall), bool(t.display_stall)};
         int takers = 0, taker = -1;
-        for (int m = 0; m < 3; ++m)
+        for (int m = 0; m < MASTERS; ++m)
             if (stbs[m] && !stalls[m]) { ++takers; taker = m; }
         const bool controller_takes = t.ctl_stb && !t.ctl_stall;
         CHECK(takers == int(controller_takes), "%d masters accepted, controller %d", takers, int(controller_takes));
-        CHECK(t.ctl_cyc == (t.ram_cyc || t.video_cyc || t.sc55_cyc), "CYC");
+        CHECK(t.ctl_cyc == (t.ram_cyc || t.video_cyc || t.sc55_cyc || t.display_cyc), "CYC");
         if (controller_takes && takers == 1) {
             Port &p = ports[taker];
             const Request r = p.queue.front();
-            CHECK(t.ctl_addr == r.addr && bool(t.ctl_we) == r.we && t.ctl_sel == r.sel &&
-                  t.ctl_wdata[0] == r.data[0] && t.ctl_wdata[3] == r.data[3], "fields of master %d", taker);
+            CHECK(t.ctl_addr == r.addr && bool(t.ctl_we) == r.we, "address of master %d", taker);
+            CHECK(taker == DISPLAY || (t.ctl_sel == r.sel && t.ctl_wdata[0] == r.data[0] && t.ctl_wdata[3] == r.data[3]),
+                  "data of master %d", taker);
+            CHECK(t.ctl_aux >> 2 == taker, "owner %d in AUX, not %d", t.ctl_aux >> 2, taker);
             CHECK((t.ctl_aux & 3) == (taker == RAM ? r.id : 0) || taker != RAM, "RAM id in AUX");
             p.queue.pop_front();
             p.outstanding.push_back(r);
             accepted[taker]++;
-            for (int m = 0; m < 3; ++m)
-                if (m != taker && !ports[m].queue.empty()) ports[m].passed++;
+            for (int m = 0; m < MASTERS; ++m)
+                if (m != taker && !ports[m].queue.empty()) {
+                    ports[m].passed++;
+                    urgent_passed[m]++;
+                }
+            if (!p.lock_seen) urgent_max[taker] = std::max(urgent_max[taker], urgent_passed[taker]);
+            urgent_passed[taker] = 0;
             if (!p.lock_seen) p.max_passed = std::max(p.max_passed, p.passed);
             p.passed = 0;
             p.lock_seen = false;
@@ -191,24 +207,42 @@ int main()
     t.reset = 1;
     for (int i = 0; i < 4; ++i) clock_cycle(false, 0);
     t.reset = 0;
-    // The SC-55 idle: the owner must follow the previous two-master logic.
+    // Only RAM and video: the owner must follow the previous two-master logic.
     for (int i = 0; i < 400000; ++i) clock_cycle(false, 5 + int(i / 20000) * 5);
-    const uint64_t two_master[3] = {accepted[0], accepted[1], accepted[2]};
-    // All three masters at increasing load, then saturated.
+    // All masters at increasing load, then saturated.
     for (int i = 0; i < 600000; ++i) clock_cycle(true, 5 + int(i / 30000) * 5);
     stall_percent = 5;
     for (int i = 0; i < 200000; ++i) clock_cycle(true, 100);
+    uint64_t relaxed_max[MASTERS], before[MASTERS];
+    for (int m = 0; m < MASTERS; ++m) relaxed_max[m] = ports[m].max_passed;
+    // The same with a display that is late. The turns from before end first.
+    urgent = true;
+    for (int i = 0; i < 1000; ++i) clock_cycle(true, 100);
+    for (int m = 0; m < MASTERS; ++m) urgent_max[m] = urgent_passed[m] = 0, before[m] = accepted[m];
+    for (int i = 0; i < 200000; ++i) clock_cycle(true, 100);
+    const uint64_t late_display = accepted[DISPLAY] - before[DISPLAY];
+    const uint64_t late_others = accepted[RAM] + accepted[VIDEO] + accepted[SC55] - before[RAM] - before[VIDEO] - before[SC55];
+    uint64_t late_max[MASTERS];
+    for (int m = 0; m < MASTERS; ++m) late_max[m] = urgent_max[m];
+    // It comes and goes.
+    for (int i = 0; i < 200000; ++i) {
+        if (chance(2)) urgent = !urgent;
+        clock_cycle(true, 60);
+    }
     // Drain.
     for (int i = 0; i < 2000; ++i) clock_cycle(true, 0);
     for (auto &p : ports) CHECK(p.queue.empty() && p.outstanding.empty(), "requests left over");
-    // Turn limits: a waiting master sees at most one other master's 16-request
-    // turn, a turn change, then the next master's 16-request turn.
-    const char *names[3] = {"RAM", "video", "SC-55"};
-    for (int m = 0; m < 3; ++m) {
-        CHECK(ports[m].max_passed <= 33, "%s waited behind %" PRIu64 " requests", names[m], ports[m].max_passed);
-        std::printf("%s: %" PRIu64 " requests (%" PRIu64 " with the SC-55 idle), at most %" PRIu64
-                    " other requests while waiting\n", names[m], accepted[m], two_master[m], ports[m].max_passed);
+    // Turn limits. The display waits for one turn of another master. These wait for the turns of
+    // the two others, and three of the display. Each change of the owner may add one request.
+    const char *names[] = {"RAM", "video", "SC-55", "display"};
+    for (int m = 0; m < MASTERS; ++m) {
+        CHECK(relaxed_max[m] <= (m == DISPLAY ? 17 : 5 * 16 + 1), "%s waited behind %" PRIu64 " requests", names[m], relaxed_max[m]);
+        CHECK(late_max[m] <= (m == DISPLAY ? 3 : 3 * 16 + 2 * 2 + 1), "%s waited behind %" PRIu64 " requests with a late display",
+              names[m], late_max[m]);
+        std::printf("%s: %" PRIu64 " requests, at most %" PRIu64 " others while waiting, %" PRIu64 " with a late display\n",
+                    names[m], accepted[m], relaxed_max[m], late_max[m]);
     }
+    CHECK(late_display > 4 * late_others, "a late display gets %" PRIu64 " requests beside %" PRIu64, late_display, late_others);
     std::printf("%" PRIu64 " locked sequences\n", locks);
     t.final();
     std::printf("%s: %d errors\n", errors ? "FAILED" : "PASSED", errors);

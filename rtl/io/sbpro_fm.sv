@@ -1,5 +1,5 @@
 module sbpro_fm #(parameter int WB_HZ = 100_000_000) (
-    input  wire clk, reset, opl_clk, pixel_clk,
+    input  wire clk, reset, opl_clk,
     input  wire cyc, stb, we,
     input  wire [3:0] sel,
     input  wire [31:0] wdata,
@@ -79,10 +79,14 @@ module sbpro_fm #(parameter int WB_HZ = 100_000_000) (
         .clk, .in(opl_status[6:5]), .out(timer_flags)
     );
 
-    wire sample_enable;
-    clk_div #(.CLK_DIV_COUNT(CLK_DIV_COUNT)) sample_rate (.clk(opl_clk), .clk_en(sample_enable));
+    logic sample_enable = 1'b0;
+    logic [$clog2(SAMPLE_CLKS_X7)-1:0] sample_wait = '0;    // In sevenths of a clock
+    always_ff @(posedge opl_clk) begin
+        sample_enable <= sample_wait < 7;
+        sample_wait <= sample_wait < 7 ? sample_wait + $bits(sample_wait)'(SAMPLE_CLKS_X7 - 7) : sample_wait - 3'd7;
+    end
     channels synth (
-        .clk(opl_clk), .reset(opl_reset), .clk_dac(pixel_clk), .opl3_reg_wr(reg_write),
+        .clk(opl_clk), .reset(opl_reset), .clk_dac(clk), .opl3_reg_wr(reg_write),
         .sample_clk_en(sample_enable), .is_new, .sample_valid, .sample_l(sample_pcm[0]), .sample_r(sample_pcm[1])
     );
 endmodule

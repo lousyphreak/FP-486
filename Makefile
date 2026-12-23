@@ -38,9 +38,14 @@ RTL += $(if $(filter 1,$(SC55)),$(SC55_RTL))
 MT32_RTL := $(addprefix rtl/audio/mt32/,mt32.sv mcs96.sv mcs96_cpu.sv mcs96_io.sv la32_sound.sv la32.sv \
 	la32_tables.sv mt32_reverb.sv mt32_mix.sv)
 RTL += $(if $(filter 1,$(MT32)),$(MT32_RTL))
-RTL += $(wildcard rtl/video/hdmi/*.sv) rtl/video/vga_types.sv \
-       rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_memory.sv rtl/video/vga_scanout.sv \
-       rtl/video/vga_display.sv rtl/video/video_output.sv rtl/video/video_virge.sv
+HDMI_PKG := rtl/video/hdmi/hdmi_pkg.sv
+DISPLAY_PKG := $(addprefix rtl/video/display/,display_pkg.sv view_pkg.sv scaler_pkg.sv crt_pkg.sv)
+DISPLAY_RTL := $(HDMI_PKG) $(DISPLAY_PKG) $(filter-out $(DISPLAY_PKG),$(sort $(wildcard rtl/video/display/*.sv))) \
+	rtl/video/display_port.sv
+RTL := $(HDMI_PKG) $(DISPLAY_PKG) $(RTL)
+RTL += $(filter-out $(HDMI_PKG) $(DISPLAY_PKG),$(DISPLAY_RTL)) $(filter-out $(HDMI_PKG),$(sort $(wildcard rtl/video/hdmi/*.sv))) rtl/video/vga_types.sv \
+       rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_memory.sv \
+       rtl/video/vga_display.sv rtl/video/mmcm_settings_pkg.sv rtl/video/video_clock.sv rtl/video/video_output.sv rtl/video/video_virge.sv
 VIRGE_RTL := $(addprefix rtl/video/virge/,virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_miu.sv virge_cpu_port.sv \
 	virge_regs.sv virge_status.sv virge_s3d_regs.sv virge_s2d.sv \
 	$(if $(filter 1,$(VIRGE_3D)),virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d_tex.sv virge_s3d.sv) \
@@ -57,7 +62,7 @@ FIRMWARE_IMAGE := build/bios/firmware$(if $(filter vga,$(VIDEO)),-vga).bin
 VIRGE_BIOS ?= rtl/video/virge/bios/virgedxdiamond.vbi
 FIRMWARE_OFFSET := 0xc00000
 
-.PHONY: all help clean test bios bitstream pico dos os2 win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: all help clean test bios bitstream pico dos os2 win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test display-bandwidth-test vga-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash flash-firmware FORCE
 
 all: bios
@@ -83,7 +88,7 @@ help:
 clean:
 	rm -rf build
 
-test: loader-test dma-test arbiter-test cache-test pci-test pic-test net-test midi-test mpu-test sb-test \
+test: loader-test dma-test arbiter-test display-bandwidth-test vga-test cache-test pci-test pic-test net-test midi-test mpu-test sb-test \
       resampler-test sb-resampler-test mixer-test media-keys-test ide-test sd-host-test fdc-test \
       cd-fw-native-test cd-test fp486-test
 
@@ -594,6 +599,38 @@ build/arbiter-tb/Vddr_arbiter_tb: $(ARBITER_TB_RTL) rtl/memory/sim/ddr_arbiter_t
 	mkdir -p $(@D)
 	+verilator --cc --exe --build -j $(JOBS) --top-module ddr_arbiter_tb --Mdir $(@D) \
 	    $(ARBITER_TB_RTL) $(abspath rtl/memory/sim/ddr_arbiter_tb.cpp)
+
+# The display at 1920x1200 with 32 bits beside other traffic, on the DDR3 controller itself.
+# Verilator does not take a part of its error correction with 4 AUX bits, which is not used.
+DISPLAY_TB := build/display-bandwidth-tb
+DISPLAY_TB_RTL := $(DISPLAY_RTL) rtl/memory/ddr_arbiter.sv
+DISPLAY_TB_LOADS := rtl/memory/sim/display_bandwidth.txt
+
+display-bandwidth-test: $(DISPLAY_TB)/obj/display_bandwidth
+	xargs -P $(JOBS) -L 1 $< < $(DISPLAY_TB_LOADS) > $(DISPLAY_TB)/log 2>&1 || { grep "^ram\|Fatal" $(DISPLAY_TB)/log; false; }
+	grep "^ram" $(DISPLAY_TB)/log
+
+$(DISPLAY_TB)/obj/display_bandwidth: $(DISPLAY_TB_RTL) $(DDR3_RTL) rtl/memory/uberddr3-100.patch rtl/memory/sim/display_bandwidth_tb.sv
+	mkdir -p $(@D) $(DISPLAY_TB)/ddr3
+	cp $(DDR3_RTL) $(DISPLAY_TB)/ddr3/
+	patch -s -d $(DISPLAY_TB)/ddr3 -p1 --batch --fuzz=0 < rtl/memory/uberddr3-100.patch
+	sed -i '/AUX_WIDTH-5/s/=.*;/= 0;/' $(DISPLAY_TB)/ddr3/ddr3_controller.v
+	+verilator --binary -j $(JOBS) -O3 --timescale 1ps/1ps -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN -Wno-ALWNEVER \
+	    -CFLAGS -O2 --top-module display_bandwidth_tb --Mdir $(@D) -o $(@F) $(DISPLAY_TB_RTL) \
+	    $(DISPLAY_TB)/ddr3/ddr3_controller.v rtl/memory/sim/display_bandwidth_tb.sv
+
+# The board's VGA and the HDMI output with its port. The ViRGE's display is the reference.
+VGA_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/ddr_write_buffer.sv \
+	$(filter rtl/video/%,$(filter-out $(VIRGE_RTL) rtl/video/vga_pacer.sv rtl/video/video_virge.sv,$(RTL))) \
+	rtl/video/virge/virge_pkg.sv rtl/video/virge/virge_display.sv
+
+vga-test: build/vga-tb/vga_display
+	$<
+
+build/vga-tb/vga_display: $(VGA_TB_RTL) rtl/video/sim/vga_display_tb.sv
+	mkdir -p $(@D)
+	+verilator --binary -j $(JOBS) -O3 --timescale 1ns/1ps -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN -Wno-BLKANDNBLK \
+	    -CFLAGS -O2 --top-module vga_display_tb --Mdir $(@D) -o $(@F) $(VGA_TB_RTL) rtl/video/sim/vga_display_tb.sv
 
 resampler-test: build/resampler-tb/Vsynth_resampler
 	$< rtl/audio/synth_resampler.mem

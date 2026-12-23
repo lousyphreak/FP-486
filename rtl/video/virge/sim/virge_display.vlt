@@ -1,0 +1,7 @@
+// What the display tests read and change inside the design. Without --public-flat-rw, Verilator makes
+// it several times as fast.
+`verilator_config
+public_flat_rw -module "virge" -var "launch"
+public_flat_rw -module "virge_vga_regs" -var "vsync_event"
+public_flat_rw -module "virge_vga_regs" -var "vline"
+public_flat_rw -module "display_pixels" -var "frame"

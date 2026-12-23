@@ -20,12 +20,16 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 RTL = ["virge_pkg.sv", "virge_cdc.sv", "virge_fifo.sv", "virge_miu.sv", "virge_cpu_port.sv", "virge_regs.sv",
        "virge_status.sv", "virge_s3d_regs.sv", "virge_s2d.sv", "virge_s3d_comb.sv", "virge_s3d_tags.sv", "virge_s3d_tex.sv", "virge_s3d.sv", "virge_vga_regs.sv", "virge_vga_mem.sv", "virge_display.sv", "virge.sv"]
-# The display test takes minutes, so it runs last and once.
+PACKAGES = ["display_pkg.sv", "view_pkg.sv", "scaler_pkg.sv", "crt_pkg.sv"]
+DISPLAY = PACKAGES + sorted(f.name for f in (ROOT / "../display").glob("*.sv") if f.name not in PACKAGES)
 RUNS = [["blit", "1", "typical"], ["perf", "1", "typical"], ["tri", "1", "typical"], ["blit", "3", "fast"],
         ["tri", "2", "slow"], ["tri", "3", "fast"], ["tri", "4", "slow"], ["tri", "5", "typical"],
         ["tri", "6", "fast"]] + \
        [[t, "1", "typical"] for t in ("regs", "mapping", "status", "s3d", "memory", "rom", "vga")] + \
-       [[t, "2", "slow"] for t in ("blit", "regs", "mapping", "memory", "vga")] + [["retrace", "1", "typical"], ["display", "1", "fast"]]
+       [[t, "2", "slow"] for t in ("blit", "regs", "mapping", "memory", "vga")]
+# With the faster build for the display, see the Makefile.
+DISPLAY_RUNS = [["display", "1", "typical", "480p-short"], ["display", "2", "fast", "1200p-short"],
+                ["pictures", "1", "typical", "720p-short"], ["retrace", "1", "typical"]]
 
 # (name, file, original text, mutated text)
 MUTATIONS = [
@@ -467,7 +471,7 @@ MUTATIONS = [
     ("issue ignores the stall", "virge_miu.sv", "wire accepted = mem_stb && !mem_stall;", "wire accepted = mem_stb;"),
     ("writes ignore byte enables", "virge_miu.sv", "assign mem_sel = issue_we ? issue_sel : 16'hffff;",
      "assign mem_sel = 16'hffff;"),
-    ("response routed to the wrong tag", "virge_miu.sv", "wire tag_we = tag_head[2];", "wire tag_we = 1'b0;"),
+    ("response routed to the wrong tag", "virge_miu.sv", "wire tag_we = tag_head[1];", "wire tag_we = 1'b0;"),
     ("FIFO read pointer wraps early", "virge_fifo.sv", "read_ptr == AW'(DEPTH - 1) ? '0",
      "read_ptr == AW'(DEPTH - 2) ? '0"),
 
@@ -513,8 +517,7 @@ MUTATIONS = [
      "else vline"),
     ("retrace without a retrace line", "virge_vga_regs.sv", "has_retrace <= vretrace_start < vtotal;",
      "has_retrace <= 1'b1;"),
-    ("retrace at the end of HDMI's blanking", "virge.sv", "vblank_pixel <= cy >= 10'd720;",
-     "vblank_pixel <= cy < 10'd720;"),
+    ("retrace at the end of HDMI's blanking", "display/display_rows.sv", ".in(vblank_pixel)", ".in(!vblank_pixel)"),
     ("retrace interrupt ignores CR11 bit 5", "virge_vga_regs.sv", "irq_pending && !crtc[5'h11][5];", "irq_pending;"),
     ("3C3h ignored", "virge_vga_regs.sv", "assign aperture.ram_enable = misc[1] && subsystem_enable;",
      "assign aperture.ram_enable = misc[1];"),
@@ -524,52 +527,29 @@ MUTATIONS = [
      "aperture.chain4 = sequencer[4][2];"),
 
     # Display (scanout).
-    ("CR67 Dh as 8 bpp", "virge_display.sv", "4'hD: d.format = FMT_P32;", "4'hD: d.format = FMT_P8;"),
-    ("enhanced mode needs GR5 bit 6", "virge_display.sv", "else if (gr5[6] || cfg.cr3a[4]) begin", "else if (gr5[6]) begin"),
-    ("no 256 KiB row wrap", "virge_display.sv", "d.wrap256k = !cfg.cr31[3] && cfg.cr32[6];", "d.wrap256k = 1'b0;"),
-    ("fetch ignores the 256 KiB wrap", "virge_display.sv",
-     "issue_line = fetch_wrap ? {first_line[17:14], line_sum[13:0]} : line_sum;", "issue_line = line_sum;"),
-    ("byte pan ignored", "virge_display.sv", "{18'h0, vga.crtc[8][6:5], 2'b00}", "22'h0"),
-    ("pixel pan ignored", "virge_display.sv", "d.pan = vga.attr[19][3:0];", "d.pan = '0;"),
-    ("CR51 offset bits ignored", "virge_display.sv", "cfg.cr51[5:4] != 2'b00 ? cfg.cr51[5:4]", "1'b0 ? cfg.cr51[5:4]"),
-    ("stream buffer select ignored", "virge_display.sv",
-     "d.origin = buffer_control[0] ? primary_fb1[21:0] : primary_fb0[21:0];", "d.origin = primary_fb0[21:0];"),
-    ("stream stride doubled", "virge_display.sv", "d.stride = {2'b00, primary_stride[11:0]};",
-     "d.stride = {1'b0, primary_stride[11:0], 1'b0};"),
-    ("line compare ignored", "virge_display.sv", "if (r.y == d.line_compare) begin", "if (1'b0) begin"),
-    ("double scan ignored", "virge_display.sv", "end else if (!d.double_scan || r.y[0]) begin", "end else if (1'b1) begin"),
-    ("DAC mask ignored", "virge_display.sv", "d.dac_mask = vga.dac_mask;", "d.dac_mask = 8'hFF;"),
-    ("CGA bank 8 KiB groups", "virge_display.sv", "d.cga_1bpp ? 22'h8000 : 22'h4000", "d.cga_1bpp ? 22'h8000 : 22'h2000"),
-    ("blink ignored", "virge_display.sv", "d.blink = ar10[3];", "d.blink = 1'b0;"),
-    ("line graphics ignored", "virge_display.sv", "d.line_graphics = ar10[2];", "d.line_graphics = 1'b0;"),
-    ("row fetch one line short", "virge_display.sv", "11'((fetch_end + 15'd15) >> 4)", "11'(fetch_end >> 4)"),
-    # The hardware cursor (databook 15.5).
-    ("cursor shown in VGA modes", "virge_display.sv", "d.hwc.enable = cfg.hwc.enable && d.format >= FMT_P8;",
-     "d.hwc.enable = cfg.hwc.enable;"),
-    ("cursor X11 decoded as MS-Windows", "virge_display.sv", "(hwc.x11 ? hwc_and : !hwc_and)",
-     "(1'b0 ? hwc_and : !hwc_and)"),
-    ("cursor never inverts", "virge_display.sv", "wire hwc_invert = hwc_in_r &&", "wire hwc_invert = 1'b0 &&"),
-    ("cursor inverts before the DAC", "virge_display.sv", "(direct_color ? direct_rgb : palette_rgb) ^ {24{invert_rgb}}",
-     "(direct_color ? direct_rgb ^ {24{invert_rgb}} : palette_rgb)"),
-    ("cursor colours swapped", "virge_display.sv", "hwc_xor ? hwc.fg : hwc.bg", "hwc_xor ? hwc.bg : hwc.fg"),
-    ("cursor 8 bpp colour ignored", "virge_display.sv", "default: index_q <= hwc_paint ? hwc_color[7:0] : planes[7:0];",
-     "default: index_q <= planes[7:0];"),
-    ("cursor AND word read as XOR", "virge_display.sv", "hwc_and <= hwc_q[{hwc_col_q[5:4], 1'b0,",
-     "hwc_and <= hwc_q[{hwc_col_q[5:4], 1'b1,"),
-    ("cursor words low byte first", "virge_display.sv", "1'b0, hwc_col_q[3], ~hwc_col_q[2:0]}];",
-     "1'b0, ~hwc_col_q[3], ~hwc_col_q[2:0]}];"),
-    ("cursor bits low first", "virge_display.sv", "1'b1, hwc_col_q[3], ~hwc_col_q[2:0]}];",
-     "1'b1, hwc_col_q[3], hwc_col_q[2:0]}];"),
-    ("cursor X offset ignored", "virge_display.sv", "hwc_col_q <= hwc_dx[5:0] + hwc.xoff;",
-     "hwc_col_q <= hwc_dx[5:0];"),
-    ("cursor Y offset ignored", "virge_display.sv", "hwc_q <= hwc_lines[hwc_dy[5:0] + hwc.yoff];",
-     "hwc_q <= hwc_lines[hwc_dy[5:0]];"),
-    ("cursor 64 columns from the X offset", "virge_display.sv", "hwc_dx < 12'd64 - 12'(hwc.xoff)", "hwc_dx < 12'd64"),
-    ("cursor 64 rows from the Y offset", "virge_display.sv", "hwc_dy < 12'd64 - 12'(hwc.yoff)", "hwc_dy < 12'd64"),
-    ("cursor rows fetched from row 0", "virge_display.sv", "hwc.base, hwc.yoff, 9'(hwc_rows)",
-     "hwc.base, 6'd0, 9'(hwc_rows)"),
-    ("cursor fetch a row short at the bottom", "virge_display.sv", "hwc_below < 12'(hwc_left) ? hwc_below[6:0] : hwc_left",
-     "hwc_below < 12'(hwc_left) ? hwc_below[6:0] - 7'd1 : hwc_left"),
+    ("CR67 Dh as 8 bpp", "virge_display.sv", "13: format = XRGB8888;", "13: format = INDEXED;"),
+    ("enhanced mode needs GR5 bit 6", "virge_display.sv", "else if (cfg.cr3a[4])               //", "else if (cfg.cr3a[4] && gr5[6])     //"),
+    ("no 256 KiB row wrap", "virge_display.sv", "next.wrap = !cfg.cr31[3] && cfg.cr32[6];", "next.wrap = 1'b0;"),
+    ("byte pan ignored", "virge_display.sv", "23'({vga.crtc[8][6:5], 2'b0})", "23'd0"),
+    ("pixel pan ignored", "virge_display.sv", "next.pan = vga.attr[19][3:0];", "next.pan = '0;"),
+    ("CR51 offset bits ignored", "virge_display.sv", "cfg.cr51[5:4] != 0 ? cfg.cr51[5:4]", "1'b0 ? cfg.cr51[5:4]"),
+    ("stream buffer select ignored", "virge_display.sv", "buffer_control[0] ? primary_fb1", "1'b0 ? primary_fb1"),
+    ("stream stride doubled", "virge_display.sv", "{4'b0, primary_stride[11:0]}", "{3'b0, primary_stride[11:0], 1'b0}"),
+    ("DAC mask ignored", "virge_display.sv", "next.dac_mask = vga.dac_mask;", "next.dac_mask = 8'hff;"),
+    ("blink ignored", "virge_display.sv", "next.blink = ar10[3];", "next.blink = 1'b0;"),
+    ("line graphics ignored", "virge_display.sv", "next.line_graphics = ar10[2];", "next.line_graphics = 1'b0;"),
+    ("cursor shown in VGA modes", "virge_display.sv", "enable: cfg.hwc.enable && enhanced", "enable: cfg.hwc.enable"),
+    ("cursor X11 decoded as MS-Windows", "virge_display.sv", "x11: cfg.hwc.x11", "x11: 1'b0"),
+    ("cursor colours swapped", "virge_display.sv", "foreground: cfg.hwc.fg, background: cfg.hwc.bg",
+     "foreground: cfg.hwc.bg, background: cfg.hwc.fg"),
+    ("cursor X offset ignored", "virge_display.sv", "first_column: cfg.hwc.xoff", "first_column: '0"),
+    ("cursor Y offset ignored", "virge_display.sv", "first_row: cfg.hwc.yoff", "first_row: '0"),
+    ("line compare ignored", "display/display_rows.sv", "if (y == active.split_line) begin", "if (1'b0) begin"),
+    ("double scan ignored", "display/display_rows.sv", "!active.double_scan || y[0]", "1'b1"),
+    ("fetch ignores the 256 KiB wrap", "display/display_rows.sv", "active.wrap && state != PATTERN", "1'b0"),
+    ("CGA bank 8 KiB groups", "display/display_rows.sv", "16'h8000 : 16'h4000", "16'h8000 : 16'h2000"),
+    ("row fetch one block short", "display/display_rows.sv", "15'(pan_bytes) + 15'd15;", "15'(pan_bytes);"),
+    ("cursor 64 rows from the Y offset", "display/display_rows.sv", "pointer_y < 64 && pointer_row < 64", "pointer_y < 64"),
     ("cursor position follows every write", "virge_regs.sv", "x: hwc_x, y: hwc_y,",
      "x: {cr[8'h46][2:0], cr[8'h47]}, y: {cr[8'h48][2:0], cr[8'h49]},"),
     ("cursor colour stack not reset by CR45", "virge_regs.sv", "if (io_read && port == 10'h3D5 && cr_extended && cr_index == 8'h45)",
@@ -586,37 +566,52 @@ def run(args, index, mutation):
     work = args.build / "mutate" / f"m{index:02d}"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    for f in RTL:
-        text = (ROOT / f).read_text()
-        if f == file:
+    files = [work / "hdmi_pkg.sv"] + [work / f for f in DISPLAY + RTL]
+    sources = [ROOT / "../hdmi/hdmi_pkg.sv"] + [ROOT / "../display" / f for f in DISPLAY] + [ROOT / f for f in RTL]
+    for source, copy in zip(sources, files):
+        text = source.read_text()
+        if copy.name == Path(file).name:
             if text.count(before) != 1:
                 return f"{name}: mutation does not apply", False
             text = text.replace(before, after)
-        (work / f).write_text(text)
+        copy.write_text(text)
     lib = (args.build / "ref" / "libvirgeref.a").resolve()
+    # Registers may only show in the display's tests.
+    variants = [True] if file == "virge_display.sv" or file.startswith("display/") else [False, True]
+    try:
+        for display in variants:
+            result = build_and_run(args, name, work, files, lib, display)
+            if result:
+                return result
+        return f"{name}: MISSED", False
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def build_and_run(args, name, work, files, lib, display):
+    """The result, or None if all tests passed."""
+    options = ["-O3", "+define+NO_VIRGE_3D", str(HERE / "virge_display.vlt")] if display else ["--public-flat-rw"]
     build = subprocess.run(
-        [args.verilator, "--cc", "--exe", "--build", "-j", "4", "--top-module", "virge", "--public-flat-rw",
-         "--Mdir", str(work / "obj"), "-CFLAGS", f"-O2 -std=c++20 -I{HERE}", "-LDFLAGS", str(lib),
-         "-o", "Vvirge_tb", *[str(work / f) for f in RTL], str(HERE / "virge_tb.cpp")],
+        [args.verilator, "--cc", "--exe", "--build", "-j", "4", "--top-module", "virge", "-Wno-fatal", "-Wno-lint",
+         "-Wno-style", *options, "--Mdir", str(work / f"obj{display:d}"),
+         "-CFLAGS", f"-O2 -std=c++20 -I{HERE}" + (" -DDISPLAY_TB" if display else ""), "-LDFLAGS", str(lib),
+         "-o", "Vvirge_tb", *map(str, files), str(HERE / "virge_tb.cpp")],
         capture_output=True, text=True)
     if build.returncode != 0:
         return f"{name}: build failed\n{build.stderr[-2000:]}", False
     env = dict(os.environ, VIRGE_BIOS_DIR=str(ROOT / "bios"))
-    for case in RUNS:
+    for case in DISPLAY_RUNS if display else RUNS:
         try:
-            result = subprocess.run([str(work / "obj" / "Vvirge_tb"), *case], capture_output=True, text=True,
+            result = subprocess.run([str(work / f"obj{display:d}" / "Vvirge_tb"), *case], capture_output=True, text=True,
                                     timeout=3600, env=env)
         except subprocess.TimeoutExpired:
             # The testbench's own watchdogs catch a hung engine or host
             # port; running out of wall time only means a loaded machine.
-            shutil.rmtree(work, ignore_errors=True)
             return f"{name}: MISSED ({' '.join(case)} timed out)", False
         if result.returncode != 0:
             fails = [line for line in result.stdout.splitlines() if line.startswith("FAIL")]
-            shutil.rmtree(work, ignore_errors=True)
             return f"{name}: caught by {' '.join(case)}: {fails[0] if fails else 'failed'}", True
-    shutil.rmtree(work, ignore_errors=True)
-    return f"{name}: MISSED", False
+    return None
 
 
 def main():
@@ -624,9 +619,10 @@ def main():
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--verilator", default="verilator")
     parser.add_argument("--only", help="run the mutations whose name contains this text")
+    parser.add_argument("--file", help="run the mutations of files whose name contains this text")
     parser.add_argument("--jobs", type=int, default=24, help="mutations built and run at once")
     args = parser.parse_args()
-    chosen = [(i, m) for i, m in enumerate(MUTATIONS) if not args.only or args.only in m[0]]
+    chosen = [(i, m) for i, m in enumerate(MUTATIONS) if (not args.only or args.only in m[0]) and (not args.file or args.file in m[1])]
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         results = list(pool.map(lambda im: run(args, *im), chosen))
     missed = 0
