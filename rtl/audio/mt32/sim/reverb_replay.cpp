@@ -3,10 +3,7 @@
 // The time between steps and around writes is random, so the chip sometimes
 // finishes its look-ahead before a step and sometimes not.
 //
-//   Vmt32_reverb TRACE [REVERB.rom]
-//
-// With REVERB.rom the ROM loads through the load port; without it the
-// model must have been built with ROM_INIT naming the ROM as hex words.
+//   Vmt32_reverb TRACE REVERB.rom
 #include "Vmt32_reverb.h"
 #include "la32_trace_reader.h"
 #include "verilated.h"
@@ -17,8 +14,8 @@
 int main(int argc, char **argv)
 {
     Verilated::commandArgs(argc, argv);
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: %s TRACE [REVERB.rom]\n", argv[0]);
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: %s TRACE REVERB.rom\n", argv[0]);
         return 2;
     }
     la32_trace::Reader reader(argv[1]);
@@ -38,16 +35,14 @@ int main(int argc, char **argv)
     t->rom_load = 0;
     t->eval();
     tick();
-    if (argc > 2) {
-        auto rom = la32_trace::load_file(argv[2]);
-        for (size_t a = 0; a < rom.size(); ++a) {
-            t->rom_load = 1;
-            t->rom_load_address = uint16_t(a);
-            t->rom_load_data = rom[a];
-            tick();
-        }
-        t->rom_load = 0;
+    auto rom = la32_trace::load_file(argv[2]);
+    for (size_t a = 0; a < rom.size(); ++a) {
+        t->rom_load = 1;
+        t->rom_load_address = uint16_t(a);
+        t->rom_load_data = rom[a];
+        tick();
     }
+    t->rom_load = 0;
     t->reset = 0;
     t->eval();
     while (t->busy) tick();

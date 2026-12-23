@@ -60,25 +60,19 @@ from the upper half, starts the LA32's state memory at zero instead of heap
 contents, and adds the first-generation board described above (`gen1`). Nuked-MT32 and this directory are GPL-2.0-or-later, see
 [COPYING](COPYING).
 
-`make render` clones the pinned commit, applies the patch, builds a headless
-renderer ([sim/reference.cpp](sim/reference.cpp)) and plays the MIDI scenarios
-in [sim/scenarios.py](sim/scenarios.py) on an MT-32 2.04, a CM-32L 1.00 and an
-MT-32 1.07 from your own ROM images. Set `MT32_CONTROL`, `MT32_PCM`,
-`MT32_REVERB`, `CM32L_CONTROL`, `CM32L_PCM`, `CM32L_REVERB`,
-`MT32OLD_CONTROL`, `MT32OLD_PCM` and `MT32OLD_REVERB` to point at them. It
-checks that each boots, plays middle C at the right pitch, plays drums, 32
-voices of chords and a reverb tail, and on the CM-32L the sound effects from
-the upper PCM half. The other firmware versions (MT-32 1.04–1.06, Blue Ridge,
-2.03, 2.06, 2.07, CM-32L 1.02, CM-32LN 1.00) pass the same checks.
+The headless renderer ([sim/reference.cpp](sim/reference.cpp)) plays MIDI
+scenarios from your own ROM images. Earlier checks with it booted every
+firmware listed above and played notes, drums, 32 voices of chords and a
+reverb tail on each.
 
 ## Implementation
 
 | File | Contents |
 |---|---|
-| [mt32.sv](mt32.sv) | The board: 32 KiB RAM, gate array (ROM banking, LCD busy flag, buttons), MIDI pacing, partial scheduling and the ROM read port; `gen1` selects the first generation |
+| [mt32.sv](mt32.sv) | The board: gate array (ROM banking, LCD busy flag, buttons), MIDI pacing, partial scheduling and the ROM read port; `gen1` selects the first generation |
 | [mcs96.sv](mcs96.sv), [mcs96_cpu.sv](mcs96_cpu.sv), [mcs96_io.sv](mcs96_io.sv) | The 8098, cycle-equivalent to the MAME i8x9x core in the reference, with its timers, HSO CAM, A/D, PWM, serial port and interrupts |
 | [la32_sound.sv](la32_sound.sv), [la32.sv](la32.sv), [la32_tables.sv](la32_tables.sv) | The LA32 and the CPU-side decode of the sound chips |
-| [mt32_reverb.sv](mt32_reverb.sv) | The reverb chip with its 32 KiB ROM and 16K × 16 delay RAM |
+| [mt32_reverb.sv](mt32_reverb.sv) | The reverb chip |
 | [mt32_mix.sv](mt32_mix.sv) | The output mix: DAC bit order, dry channels, reverb, master volume from the CPU's PWM (second generation) |
 
 Time advances in LA32 partials, 32 per 32 kHz sample, in the reference's
@@ -89,28 +83,39 @@ does not depend on ROM read latency. A credit counter adds one partial per
 1/1.024 MHz of real time. Between steps the LA32 and the reverb compute the
 next partial ahead and the 8098 prepares its next time chunk, so a step mostly
 commits results: about 1 fabric clock for a synthesized partial, about 7 plus
-the PCM wait for a PCM partial, and about 10 for the CPU's share. Through the
-synth host's caches the board keeps real time at an 80 MHz fabric clock, with
+the PCM wait for a PCM partial, and about 14 for the CPU's share. Through the
+synth host's caches the board keeps real time at the 100 MHz fabric clock, with
 32 voices of polyphony and 200-clock DDR3 reads. The control ROM and PCM are
 read through the synth host's ROM caches from the DDR3 window (PCM at 0,
-control ROM at 300000h); the host copies the reverb ROM (320000h) into the
-reverb chip before it releases reset.
+control ROM at 300000h). The 32 KiB work RAM, the reverb ROM and the 16K × 16
+delay RAM are in the synth host, which shares them with the SC-55. Before it
+releases reset, the host copies the reverb ROM (320000h) into its image RAM
+and clears the other two.
 
 ## Tests
 
-- `make cpu-test` runs the 8098 in lockstep with the reference's LA32, reverb
-  and board on every ROM set and scenario, with and without bus wait
-  states. Every bus transfer, instruction and interrupt and the PCM output
-  must match. `make cpu-fuzz` compares random programs with MAME's core, and
-  `make cpu-mutate` checks that deliberate faults are caught.
-- `make la32-test` replays the recorded CPU accesses to the LA32 and reverb
-  at the reference's partial positions, with random PCM latency up to 200
-  clocks, and requires every output to match, including fuzzed register
-  writes and a saturated reverb. `make la32-mutate` checks deliberate faults.
-  Both record their traces (about 5 GB) afresh and delete them after a
-  passing run; `LA32_KEEP_TRACES=1` keeps them.
-- `make board-test` runs the whole board module with the ROMs behind a model
-  with random latency and compares its 32 kHz output with the reference
-  renderer, byte for byte, on every scenario of every ROM set.
+`make synth-test` in the repository root builds the simulations here, clones
+the pinned reference and runs these tests with the SC-55's
+([../sim/synth_test.py](../sim/synth_test.py)). `ONLY=mt32` or another part of
+a test's name selects some of them. The MIDI scenarios are in
+[sim/scenarios.py](sim/scenarios.py): a one-second tune with reverb, drums,
+the CM-32L's sound effects and all 32 partials, and eight seconds of slow
+envelopes.
+
+- `tune` plays the tune through the synth host with slow, irregular DDR3 reads
+  on each model. The output must match the reference byte for byte, with no
+  late partial. The MT-32 2.04 plays it between two runs of an SC-55 Mk II
+  (`switch`).
+- `cpu` runs the 8098 in lockstep with the reference's LA32, reverb and board.
+  Every bus transfer, instruction and interrupt and the PCM output must match,
+  on the MT-32 1.07 with bus wait states. `cpu long` does the same with the
+  slow envelopes. `cpu fuzz` compares 400 random programs with MAME's core and
+  fails if they leave an opcode out.
+- `sound fuzz` replays the CPU's accesses to the LA32 and reverb at the
+  reference's partial positions, with random PCM latency up to 200 clocks and
+  random register writes added. Every output and every partial's state must
+  match. `sound long` replays the slow envelopes. The `reverb` tests give the
+  reverb chip full-scale input and a random program, and `mix` checks the
+  output mix with random values.
 
 The synth host and its tests are described in [docs/architecture.md](../../../docs/architecture.md#sound-midi-and-roland-synths) and [docs/verification.md](../../../docs/verification.md).

@@ -7,12 +7,13 @@
 // (la32_cycles * 375) >> 8 periods; this module computes the same targets.
 // Pulse step for one clock after the LA32 has finished a partial, and do not
 // start the next partial before busy has fallen. busy rises in the clock
-// after step; the first instruction starts in that clock and busy falls in
-// the clock after the last one ends. Afterwards the CPU spends 8 clocks with
-// busy low preparing the next step; a step that arrives earlier waits for it
-// with busy high. With a zero-wait bus a step takes about 10 fabric clocks on
-// average and 38 at most in the MT-32 and CM-32L tests; a partial lasts
-// 78.1 clocks at 80 MHz. A step that arrives while busy is high is held.
+// after step and falls after the last instruction has ended. Afterwards the
+// CPU spends 3 clocks, and 1 for every pending HSO entry, with busy low
+// preparing the next step, or a few more when an entry is due. A step that
+// arrives in that time or while busy is high is held, with busy high. With a
+// zero-wait bus a step takes about 14 fabric clocks on average and at most 72
+// in the MT-32 and CM-32L tests, the longest being divisions; a partial lasts
+// 97.7 clocks at 100 MHz.
 //
 // extint and la32_sh3 may change only while busy is low, except that extint
 // falls in response to the CPU's write to an LA32 register. A rising extint
@@ -29,8 +30,8 @@
 // the LCD busy flag; while busy is low it is the value the reference reports
 // between clock() calls. The bus carries every access outside the internal
 // registers, opcode fetches included, one byte per transfer in the
-// reference's order. bus_valid, bus_write, bus_addr and bus_wdata are
-// registered and hold until bus_ready, which may be asserted in the same
+// reference's order. bus_valid, bus_write, bus_addr and bus_wdata come from
+// registers and hold until bus_ready, which may be asserted in the same
 // clock; read data is taken with bus_ready. The operand bytes of an
 // instruction follow its opcode as one burst: after each bus_ready the next
 // address is presented in the following clock with bus_valid still high, so

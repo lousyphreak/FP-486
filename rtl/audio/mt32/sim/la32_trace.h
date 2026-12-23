@@ -15,14 +15,14 @@
 // Sample counts from the first sample the reference computes. A CPU access
 // recorded at (sample, partial) ran after that partial and before the next.
 //
-// LA32_FUZZ=seed adds random register writes after the first second: at one
+// LA32_FUZZ=seed adds random register writes after the firmware starts: at one
 // partial boundary in eight a write to a random register file entry, and
 // now and then to an LA32 control register or a reverb control register.
 // They go through the CPU write decode and are recorded like CPU writes.
 //
-// LA32_FUZZ_REVERB=seed replaces the reverb chip's input after the first
-// second, in stretches of 2048 samples, by a full-scale square wave or full-
-// scale noise. Only the reverb replay can follow such a trace.
+// LA32_FUZZ_REVERB=seed replaces the reverb chip's input once the firmware
+// has started, in stretches of 2048 samples, by a full-scale square wave or
+// full-scale noise. Only the reverb replay can follow such a trace.
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -73,7 +73,7 @@ inline std::FILE *out()
 inline bool fuzz(uint16_t &address, uint8_t &data)
 {
     out();
-    if (!fuzzing || sample < 32000) return false;
+    if (!fuzzing || sample < 24000) return false;
     uint64_t boundary = uint64_t(sample) * 32 + partial;
     if (boundary != fuzz_boundary) {
         fuzz_boundary = boundary;
@@ -126,7 +126,7 @@ inline void initial(const uint32_t *ram2)
 inline int16_t reverb_input(int16_t value)
 {
     out();
-    if (!reverb_fuzzing || sample < 32000) return value;
+    if (!reverb_fuzzing || sample < 24000) return value;
     switch ((sample / 2048) % 3) {
     case 1: return (sample / 37) & 1 ? int16_t(32767) : int16_t(-32768);
     case 2: return int16_t(reverb_rng());

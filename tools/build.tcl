@@ -35,10 +35,6 @@ set_false_path -from [get_ports flash_miso]
 set_false_path -to [get_ports {flash_cs_n flash_mosi}]
 source [file join $project_dir constraints cpu_timing.tcl]
 source [file join $project_dir constraints cpu_placement.tcl]
-if {$sc55} {
-    source [file join $project_dir rtl audio sc55 sc55_timing.tcl]
-    sc55_timing synth/sc55_synth
-}
 # 48 kHz. Vivado keeps periods in single precision, which holds 20833.334
 # to within a picosecond but not 20833.333.
 create_clock -name audio_sample -period 20833.334 [get_pins -hier -filter {NAME =~ */audio_clock_q_reg/Q}]
@@ -63,7 +59,8 @@ set_max_delay -datapath_only [get_property PERIOD $ref_clock] -from $wb_clock -t
 opt_design
 
 place_design
-phys_opt_design
+# The default directive left the CPU's cache hit path just short of 10 ns.
+phys_opt_design -directive AggressiveExplore
 route_design
 report_timing_summary -file timing.rpt
 report_utilization -file utilization.rpt

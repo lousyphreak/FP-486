@@ -37,9 +37,7 @@ Individual test targets and mutation suites:
 | `make mixer-test` | `audio_mixer.sv` vs. bit-exact C++ model across random sources, −62 to 0 dB steps, mute, gain, line switches, bass/treble shelves, SB Pro filter, voice AC coupling (held DAC level fades, 20 Hz within 0.05 dB), and saturation. |
 | `make media-keys-test` | `media_keys.sv` volume/mute filtering across random scan-set-2 traffic, scan-set switches, and resets. |
 | `make fp486-test` | Builds `FP486.EXE` natively for Linux against a board port model, exercises all CLI/TUI commands and `FETCH` against `tools/sdput.py` on a FAT32 image, and verifies the filesystem with `fsck.fat`. |
-| `make synth-test` | *(Requires local ROM dumps in `SC55_ROMS` / `LA32_ROMS`, default `firmware/roland/`)* Runs SC-55 and MT-32/CM-32L cores behind `synth_host.sv` at typical and 200-clock DDR3 latency; MT-32 family output must match Nuked-MT32 byte for byte. |
+| `make synth-test` | *(Requires local ROM dumps in `SC55_ROMS` / `LA32_ROMS`, default `firmware/roland/`)* All SC-55 and MT-32 tests, about six minutes on a busy 16-core machine: tunes through `synth_host.sv` with slow DDR3 reads, the MT-32 family byte for byte against Nuked-MT32, its CPU in lockstep and with random programs, its sound chips and the SC-55's GP against recorded traces, slow envelopes, a GM Reset on ST, and the SC-55 CPUs' shared RAM. `ONLY=text` selects tests by name ([SC-55](../rtl/audio/sc55/README.md#simulation), [MT-32](../rtl/audio/mt32/README.md#tests)). |
 
 Standalone core test suites (including mutation and out-of-context synthesis):
 - **S3 ViRGE/DX:** `make -C rtl/video/virge test` / `lint` / `mutate` / `synth` ([`rtl/video/virge/README.md`](../rtl/video/virge/README.md))
-- **Roland SC-55:** `make -C rtl/audio/sc55 lint` / `validate` ([`rtl/audio/sc55/README.md`](../rtl/audio/sc55/README.md))
-- **Roland MT-32 family:** `make -C rtl/audio/mt32 cpu-test` / `la32-test` / `board-test` ([`rtl/audio/mt32/README.md`](../rtl/audio/mt32/README.md))

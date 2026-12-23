@@ -12,7 +12,7 @@ This standalone SystemVerilog device runs the original SC-55 Mk I, Mk II and ST 
 | [midi_wire.sv](midi_wire.sv) | Host queue and 31,250-baud MIDI frame scheduling |
 | [gp.sv](gp.sv) | TC24SC201AF and TC6116AF register interface, wave playback and looping, voice filters and envelopes, chorus and reverb delay memory, and DAC formatting |
 | [gp_math.sv](gp_math.sv) | GP arithmetic, interpolation coefficient ROM, envelope steps and delay-word encoding |
-| [sc55_timing.tcl](sc55_timing.tcl) | Vivado multicycle constraints for the H8 and Mitsubishi cores |
+| [gp_microcode.sv](gp_microcode.sv) | Microprogram of the GP's arithmetic unit |
 
 The CPU and GP can be instantiated independently. The C++ in `sim/` supplies ROM responses and MIDI bytes to Verilator and captures the HDL outputs. It contains no synth or CPU model.
 
@@ -32,11 +32,12 @@ Supply user-owned ROM dumps through `ROM_DIR`, for example `firmware/roland/sc55
 | `0x340000` | `sc55_rom2.bin`, 256 KiB | `rom2.bin`, 512 KiB | `rom2_st.bin`, 256 KiB |
 | `0x3ffff0` | `FP486ROM` and the model number, written by `sim/roms.py` for the board's synth host | Same | Same |
 
-To change profiles, stop MIDI input, mute the synth output and drain any accepted ROM request in the host adapter. Assert `reset`, set `model_select` and replace the ROM window. The SC-55 latches the model on each clock edge in reset. While `reset` and `irom_load_valid` are asserted, each rising edge writes one byte at `irom_load_addr`. Set `irom_load_sub = 0` to load 32 KiB at addresses `0x0000–0x7fff` or `irom_load_sub = 1` to load 4 KiB at `0x0000–0x0fff`. Deassert load-valid before releasing reset. The H8 and Mitsubishi core read these images from local synchronous RAM. Resume MIDI after the firmware initializes its receiver.
+To change profiles, stop MIDI input, mute the synth output and drain any accepted ROM request in the host adapter. Assert `reset`, set `model_select` and replace the ROM window. The SC-55 latches the model on each clock edge in reset. Under reset the host loads the 32 KiB H8 on-chip ROM into the image memory it connects to `image_address`, and the 4 KiB Mitsubishi ROM through `sub_load_valid`, `sub_load_addr` and `sub_load_data`, one byte per rising edge. Deassert load-valid before releasing reset. Resume MIDI after the firmware initializes its receiver.
 
 - `rom_addr[21:0]` is a four-byte-aligned logical offset. The host supplies its physical base. Complete a read by asserting `rom_ready` with the lowest-addressed byte at `rom_data[7:0]`. The arbiter gives a new GP read priority and holds the elected requester until completion. The MCU images at `0x300000` and `0x308000` are staging data for the host's load procedure.
+- The work RAM (`ram_*`), the H8 on-chip ROM image (`image_*`) and the GP delay memory (`delay_*`) are outside this module, so the synth host can share them with the MT-32 family. Every one returns read data two clocks after the address. The host loads the ROM image and clears the other two while it holds `reset`. The core clears its own memories at `load_addr` during that time, so `reset` must last until `load_addr` has taken every value. `sim/sc55_tb.sv` connects private memories for simulation and does the same.
 - `midi_valid` and `midi_ready` queue `midi_data[7:0]`. Keep valid and data stable until acceptance. `midi_ready` reports FIFO space. Reset clears the FIFO. The sender delivers one completed 8N1 byte every 320 µs, including the first queued byte. Mk I SCI drops bytes with RE clear, retains RDR on overrun and raises ERI (vector 52) before RXI (vector 53). Mk II and ST receive on the Mitsubishi UART2. [Hitachi SCI manual](https://www.triangledigital.org.uk/tds2020hm/sci.pdf)
-- `clk` defaults to 100 MHz and must be at least 48 MHz and at least four times `H8_HZ`. Elaboration fails otherwise. Mk I uses the `H8_HZ` enable (10 MHz by default) and 32 kHz synthesis. Mk II and ST use the board's fixed clocks. The Mk II block diagram shows a 24 MHz crystal (X1) on the H8, giving a 12 MHz φ, with the GP clocked from the H8's EXTAL. A separate 10 MHz crystal (X3) drives the sub-CPU's XIN. [Mk II service notes, pages 10 and 12](https://www.synfo.nl/servicemanuals/Roland/ROLAND_SC-55MKII_SERVICE_NOTES.pdf) The GP4 frame period derives from the 24 MHz clock and register slot count. The stock 28-slot setting gives approximately 33.103 kHz synthesis. Oversampling produces two stereo samples per synthesis period.
+- `clk` defaults to 100 MHz and must be at least 72 MHz and at least six times `H8_HZ`. Elaboration fails otherwise. Mk I uses the `H8_HZ` enable (10 MHz by default) and 32 kHz synthesis. Mk II and ST use the board's fixed clocks. The Mk II block diagram shows a 24 MHz crystal (X1) on the H8, giving a 12 MHz φ, with the GP clocked from the H8's EXTAL. A separate 10 MHz crystal (X3) drives the sub-CPU's XIN. [Mk II service notes, pages 10 and 12](https://www.synfo.nl/servicemanuals/Roland/ROLAND_SC-55MKII_SERVICE_NOTES.pdf) The GP4 frame period derives from the 24 MHz clock and register slot count. The stock 28-slot setting gives approximately 33.103 kHz synthesis. Oversampling produces two stereo samples per synthesis period.
 - Mk II and ST clock the H8 8-bit timer's external input from IC23A, a 74HC74 wired as a divide-by-two of φ. The firmware selects that input (TCR `0x0d`), so the timer advances every two φ cycles. Mk I advances every four.
 - The M37409 executes one bus cycle per f(XIN)/4, which gives the databook's 0.8 µs minimum instruction time at 10 MHz. Timer X counts f(XIN)/16. The sub firmware programs prescaler `0x7c` and timer `0x31`, a 10 ms tick at that rate. STP stops the oscillator and presets the prescaler and timer to `0xff` and `0x01`. An accepted interrupt restarts the oscillator, and the CPU resumes when Timer X underflows, 819.2 µs later. The firmware parks the sub-CPU in STP until the H8's first mailbox write. [Mitsubishi 1992 single-chip 8-bit microcomputer data book, Vol. 1, M37409M2-XXXSP/FP](https://bitsavers.trailing-edge.com/components/mitsubishi/melps/1992_Single-Chip_8_Bit_Microcomputers_Vol_1.pdf)
 - The Mk II and ST voice filter carries its band and low-pass state at 32 bits and applies no 20-bit saturation, following the reference's separate non-Mk I filter path. Mk I keeps the saturating 20-bit filter.
@@ -61,78 +62,61 @@ The pinned Nuked manifest uses the same Mk I board path and Wave A/B/C images fo
 
 ## FPGA implementation
 
-The design closes timing at 100 MHz on the board's XC7K325T-1. Each GP phase spreads its arithmetic over several fabric clocks. Every multiplier product and every pair of saturating additions is registered, and a step reads only state that earlier steps of the same phase left unchanged. One frame costs 2 clocks of DAC output and 150 clocks of effects, 6 per effect phase. Each delay-memory read spans two clocks through a second register, and the effect multiplier operands are selected during the second clock. Each voice slot then costs 15 clocks plus its five wave-ROM reads. The four wave-address steps run during those reads.
+The GP keeps its voice and effect state in block RAM. An address unit walks the voices, reads the wave ROMs and advances the playback positions. An arithmetic unit runs the microprogram in [gp_microcode.sv](gp_microcode.sv) with one multiplier, one saturating adder and one shifter. A frame takes 131 clocks plus 39 for each sounding and 10 for each silent voice, or longer if the wave reads take longer. The H8 reaches the state between frames. Its writes wait in a 16-entry queue, so only reads stall it.
 
-The H8 records a bus response on any clock and consumes it at the next φ edge, so its instruction logic starts from registers. A response that arrives on the φ clock itself waits one φ. The clock enables are registered accumulator carries. The interrupt requests and the highest-priority request are registered in turn. The GP register port takes a registered copy of the H8 request, which clears on the clock the GP accepts it. The SRAM and the H8 internal RAM each have their own read register and map to block RAM.
+The H8 records a bus response on any clock and consumes it at the next φ edge. Between two φ edges it works through one instruction step in six clocks with one ALU, one address adder and a register file in distributed RAM. The Mitsubishi core does the same in the three clocks after its enable. A response that arrives on the φ clock itself waits one φ. The clock enables are registered ticks of rate generators (`../synth_rate.sv`), whose counters are only as wide as the reduced ratio of the two clocks needs. The interrupt requests and the highest-priority request are registered in turn. SRAM, on-chip ROM and internal RAM reads and all accesses to the Mitsubishi chip complete three clocks after the request, which still fits in one φ period. The ROM arbiter registers the elected request, so a read costs one clock more than the external latency.
 
-Source [sc55_timing.tcl](sc55_timing.tcl) after synthesis and call `sc55_timing` with the sc55 instance path. It gives paths between registers of each CPU core four fabric clocks. Each core changes those registers only on its enable, which is at least four clocks apart for the H8 and sixteen for the Mitsubishi core. The H8's per-clock response registers keep single-cycle timing. The GP voice registers get two clocks to apply or release reset. Reset lasts at least the 32,768-clock SRAM clear, and the GP writes none of those registers during its 16,384-clock delay-memory clear.
+Every path is single-cycle, so the core needs no timing exceptions. These are its figures in the full board build on the XC7K325T-1 at 100 MHz, with Vivado 2026.2:
 
-An out-of-context run with Vivado 2026.2 placed and routed the SC-55 alone at a 10 ns clock with default directives and these constraints.
-
-| Measure | Before pipelining | Current |
+| Measure | Parallel GP and CPUs | Current |
 |---|---:|---:|
-| Worst setup slack | −14.872 ns | +1.213 ns |
-| Worst hold slack | — | +0.081 ns |
-| Slice LUTs | 32,538 | 23,756 (11.7%) |
-| Slice registers | 16,904 | 17,647 (4.3%) |
-| Block RAM tiles | 18.5 | 25.5 (5.7%) |
-| DSP48E1 | 58 | 33 (3.9%) |
+| LUTs, whole core | 23,875 | 4,428 |
+| LUTs, GP | 14,055 | 1,702 |
+| LUTs, H8 | 6,069 | 1,709 |
+| LUTs, M37409 | 2,797 | 614 |
+| Worst setup slack on the core's paths | +0.114 ns | +1.053 ns |
 
-The block RAM holds the 32 KiB SRAM, the 32 KiB H8 on-chip ROM and the 32 KiB GP delay memory in eight 36 Kib tiles each, plus the 4 KiB Mitsubishi ROM and the 1 KiB H8 internal RAM. The interpolation coefficients are kept in LUTs. The GP keeps only the voice words that its register decode reaches, six of the eight bank A words and twelve of the sixteen bank B words per slot. The GP request data, write latch, reset, state and step registers are replicated because they drive most GP registers.
-
-The worst remaining path runs from the GP voice slot register into a voice multiplier input. The 20th-worst path has 1.421 ns of slack.
-
-The five reference GP replays below still match the fork exactly. The added GP clocks and the H8 response capture shift firmware register updates relative to synthesis frames, so playback captures differ from earlier builds.
+The 32 KiB SRAM, the H8 on-chip ROM and the GP delay memory belong to the synth host, which shares them with the MT-32 family. The core itself keeps the 4 KiB Mitsubishi ROM and the GP state in block RAM. One more dual-port block RAM holds the H8's 1 KiB of on-chip RAM and, in its other half, the Mitsubishi chip's zero page, the shared RAM, the mailboxes and the registers that only read back.
 
 ## Simulation
 
-Run from the repository root with Verilator, a C++ compiler, Python 3, and Make.
+`make synth-test` in the repository root builds the simulations here and runs them with the MT-32's ([../sim/synth_test.py](../sim/synth_test.py)). It needs Verilator, a C++ compiler, CMake, Python 3 and your ROM dumps, and downloads the pinned reference once. `ONLY=mk2` or another part of a test's name selects some of the tests. The MIDI scenarios and their checks are in [sim/scenarios.py](sim/scenarios.py).
 
-```sh
-make -C rtl/audio/sc55 -j$(nproc) lint
-make -C rtl/audio/sc55 -j$(nproc) validate ROM_DIR="$PWD/firmware/roland/sc55/mk1-v1.21"
-make -C rtl/audio/sc55 -j$(nproc) validate ROM_DIR="$PWD/firmware/roland/sc55/mk2-v1.01"
-make -C rtl/audio/sc55 -j$(nproc) validate ROM_DIR="$PWD/firmware/roland/sc55/st-v1.01"
-```
+| Test | What it does |
+|---|---|
+| `mk1-v1.21 tune` | GM Reset, a note, a variation tone with pan, effects and drums, then more notes than voices, through the synth host with slow, irregular DDR3 reads |
+| `switch mk2 mt32 mk2` | The same tune on Mk II, then an MT-32, then Mk II again on one synth host. Both Mk II runs must be identical |
+| `mk2-v1.01 long` | Five seconds of a slowly swelling and fading note and one that only the pedal holds, on the core alone |
+| `st-v1.01 gm-reset` | GM Reset and the six seconds its firmware may take for it, then a note, on the core alone |
+| `gp replay` | The GP against Nuked-SC55 with a short, dense song, on Mk I and Mk II |
+| `sc55 gp4 filter` | The Mk II/ST voice filter with random and extreme state |
+| `sc55 shared ram` | The H8 and the Mitsubishi CPU on their shared RAM, access flags and mailboxes at the same time, against a model |
 
-Each case loads the on-chip ROM through the board port during reset, then boots at zero and nonzero external ROM wait states. The capture starts after the firmware enables GP oversampling. MIDI cases also allow 16,384 PCM frames for firmware startup and submit fixture bytes to the host queue at least 21 Mk I or 22 Mk II/ST output frames apart. The runner checks that the firmware executes without illegal instructions, accepts all input, and delivers every requested stereo sample at the selected model's output cadence. Playback validation measures onset and GP voice enables. It also checks held middle-C pitch and release in the GM case and stereo separation in the GS case.
+The Mk II runs start without a reset, so they set the master tune first: its firmware leaves that unset at power-on and plays almost a semitone flat, in the reference too. No reference renders the whole SC-55 exactly. The playback tests check that the firmware runs without illegal instructions, takes all MIDI input and delivers every sample on time, and they measure onset, middle-C pitch, voices, stereo separation and release. The two tests on the core alone run it from a 75 MHz fabric clock, which leaves out idle clocks. The CPUs and the audio keep their rates.
 
-Mk II and ST receive the fixture's GM or GS Reset during pre-roll. The fixture gives the firmware six additional seconds to finish that reset before sending the program and note messages.
+Each scenario captures PCM as little-endian signed 16-bit left then right, and the GP writes from reset as little-endian 32-bit words with the address in bits 13:8 and the data in bits 7:0.
 
-| Case | MIDI stimulus | ROM wait clocks | Frames per run |
-|---|---|---:|---:|
-| `boot` | Cold start through GP configuration | 3 | 1,024 |
-| `gm-note` | GM Reset, program change, note-on and release | 5 | 17,000 |
-| `gs-banks-effects` | GS Reset, bank/program changes, effect sends and pan, running status and drums | 3 | 20,000 |
-| `polyphony` | 30 sustained notes with running status, note-off and pedal release | 7 | 20,000 |
+### Earlier results
 
-The default comparison requires exact agreement between the two boot runs. During playback, ROM waits shift some firmware register updates relative to the free-running audio clock. The runner reports the first PCM difference and the playback measurements for both runs.
-
-To compare an external reference, supply `REFERENCE_DIR=/path/to/traces` and `CASE` for the captured cases. Use the generated `.build/<case>.midi` with the reference. Its first line gives capture length and skipped startup frames after the GP oversampling write. Following lines contain a signed decimal capture-frame index and a hexadecimal MIDI byte. Negative indices schedule bytes during pre-roll. The comparison uses the zero-wait run and requires exact matches in `<case>.pcm` and `<case>.gp`. PCM is little-endian signed 16-bit left then right. GP writes start at reset and are little-endian 32-bit words with address in bits 13:8 and data in bits 7:0.
-
-The Verilator executable accepts repeated groups of `ROM.pack events.txt PCM.bin GP.bin ROM_WAIT MODEL` arguments. Each group loads its ROM window and internal images under reset on the same SC-55 instance.
-
-### Results
-
-All eight runs passed with Verilator 5.054 and the v1.21 ROMs. Each run maintained the 64 kHz output cadence with a maximum interval of 1,565 fabric clocks. The GP emits a frame's first sample two clocks after its sample tick and the second on the tick, so intervals alternate around the 1,562.5-clock period. The two boot runs matched all 314 GP writes and 1,024 captured idle stereo samples. The zero-wait run also matched the saved boot reference.
+These are from longer suites that `make synth-test` replaced. They ran each case at zero and nonzero ROM wait states. All eight runs passed with Verilator 5.054 and the v1.21 ROMs. Each run maintained the 64 kHz output cadence with a maximum interval of 1,563 fabric clocks. The GP emits both samples of a frame the same number of clocks after their sample ticks. The two boot runs matched all 314 GP writes and 1,024 captured idle stereo samples. The zero-wait run also matched the saved boot reference.
 
 | Playback case | Peak GP voice enables | First active frame, zero wait | First active frame, with waits |
 |---|---:|---:|---:|
-| `gm-note` | 1 | 7,782 | 7,784 |
-| `gs-banks-effects` | 6 | 8,702 | 8,704 |
-| `polyphony` | 24 | 10,595 | 10,609 |
+| `gm-note` | 1 | 7,778 | 7,778 |
+| `gs-banks-effects` | 6 | 8,702 | 8,702 |
+| `polyphony` | 24 | 10,626 | 10,589 |
 
 Both GM runs measured 264.5 Hz for the held middle C in the selected window and passed the note release check. Playback scenarios have functional validation and still need aligned external captures to establish bit-exact PCM agreement.
 
-Boot and GM playback passed at both ROM latencies on Mk I v1.00, v1.10, v1.20, v1.21 and v2.00. All four Mk I v1.21 cases reproduced their pre-switching PCM and GP captures byte for byte.
+Before the GP and the CPUs were rewritten around block RAM, boot and GM playback passed at both ROM latencies on Mk I v1.00, v1.10, v1.20, v1.21 and v2.00. All four Mk I v1.21 cases reproduced their pre-switching PCM and GP captures byte for byte.
 
-Mk II v1.01 and ST v1.01 passed all four cases at both ROM latencies. Each reproduced its 365 boot GP writes and 1,024 idle PCM frames across latencies, with a maximum PCM interval of 1,513 fabric clocks. The pinned reference also enabled only the three drum voices in the GS fixture on both models. Bank 63, program 16 invokes capital tone fallback on Mk I.
+Mk II v1.01 and ST v1.01 passed all four cases at both ROM latencies. Each reproduced its 365 boot GP writes and 1,024 idle PCM frames across latencies, with a maximum PCM interval of 1,511 fabric clocks. The pinned reference also enabled only the three drum voices in the GS fixture on both models. Bank 63, program 16 invokes capital tone fallback on Mk I.
 
 | Playback case | Peak GP voice enables | Mk II onset, zero wait / with waits | ST onset, zero wait / with waits |
 |---|---:|---:|---:|
-| `gm-note` | 1 | 7,776 / 7,782 | 7,779 / 7,783 |
-| `gs-banks-effects` | 3 | 9,768 / 9,770 | 9,772 / 9,770 |
-| `polyphony` | 28 | 10,442 / 10,578 | 10,355 / 10,493 |
+| `gm-note` | 1 | 7,776 / 7,776 | 7,777 / 7,777 |
+| `gs-banks-effects` | 3 | 9,772 / 9,772 | 9,770 / 9,770 |
+| `polyphony` | 28 | 10,370 / 10,480 | 10,369 / 10,480 |
 
 Both later models measured 264.8 Hz for held middle C in the GM case. These onsets include the GP4 8-bit timer and M37409 Timer X clock rates. The Mk I v1.21 PCM and GP captures in all four cases were unchanged by those corrections.
 
@@ -148,7 +132,7 @@ In the chorus/reverb fixture with the original 14.4-second warm-up, the first no
 
 ### GP4 filter check
 
-`make check-gp4-filter` compares the RTL Mk II/ST voice filter function with the reference's non-Mk I filter arithmetic, built with wrapping signed overflow. Four million random cases with 20-bit, wider and full 32-bit filter state matched. GP replays of the Mk II and ST chorus/reverb fixtures, a 1.97-million-frame Mk II MIDI fixture and a maximum-resonance Mk II fixture also matched the reference with zero PCM, read and accumulator differences. None of these MIDI fixtures drove the filter state beyond 20 bits, so the function check covers that range.
+The `sc55 gp4 filter` test runs voices through the complete GP and compares the Mk II/ST voice filter with the reference's non-Mk I filter arithmetic, built with wrapping signed overflow. About four million random cases with 20-bit, wider and full 32-bit filter state matched. GP replays of the Mk II and ST chorus/reverb fixtures, a 1.97-million-frame Mk II MIDI fixture and a maximum-resonance Mk II fixture also matched the reference with zero PCM, read and accumulator differences. None of these MIDI fixtures drove the filter state beyond 20 bits, so the function check covers that range.
 
 ## Differential verification against the Nuked-SC55 fork
 
@@ -156,24 +140,16 @@ The fork's reference renderer at commit `66d12727cc43000d38094aaf2f76dc30cc93f44
 
 The trace patch records GP bus accesses, synthesis frame boundaries, PCM and the final voice mix. The replay drives the recorded bus accesses and frame boundaries into the RTL GP, using the same external wave ROMs. It checks PCM, read data and the 20-bit mix accumulators from power-on through the end of the fixture.
 
-Run from `rtl/audio/sc55` with a fresh checkout of the fork and the five ROM images.
+`make synth-test` does this with a short song. The patch also cuts the reference's silent start-up from about nine seconds to under one when it sends no reset. To replay a whole song, build the tests once and run from `rtl/audio/sc55`:
 
 ```sh
 rom_dir=/absolute/path/to/SC-55-v1.21
-reference="$PWD/.build/nuked-sc55-reference"
-git clone https://github.com/jcmoyer/Nuked-SC55.git "$reference"
-git -C "$reference" checkout --detach 66d12727cc43000d38094aaf2f76dc30cc93f448
-git -C "$reference" apply "$PWD/sim/reference_gp_trace.patch"
-cmake -S "$reference" -B "$reference/build" -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_DISABLE_FIND_PACKAGE_SDL2=TRUE
-cmake --build "$reference/build" -j$(nproc) --target nuked-sc55-render
-
+reference="$PWD/.build/nuked-sc55"
 SC55_REFERENCE_TRACE="$PWD/.build/chorus-reverb.trace" "$reference/build/nuked-sc55-render" \
     --stdout "$reference/test/integration/chorus_reverb/chorus_reverb.mid" \
     --rom-directory "$rom_dir" --romset mk1-v1.21 --reset gm > .build/reference.pcm
-make -j$(nproc) replay-gp ROM_DIR="$rom_dir" REFERENCE_TRACE="$PWD/.build/chorus-reverb.trace"
+make replay-gp ROM_DIR="$rom_dir" REFERENCE_TRACE="$PWD/.build/chorus-reverb.trace"
 cmp .build/reference.pcm .build/gp-replay.pcm
-sha256sum .build/reference.pcm .build/gp-replay.pcm
 ```
 
 The GP replay matched all 980,476 synthesis frames in this trace. The exported 792,000 stereo samples and the renderer output both had SHA-256 `37a3da3cb1d40e2755296a5ce7ff6046a1cae98443c1489ff05959cfaa1c0854`.

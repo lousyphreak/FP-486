@@ -6,7 +6,8 @@
 // On the first-generation board (gen1) every DAC input, the reverb output
 // included, is shifted left by one bit without the wrap of bit 14 into
 // bit 0, and the PWM drives no VCA (the firmware sets the master volume
-// digitally), so the volume factor is 255/255.
+// digitally), so the volume factor is 255/255. The dry and reverb inputs must
+// hold until valid; pwm is sampled at start.
 module mt32_mix (
     input  wire        clk, reset,
     input  wire        start,
@@ -21,7 +22,6 @@ module mt32_mix (
     typedef enum logic [3:0] {IDLE, PRODUCT, SCALE, DIV25, SUM, ABS, VOLUME, DIVIDE, DIV255, STORE} state_t;
     state_t state;
 
-    logic signed [15:0] d0, d1, d2, d3, rv0, rv1;
     logic [7:0] vol;
     logic channel;          // 0 left, 1 right
     logic negative;
@@ -37,11 +37,12 @@ module mt32_mix (
         return {s[15], s[13:0], s[14] && !gen1};
     endfunction
 
-    wire signed [15:0] rv = channel ? rv0 : rv1;
+    wire signed [15:0] rv_in = channel ? reverb0 : reverb1;
+    wire signed [15:0] rv = gen1 ? expand(rv_in) : rv_in;
     logic signed [20:0] rv17;
     wire signed [18:0] reverb_part = negative ? -19'(num[19:0]) : 19'(num[19:0]);
-    wire signed [18:0] dry_sum = channel ? 19'(expand(d2)) + 19'(expand(d3))
-                                         : 19'(expand(d0)) + 19'(expand(d1));
+    wire signed [18:0] dry_sum = 19'(expand(channel ? dry[2] : dry[0])) +
+                                  19'(expand(channel ? dry[3] : dry[1]));
     wire [9:0] rem_next = {rem, num[25]};
     wire fits = rem_next >= {2'b0, divisor};
     wire signed [26:0] scaled = negative ? -27'(num) : 27'(num);
@@ -56,8 +57,6 @@ module mt32_mix (
         end else begin
             case (state)
                 IDLE: if (start) begin
-                    {d0, d1, d2, d3} <= {dry[0], dry[1], dry[2], dry[3]};
-                    {rv0, rv1} <= gen1 ? {expand(reverb0), expand(reverb1)} : {reverb0, reverb1};
                     vol <= gen1 ? 8'd255 : 8'd255 - pwm;
                     channel <= 1'b0;
                     state <= PRODUCT;

@@ -4,24 +4,28 @@
 // partial.
 //
 // While it waits for the start pulse, the chip computes the partial's two
-// steps ahead (six clocks): both program words, both delay-memory reads,
-// with the first step's write forwarded to the second step's read, and all
-// four accumulator operations. A control write restarts that computation.
-// The start pulse commits the two steps, both delay-memory writes included,
-// on the start clock, or once the computation completes. busy covers the
-// clocks from an accepted start to the commit, and control writes are only
-// accepted while not busy, between two partials.
+// steps ahead (seven clocks): both program words, one after the other from
+// one ROM port, both delay-memory reads, with the first step's write
+// forwarded to the second step's read, and all four accumulator operations
+// on one adder. A control write restarts that computation. The start pulse
+// commits the two steps, both delay-memory writes included, on the start
+// clock, or once the computation completes. busy covers the clocks from an
+// accepted start to the commit, and control writes are only accepted while
+// not busy, between two partials.
 //
-// The ROM loads through rom_load (or from ROM_INIT, 8192 32-bit words with
-// the byte at the lowest address in bits 7:0). Reset clears the delay RAM in
-// 16,384 clocks.
-module mt32_reverb #(
-    parameter string ROM_INIT = ""
-) (
+// The program ROM (synth_image_ram, 8192 32-bit words) and the delay memory
+// (synth_delay_ram) are outside. Both return read data two clocks after the
+// address. The delay memory reads on every clock, and the chip uses no read
+// that coincides with a write. The synth host clears the delay memory while
+// it holds reset.
+module mt32_reverb (
     input  wire        clk, reset,
-    input  wire        rom_load,
-    input  wire [14:0] rom_load_address,
-    input  wire [7:0]  rom_load_data,
+    output wire [14:2] image_address,
+    input  wire [31:0] image_rdata,
+    output wire [13:0] delay_address_a, delay_address_b,
+    output wire        delay_write_a, delay_write_b,
+    output wire [15:0] delay_wdata_a, delay_wdata_b,
+    input  wire [15:0] delay_rdata_a, delay_rdata_b,
     input  wire        start,
     // The input samples that replace the chip's input before the steps of
     // partials 4 and 20, LA32 output words, which the chip halves. Each must
@@ -38,17 +42,12 @@ module mt32_reverb #(
     /* verilator lint_on UNUSEDSIGNAL */
     output logic signed [15:0] out0, out1
 );
-    typedef enum logic [2:0] {CLEAR, V0, V1, V2, V3, V4, READY} state_t;
+    typedef enum logic [2:0] {V0, V1, V2, V3, V4, V5, V6, READY} state_t;
     state_t state;
     logic accepted;
-    assign busy = accepted || state == CLEAR;
+    assign busy = accepted;
     wire go = accepted || start;
 
-    logic [31:0] rom [8192];
-    logic [15:0] ram [16384];
-    initial if (ROM_INIT != "") $readmemh(ROM_INIT, rom);
-
-    logic [13:0] clear_address;
     logic [5:0] step;             // first step of the partial (even)
     logic [15:0] samples;
     logic [1:0] bank;
@@ -63,11 +62,12 @@ module mt32_reverb #(
     logic [1:0] ctrlext;
 
     // The two steps (A, B) computed ahead.
-    logic [31:0] word_a, word_b;
-    logic [15:0] ram_qa, ram_qb;
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [31:0] word_a, word_b;  // the address bits go to addr_a, addr_b
+    /* verilator lint_on UNUSEDSIGNAL */
     logic [13:0] addr_a, addr_b;
-    logic [32:0] op_a0, op_a, op_b0, op_b;
-    logic signed [15:0] data_a, ramin_a, read_b;
+    logic [32:0] op;              // accumulator, shifter and shifter carry
+    logic signed [15:0] accum_a, data_a, ramin_a, read_b;
 
     // One accumulator operation (accum_op in the reference).
     /* verilator lint_off UNUSEDSIGNAL */
@@ -102,38 +102,43 @@ module mt32_reverb #(
     wire [3:0] saw1v = saw0[4] ? 4'hf : saw1[4:1];
     wire signed [15:0] in_now = step == 6'd8 ? input4 >>> 1 : step == 6'd40 ? input20 >>> 1 : in_sample;
     wire write_a = !word_a[9], write_b = !word_b[9];
-    wire signed [15:0] data_b = word_b[8] ? in_now : op_b[32:17];
+    wire signed [15:0] data_b = word_b[8] ? in_now : op[32:17];
     wire signed [15:0] ramin_b = write_b ? data_b : read_b;
     wire commit = state == READY && go;
 
-    // Program ROM: port A loads and reads step A's word, port B reads step B's.
-    wire [12:0] rom_addr_a = rom_load ? rom_load_address[14:2] : {bank, high, step};
-    always_ff @(posedge clk) begin
-        for (int lane = 0; lane < 4; lane++)
-            if (rom_load && rom_load_address[1:0] == 2'(lane))
-                rom[rom_addr_a][8 * lane +: 8] <= rom_load_data;
-        if (state == V0) word_a <= rom[rom_addr_a];
-    end
-    always_ff @(posedge clk) if (state == V0) word_b <= rom[{bank, high, step | 6'd1}];
+    // Step A's program word, then step B's.
+    assign image_address = {bank, high, step[5:1], state == V1};
 
-    // Delay RAM: both ports read ahead (V2) and write on the commit.
-    wire clearing = state == CLEAR;
-    wire [13:0] ram_addr_a = clearing ? clear_address : addr_a;
-    wire ram_we_a = clearing || (commit && write_a && !(write_b && addr_a == addr_b));
-    always_ff @(posedge clk) begin
-        if (ram_we_a) ram[ram_addr_a] <= clearing ? 16'd0 : data_a;
-        if (state == V2) ram_qa <= ram[ram_addr_a];
+    // Both delay-memory ports read ahead and write on the commit.
+    assign delay_address_a = addr_a;
+    assign delay_write_a = commit && write_a && !(write_b && addr_a == addr_b);
+    assign delay_wdata_a = data_a;
+    assign delay_address_b = addr_b;
+    assign delay_write_b = commit && write_b;
+    assign delay_wdata_b = data_b;
+
+    // The accumulator operation of each clock: the two that the previous
+    // step's word left over, then the two of step A's word. The last one
+    // needs step A's delay-memory value.
+    wire signed [15:0] ramin_a_now = write_a ? data_a : delay_rdata_a;
+    logic [7:0] op_ctrl;
+    logic op_ext;
+    logic [32:0] op_state;
+    logic signed [15:0] op_ramin;
+    always_comb begin
+        case (state)
+            V0: {op_ctrl, op_ext, op_state, op_ramin} = {ctrl0, ctrlext[1], accum, shifter, shifter_add, ramin};
+            V1: {op_ctrl, op_ext, op_state, op_ramin} = {ctrl1, ctrlext[0], op, ramin};
+            V5: {op_ctrl, op_ext, op_state, op_ramin} = {word_a[15:8], word_a[23], op, ramin_a_now};
+            default: {op_ctrl, op_ext, op_state, op_ramin} = {word_a[31:24], word_a[22], op, ramin_a};
+        endcase
     end
-    always_ff @(posedge clk) begin
-        if (commit && write_b) ram[addr_b] <= data_b;
-        if (state == V2) ram_qb <= ram[addr_b];
-    end
+    wire [32:0] op_next = accum_op(op_ctrl, op_ext, shift_sel, op_state, op_ramin);
 
     always_ff @(posedge clk) begin
         if (reset) begin
-            state <= CLEAR;
+            state <= V0;
             accepted <= 1'b0;
-            clear_address <= '0;
             {step, samples, bank, saw0, saw1, high, shift_sel} <= '0;
             {in_sample, accum, shifter, ramin, out0, out1} <= '0;
             shifter_add <= 1'b0;
@@ -141,41 +146,43 @@ module mt32_reverb #(
         end else begin
             if (start) accepted <= 1'b1;
             case (state)
-                CLEAR: begin
-                    clear_address <= clear_address + 1'b1;
-                    if (&clear_address) state <= V0;
-                end
-                // Step A's first operation; both words are read.
                 V0: begin
-                    op_a0 <= accum_op(ctrl0, ctrlext[1], shift_sel, {accum, shifter, shifter_add}, ramin);
+                    op <= op_next;
                     state <= V1;
                 end
                 V1: begin
-                    op_a <= accum_op(ctrl1, ctrlext[0], shift_sel, op_a0, ramin);
-                    addr_a <= samples[13:0] + {word_a[21:16], word_a[7:0]};
-                    addr_b <= samples[13:0] + {word_b[21:16], word_b[7:0]};
+                    op <= op_next;
                     state <= V2;
                 end
                 V2: begin
-                    data_a <= word_a[8] ? in_now : op_a[32:17];
+                    word_a <= image_rdata;
+                    addr_a <= samples[13:0] + {image_rdata[21:16], image_rdata[7:0]};
+                    accum_a <= op[32:17];
+                    data_a <= image_rdata[8] ? in_now : op[32:17];
                     state <= V3;
                 end
-                // Step B, with step A's delay-memory value.
                 V3: begin
-                    ramin_a <= write_a ? data_a : ram_qa;
-                    op_b0 <= accum_op(word_a[15:8], word_a[23], shift_sel, op_a, write_a ? data_a : ram_qa);
-                    read_b <= write_a && addr_a == addr_b ? data_a : ram_qb;
+                    word_b <= image_rdata;
+                    addr_b <= samples[13:0] + {image_rdata[21:16], image_rdata[7:0]};
                     state <= V4;
                 end
-                V4: begin
-                    op_b <= accum_op(word_a[31:24], word_a[22], shift_sel, op_b0, ramin_a);
+                V4: state <= V5;
+                // Step B, with step A's delay-memory value.
+                V5: begin
+                    op <= op_next;
+                    ramin_a <= ramin_a_now;
+                    state <= V6;
+                end
+                V6: begin
+                    op <= op_next;
+                    read_b <= write_a && addr_a == addr_b ? data_a : delay_rdata_b;
                     state <= READY;
                 end
                 READY: if (go) begin
                     accepted <= 1'b0;
                     if (step == 6'd48) out0 <= accum;
-                    if ((step | 6'd1) == 6'd57) out1 <= op_a[32:17];
-                    {accum, shifter, shifter_add} <= op_b;
+                    if ((step | 6'd1) == 6'd57) out1 <= accum_a;
+                    {accum, shifter, shifter_add} <= op;
                     ramin <= ramin_b;
                     ctrl0 <= word_b[15:8];
                     ctrl1 <= word_b[31:24];
@@ -198,7 +205,7 @@ module mt32_reverb #(
                     2'd2: saw0 <= {ctrl_data[3:0], 1'b0};
                     default: ;
                 endcase
-                if (state != CLEAR) state <= V0;
+                state <= V0;
             end
         end
     end

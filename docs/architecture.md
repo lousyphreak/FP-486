@@ -90,7 +90,8 @@ Both the Sound Blaster DSP (command `38h` and UART commands `34h–37h`) and the
 
 The synth host ([`rtl/audio/synth_host.sv`](../rtl/audio/synth_host.sv)) runs either the [SC-55](../rtl/audio/sc55/README.md) (Mk I, Mk II, ST) or the [MT-32 family](../rtl/audio/mt32/README.md) (MT-32 1.0x/2.0x, CM-32L, LAPC-I, CM-64 LA, CM-32LN, LAPC-N, CM-500 LA) from user-supplied ROM dumps uploaded into the 4 MiB DDR3 window at `E000000`. The synth keeps running across CPU resets.
 
-- Uploads go through an address register and auto-incrementing 32-bit data port while the synth is stopped; starting validates the `FP486ROM` header, clears both 16 KiB 2-way ROM caches (wave/PCM below `300000h`, program/control above), loads on-chip MCU or reverb ROMs into block RAM, and releases reset.
+- Uploads go through an address register and auto-incrementing 32-bit data port while the synth is stopped; starting validates the `FP486ROM` header, clears both 16 KiB 2-way ROM caches (wave/PCM below `300000h`, program/control above), loads on-chip MCU or reverb ROMs into block RAM while it clears the work and delay RAMs, and releases reset.
+- Only one synth runs at a time, so both share one 32 KiB work RAM, one 32 KiB on-chip ROM image and one 16K × 16 delay RAM in the host.
 - Output (64 kHz Mk I, ~66.2 kHz Mk II/ST, or 32 kHz MT-32 family) is converted to 48 kHz by a 64-tap, 128-phase Kaiser-windowed sinc resampler ([`tools/synth_resampler_coefficients.py`](../tools/synth_resampler_coefficients.py)) and fed into the mixer's line input (`2Eh` / `38h–39h`, muted on mixer reset until raised by `FP486 SYNTH` or a mixer).
 
 ## Pico–FPGA Link

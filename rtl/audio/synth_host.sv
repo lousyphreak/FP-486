@@ -90,6 +90,8 @@ module synth_host #(
     logic buffer_valid = 1'b0;
     logic [21:4] buffer_line;
     logic [15:0] buffer_mask;
+    // Also holds the line of a read-back and the line that the start sequence
+    // copies into the core, both only while no upload is buffered.
     logic [127:0] buffer_data;
 
     // Cores. Only the selected one leaves reset.
@@ -105,19 +107,62 @@ module synth_host #(
     wire [12:0] sub_fault_pc;
     wire [23:0] h8_fault_pc;
     wire signed [15:0] sc55_left, sc55_right, la32_left, la32_right;
+
+    // The memories of the selected core: the SC-55's SRAM, H8 on-chip ROM and
+    // GP delay memory, or the MT-32's RAM, reverb ROM and reverb delay memory.
+    // While the cores are in reset, the host loads the ROM image and clears
+    // the other two at the load address. That runs through every address before
+    // each start, and the cores clear their own memories with its low bits.
+    wire [14:0] ram_address, sc55_ram_address, la32_ram_address;
+    wire ram_write, sc55_ram_write, la32_ram_write;
+    wire [7:0] ram_wdata, sc55_ram_wdata, la32_ram_wdata, ram_rdata;
+    wire [14:2] image_address, sc55_image_address, la32_image_address;
+    wire [31:0] image_rdata;
+    // Per delay-memory port: write, address, data.
+    typedef struct packed {
+        logic write;
+        logic [13:0] address;
+        logic [15:0] data;
+    } delay_request_t;
+    delay_request_t delay_a, delay_b, sc55_delay, la32_delay_a, la32_delay_b;
+    wire [15:0] delay_rdata_a, delay_rdata_b;
+    assign {ram_write, ram_address, ram_wdata} = core_reset ? {1'b1, load_addr, 8'h00} :
+                                                 la32 ? {la32_ram_write, la32_ram_address, la32_ram_wdata} :
+                                                        {sc55_ram_write, sc55_ram_address, sc55_ram_wdata};
+    assign image_address = la32 ? la32_image_address : sc55_image_address;
+    assign delay_a = core_reset ? {1'b1, load_addr[13:0], 16'h0000} : la32 ? la32_delay_a : sc55_delay;
+    // The SC-55 uses port a alone.
+    assign delay_b = '{write: la32 && la32_delay_b.write, address: la32_delay_b.address, data: la32_delay_b.data};
+    synth_work_ram work_ram (
+        .clk, .address(ram_address), .write(ram_write), .wdata(ram_wdata), .rdata(ram_rdata)
+    );
+    synth_image_ram image_ram (
+        .clk, .load(load_valid && !load_sub), .load_address(load_addr), .load_data,
+        .address(image_address), .rdata(image_rdata)
+    );
+    synth_delay_ram delay_ram (
+        .clk, .address_a(delay_a.address), .address_b(delay_b.address),
+        .write_a(delay_a.write), .write_b(delay_b.write), .wdata_a(delay_a.data), .wdata_b(delay_b.data),
+        .rdata_a(delay_rdata_a), .rdata_b(delay_rdata_b)
+    );
     wire core_midi_valid = midi_valid && state == RUNNING;
     wire core_midi_ready = la32 ? la32_midi_ready : sc55_midi_ready;
 `ifdef NO_SC55
     localparam bit HAS_SC55 = 0;
     assign {sc55_rom_valid, sc55_rom_addr, sc55_midi_ready, sc55_pcm_valid, sc55_left, sc55_right,
-            voice_slots, frame_missed, h8_fault, sub_fault, sub_fault_pc, h8_fault_pc} = '0;
+            voice_slots, frame_missed, h8_fault, sub_fault, sub_fault_pc, h8_fault_pc,
+            sc55_ram_address, sc55_ram_write, sc55_ram_wdata, sc55_image_address} = '0;
+    assign sc55_delay = '0;
 `else
     localparam bit HAS_SC55 = 1;
     sc55 #(.CLOCK_HZ(CLOCK_HZ)) sc55_synth (
         .clk, .reset(core_reset || la32), .model_select(model[1:0]),
         .midi_valid(core_midi_valid && !la32), .midi_data, .midi_ready(sc55_midi_ready),
-        .irom_load_valid(load_valid && !la32), .irom_load_sub(load_sub), .irom_load_addr(load_addr),
-        .irom_load_data(load_data),
+        .sub_load_valid(load_valid && load_sub), .load_addr(load_addr[11:0]), .sub_load_data(load_data),
+        .ram_address(sc55_ram_address), .ram_write(sc55_ram_write), .ram_wdata(sc55_ram_wdata), .ram_rdata,
+        .image_address(sc55_image_address), .image_rdata,
+        .delay_address(sc55_delay.address), .delay_write(sc55_delay.write), .delay_wdata(sc55_delay.data),
+        .delay_rdata(delay_rdata_a),
         .rom_valid(sc55_rom_valid), .rom_addr(sc55_rom_addr), .rom_ready(rom_ready && !la32), .rom_data,
         .pcm_valid(sc55_pcm_valid), .pcm_ready(1'b1), .pcm_left(sc55_left), .pcm_right(sc55_right),
         .dac_left(), .dac_right(),
@@ -128,7 +173,9 @@ module synth_host #(
 `ifdef NO_MT32
     localparam bit HAS_MT32 = 0;
     assign {la32_rom_valid, la32_rom_addr, la32_midi_ready, la32_pcm_valid, la32_left, la32_right,
-            la32_halted, late_partials} = '0;
+            la32_halted, late_partials,
+            la32_ram_address, la32_ram_write, la32_ram_wdata, la32_image_address} = '0;
+    assign {la32_delay_a, la32_delay_b} = '0;
 `else
     localparam bit HAS_MT32 = 1;
     mt32 #(.CLOCK_HZ(CLOCK_HZ)) la32_synth (
@@ -138,7 +185,11 @@ module synth_host #(
         // has 64 KiB and 512 KiB on the first-generation board.
         .rom_128k(model == 3'd4), .pcm_1mib(model == 3'd5 || model == 3'd6), .gen1(model == 3'd7),
         .rom_valid(la32_rom_valid), .rom_addr(la32_rom_addr), .rom_ready(rom_ready && la32), .rom_data,
-        .rom_load(load_valid && la32), .rom_load_address(load_addr), .rom_load_data(load_data),
+        .ram_address(la32_ram_address), .ram_write(la32_ram_write), .ram_wdata(la32_ram_wdata), .ram_rdata,
+        .image_address(la32_image_address), .image_rdata,
+        .delay_address_a(la32_delay_a.address), .delay_address_b(la32_delay_b.address),
+        .delay_write_a(la32_delay_a.write), .delay_write_b(la32_delay_b.write),
+        .delay_wdata_a(la32_delay_a.data), .delay_wdata_b(la32_delay_b.data), .delay_rdata_a, .delay_rdata_b,
         .midi_valid(core_midi_valid && la32), .midi_data, .midi_ready(la32_midi_ready),
         .sample_valid(la32_pcm_valid), .sample_left(la32_left), .sample_right(la32_right),
         .sample_start(), .halted(la32_halted), .late_partials
@@ -185,7 +236,6 @@ module synth_host #(
     logic [31:0] request_data;
     wire stopped = state == STOPPED;
     wire [15:0] lane_mask = {12'b0, request_sel} << {address[3:2], 2'b00};
-    logic [127:0] line_word;
     logic [31:0] info_word;
     always_comb begin
         case (address[4:2])
@@ -208,7 +258,6 @@ module synth_host #(
     // or 2048 reverb ROM lines.
     logic [11:0] load_line;
     logic [3:0] load_byte;
-    logic [127:0] load_buffer;
     wire load_last_line = load_line == (model == 0 || la32 ? 12'd2047 : 12'd2303);
     wire load_in_sub = load_line[11];
     wire [21:4] load_source = la32 ? REVERB_IMAGE_LINE + 18'(load_line[10:0]) :
@@ -280,7 +329,7 @@ module synth_host #(
                     state <= LOAD_WAIT;
                 end
                 LOAD_WAIT: if (ddr_ack) begin
-                    load_buffer <= ddr_rdata;
+                    buffer_data <= ddr_rdata;
                     load_byte <= '0;
                     state <= LOAD_BYTES;
                 end
@@ -288,7 +337,8 @@ module synth_host #(
                     load_valid <= 1'b1;
                     load_sub <= load_in_sub;
                     load_addr <= load_in_sub ? {3'b0, load_line[7:0], load_byte} : {load_line[10:0], load_byte};
-                    load_data <= load_buffer[8 * load_byte +: 8];
+                    load_data <= buffer_data[7:0];
+                    buffer_data <= buffer_data >> 8;
                     load_byte <= load_byte + 1'b1;
                     if (&load_byte) begin
                         load_line <= load_line + 1'b1;
@@ -385,11 +435,11 @@ module synth_host #(
                     io_state <= IO_READ;
                 end
                 IO_READ: if (ddr_ack) begin
-                    line_word <= ddr_rdata;
+                    buffer_data <= ddr_rdata;
                     io_state <= IO_READ_DATA;
                 end
                 default: begin
-                    io_rdata <= line_word[32 * address[3:2] +: 32];
+                    io_rdata <= buffer_data[32 * address[3:2] +: 32];
                     address <= address + 1'b1;
                     io_ack <= 1'b1;
                     io_state <= IO_IDLE;

@@ -1,7 +1,11 @@
+// Plays a MIDI scenario on the SC-55 without the synth host and writes its PCM
+// and GP writes for sim/scenarios.py. Every ROM read takes ROM_WAIT clocks
+// more than the shortest. The run fails on a CPU fault, a skipped synthesis
+// frame, a gap in the output or MIDI bytes left over.
 #include "Vsc55.h"
 #include "sim_inputs.h"
+#include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -11,8 +15,6 @@ static int render(Vsc55 &dut, char **argv)
     const auto input = read_inputs(argv[2]);
     const unsigned rom_wait = std::stoul(argv[5]);
     const unsigned model = std::stoul(argv[6]);
-    const char *trace_env = std::getenv("SC55_ROM_TRACE");
-    const unsigned trace_reads = trace_env ? std::stoul(trace_env) : 0;
     std::ifstream rom_file(argv[1], std::ios::binary);
     std::vector<uint8_t> rom(std::istreambuf_iterator<char>{rom_file}, {});
     std::ofstream audio(argv[3], std::ios::binary), writes(argv[4], std::ios::binary);
@@ -51,6 +53,10 @@ static int render(Vsc55 &dut, char **argv)
     dut.irom_load_valid = 0;
     dut.reset = 0;
 
+    // The GP emits both samples of a frame 13 clocks after their ticks, so gaps
+    // are the period of the tick, rounded up or down. A Mk II or ST sample
+    // takes 25 clocks of 24 MHz for each of 28 voices and one more.
+    const double period = model == 0 ? dut.clock_hz / 64000.0 : 25.0 * 29 * dut.clock_hz / 48e6;
     auto next = input.events.begin();
     unsigned wait = 0;
     bool configured = false;
@@ -67,9 +73,6 @@ static int render(Vsc55 &dut, char **argv)
             dut.rom_data = rom.at(addr) | (uint32_t(rom.at(addr + 1)) << 8) |
                            (uint32_t(rom.at(addr + 2)) << 16) | (uint32_t(rom.at(addr + 3)) << 24);
             dut.rom_ready = 1;
-            if (reads < trace_reads)
-                std::fprintf(stderr, "%llu ROM %06x %08x\n",
-                             static_cast<unsigned long long>(cycles), addr, dut.rom_data);
             ++reads;
             wait = 0;
         } else {
@@ -85,8 +88,11 @@ static int render(Vsc55 &dut, char **argv)
             write_u32(audio, (uint32_t(dut.pcm_right) << 16) | dut.pcm_left);
             if (frames == 0)
                 first_frame = cycles;
-            else if (cycles - previous_frame > max_interval)
-                max_interval = cycles - previous_frame;
+            else
+                max_interval = std::max(max_interval, cycles - previous_frame);
+            if (max_interval > period + 1)
+                throw std::runtime_error("SC-55 left a gap of " + std::to_string(max_interval) +
+                                         " clocks before output frame " + std::to_string(frames));
             previous_frame = cycles;
             ++frames;
         }
@@ -101,6 +107,8 @@ static int render(Vsc55 &dut, char **argv)
             return 1;
         }
 
+        if (dut.frame_missed)
+            throw std::runtime_error("SC-55 skipped a synthesis frame");
         if (dut.sub_fault) {
             std::fprintf(stderr, "Illegal Mitsubishi 740 instruction at %04x after %llu clocks\n",
                          dut.sub_fault_pc, static_cast<unsigned long long>(cycles));
@@ -121,10 +129,6 @@ static int render(Vsc55 &dut, char **argv)
         throw std::runtime_error("SC-55 simulation exceeded its cycle limit");
     if (next != input.events.end())
         throw std::runtime_error("SC-55 did not receive every scheduled MIDI byte");
-    // The GP emits a frame's first sample two clocks after its sample tick and
-    // the second sample on the tick, so gaps alternate around the period.
-    if (max_interval > (model == 0 ? 1565 : 1513))
-        throw std::runtime_error("SC-55 missed a PCM output slot");
     std::printf("%u PCM frames, %llu clocks (%llu after first frame), max gap %llu clocks, %llu ROM reads, %u startup frames\n",
                 frames, static_cast<unsigned long long>(cycles),
                 static_cast<unsigned long long>(cycles - first_frame),
@@ -134,11 +138,10 @@ static int render(Vsc55 &dut, char **argv)
 
 int main(int argc, char **argv)
 {
-    if (argc < 7 || (argc - 1) % 6 != 0)
-        throw std::runtime_error("usage: rtl ROM.pack events.txt PCM.bin GP.bin ROM_WAIT MODEL [...]");
+    if (argc != 7)
+        throw std::runtime_error("usage: Vsc55 ROM.pack events.txt PCM.bin GP.bin ROM_WAIT MODEL");
     Vsc55 dut;
-    for (int i = 0; i < argc - 1; i += 6) {
-        if (const int result = render(dut, argv + i)) return result;
-    }
+    const int result = render(dut, argv);
     dut.final();
+    return result;
 }

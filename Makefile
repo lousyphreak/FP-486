@@ -29,10 +29,11 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_
 	io/i8042.sv io/ps2_host.sv io/uart16550.sv io/uart16550_line.sv \
 	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv io/fdc.sv io/rtl8029.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
-	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
+	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_rate.sv audio/synth_work_ram.sv audio/synth_image_ram.sv \
+	audio/synth_delay_ram.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv storage/ide_busmaster.sv \
 	storage/cdrom_drive.sv storage/cd_audio.sv debug/ram_counters.sv debug/vga_capture.sv video/vga_pacer.sv)
-SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
+SC55_RTL := $(addprefix rtl/audio/sc55/,gp_math.sv gp_microcode.sv h8_532.sv h8_peripherals.sv melps740.sv m37409.sv gp.sv midi_wire.sv sc55.sv)
 RTL += $(if $(filter 1,$(SC55)),$(SC55_RTL))
 MT32_RTL := $(addprefix rtl/audio/mt32/,mt32.sv mcs96.sv mcs96_cpu.sv mcs96_io.sv la32_sound.sv la32.sv \
 	la32_tables.sv mt32_reverb.sv mt32_mix.sv)
@@ -658,11 +659,8 @@ build/media-keys-tb/Vmedia_keys: rtl/io/media_keys.sv rtl/io/sim/media_keys_tb.c
 
 # Uses your own ROM dumps: SC-55 directories as in rtl/audio/sc55/README.md,
 # and MT-32 family control, PCM and reverb ROMs as in rtl/audio/mt32/README.md.
-# Runs each SC-55 at typical and 200-clock DDR3 latency with the core's
-# playback checks, and each MT-32 family model against the Nuked-MT32
-# reference, byte for byte.
+# ONLY=text runs the tests whose name contains the text.
 SC55_ROMS ?= $(wildcard firmware/roland/sc55/mk1-v1.21 firmware/roland/sc55/mk2-v1.01 firmware/roland/sc55/st-v1.01)
-SC55_CASES ?= gm-note polyphony
 LA32_ROMS ?= mt32 firmware/roland/mt32/ctrl_mt32_2_04.rom firmware/roland/mt32/pcm_mt32.rom \
 	firmware/roland/mt32/chip-dumps/r15179857.ic13.bin \
 	cm32l firmware/roland/cm32l/ctrl_cm32l_1_00.rom firmware/roland/cm32l/pcm_cm32l.rom \
@@ -670,18 +668,23 @@ LA32_ROMS ?= mt32 firmware/roland/mt32/ctrl_mt32_2_04.rom firmware/roland/mt32/p
 	mt32old firmware/roland/mt32/ctrl_mt32_1_07.rom firmware/roland/mt32/pcm_mt32.rom \
 	firmware/roland/mt32/chip-dumps/r15179857.ic13.bin
 SYNTH_HOST_TB_RTL := rtl/board/memory_map_pkg.sv $(SC55_RTL) $(MT32_RTL) rtl/audio/synth_rom_cache.sv \
+	rtl/audio/synth_rate.sv rtl/audio/synth_work_ram.sv rtl/audio/synth_image_ram.sv rtl/audio/synth_delay_ram.sv \
 	rtl/audio/synth_host.sv rtl/audio/sim/synth_host_tb.sv
+include rtl/audio/sim/verilate.mk
 
-synth-test: build/synth-host-tb/Vsynth_host_tb
-	$(MAKE) -C rtl/audio/mt32 reference
-	python3 rtl/audio/sim/synth_host_test.py $< build/synth-host-tb/run $(foreach rom,$(SC55_ROMS),--rom $(rom)) \
-	    $(foreach case,$(SC55_CASES),--case $(case)) --reference rtl/audio/mt32/.build/reference/reference \
-	    $(foreach i,1 5 9,--la32 $(wordlist $(i),$(shell expr $(i) + 3),$(LA32_ROMS))) --latency typ --latency 200
+.PHONY: synth-test-core
+synth-test-core:
+	$(MAKE) -C rtl/audio/sc55 -j$(JOBS) lint tests
+	$(MAKE) -C rtl/audio/mt32 -j$(JOBS) lint tests
+
+synth-test: build/synth-host-tb/Vsynth_host_tb synth-test-core
+	python3 rtl/audio/sim/synth_test.py $< build/synth-test $(foreach rom,$(SC55_ROMS),--sc55 $(rom)) \
+	    $(foreach i,1 5 9,--mt32 $(wordlist $(i),$(shell expr $(i) + 3),$(LA32_ROMS))) $(if $(ONLY),--only "$(ONLY)")
 
 build/synth-host-tb/Vsynth_host_tb: $(SYNTH_HOST_TB_RTL) rtl/audio/sim/synth_host_tb.cpp rtl/audio/sc55/sim/sim_inputs.h
 	mkdir -p $(@D)
-	+verilator --cc --exe --build -j $(JOBS) -O3 --top-module synth_host_tb --Mdir $(@D) \
-	    -CFLAGS "-O2 -I$(abspath rtl/audio/sc55/sim)" $(SYNTH_HOST_TB_RTL) $(abspath rtl/audio/sim/synth_host_tb.cpp)
+	+$(VERILATE) --top-module synth_host_tb --Mdir $(@D) -CFLAGS "-I$(abspath rtl/audio/sc55/sim)" \
+	    $(SYNTH_HOST_TB_RTL) $(abspath rtl/audio/sim/synth_host_tb.cpp)
 
 LOADER_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/ddr_write_buffer.sv rtl/memory/ram_cache.sv \
 	rtl/bus/wb_ram_arbiter.sv rtl/memory/flash_loader.sv rtl/memory/sim/flash_loader_tb.sv
@@ -756,7 +759,7 @@ ROUTED := $(dir $(BITSTREAM))routed.dcp
 $(BITSTREAM): $(ROUTED) tools/bitstream.tcl
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/bitstream.tcl
 
-$(ROUTED): $(RTL) $(DDR3_RTL) rtl/memory/uberddr3-100.patch constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/messages.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem rtl/audio/sc55/sc55_timing.tcl build/cdrom/cdrom_firmware.mem
+$(ROUTED): $(RTL) $(DDR3_RTL) rtl/memory/uberddr3-100.patch constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/messages.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem
 	mkdir -p "$(@D)/ddr3"
 	cp rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem "$(@D)/"
 	cp $(DDR3_RTL) "$(@D)/ddr3/"

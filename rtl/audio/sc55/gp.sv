@@ -1,10 +1,28 @@
-// Roland TC24SC201AF (GP). A frame consists of the DAC, effects and voice
-// phases. The voice engine fetches the packed wave data over one ROM port.
-// Each phase spreads its arithmetic over several fabric clocks. Every
-// multiplier product and every pair of saturating additions is registered,
-// and a step reads only state that the phase's earlier steps left unchanged.
+// Roland TC24SC201AF (GP). Voice and effect state lives in two block RAMs,
+// the register file that the H8 programs, and two units work on it:
+//
+// - The address unit walks the voices of a frame in slot order. It reads a
+//   voice's addresses and pitch, fetches its exponent nibble and four wave
+//   samples, advances its playback position and raises the loop interrupt.
+//   Slot 31 is the chorus oscillator, which it steps last. Samples wait in a
+//   small RAM, so wave reads continue while the arithmetic works on earlier
+//   voices or on the effects.
+// - The arithmetic unit runs the microprogram in gp_microcode.sv: DAC output,
+//   effects, one pass per voice and the chorus delay taps. It has one
+//   multiplier, one saturating adder, one shifter and an envelope unit.
+//
+// A frame takes 131 clocks plus 39 for each sounding and 10 for each silent
+// voice, or longer if the wave reads take longer. The H8 reaches the state
+// between frames. Its writes wait in a queue, so only reads stall it.
+//
+// Reset clears the voice state, and clear_address must take every value while
+// it lasts. The delay memory is cleared outside.
+//
+// Block RAM port 1 belongs to the arithmetic unit. Port 2 serves the address
+// unit during a frame and the H8 between frames.
 module sc55_gp (
     input  wire        clk, reset, sample_tick, gp4,
+    input  wire [8:0]  clear_address,
     input  wire        reg_valid, reg_write,
     input  wire [5:0]  reg_address,
     input  wire [7:0]  reg_wdata,
@@ -16,143 +34,96 @@ module sc55_gp (
     // A sample tick that should start a frame found the GP busy or its
     // output still pending, so the frame is skipped.
     output wire        frame_missed,
-    output wire        wave_valid,
-    output wire [21:0] wave_address,
+    output logic       wave_valid,
+    output logic [21:0] wave_address,
     input  wire        wave_ready,
     input  wire [7:0]  wave_data,
+    // Effect delay memory, 16K x 16. One access per clock; read data arrives
+    // two clocks after its address.
+    output logic [13:0] delay_address,
+    output logic        delay_write,
+    output logic [15:0] delay_wdata,
+    input  wire  [15:0] delay_rdata,
     output logic       pcm_valid,
     input  wire        pcm_ready,
     output wire signed [15:0] pcm_left, pcm_right,
     output logic signed [17:0] dac_left, dac_right
 );
     import sc55_gp_math::*;
+    import sc55_gp_microcode::*;
 
-    typedef enum logic [3:0] {CLEAR_DELAY, IDLE, DIAGNOSTIC, FRAME_HEAD,
-                              EFFECT_ADDRESS, EFFECT_RUN, VOICE_ADDRESS,
-                              VOICE_FETCH, VOICE_DECODE, VOICE_FILTER, VOICE_MIX} state_t;
-    // state and step enable most GP registers. Replicate them so their nets
-    // stay short.
-    (* max_fanout = 64 *) state_t state;
-    (* max_fanout = 64 *) logic [2:0] step;
-    // The H8 register decode (bank_a and bank_b below) reaches only voice_a
-    // words 0-5 and voice_b words 0-11, and the DSP phases use no others.
-    logic [19:0] voice_a [0:31][0:5];
-    logic [15:0] voice_b [0:31][0:11];
-    // GP4 keeps the filter band and low-pass state beyond 20 bits. These are
-    // bits 31:20 of voice_a words 1 and 3.
-    logic [11:0] filter_high [0:31][0:1];
-    logic [15:0] delay_ram [0:16383];
-    logic [13:0] clear_address, envelope_count;
+    typedef enum logic [1:0] {CLEAR, IDLE, DIAGNOSTIC, FRAME} state_t;
+    state_t state;
+    logic [13:0] envelope_count;
     logic [27:0] enable_mask, pending_mask;
     logic enable_changed;
-    logic [4:0] channel, irq_channel, effect_slot, slot;
+    logic [4:0] channel, irq_channel;
     logic [7:0] config_dac, config_voice;
-    // write_latch and the H8 write data drive every voice word. Replicate
-    // them so their nets stay short.
-    (* max_fanout = 64 *) logic [19:0] write_latch;
-    logic [19:0] read_latch;
+    logic [19:0] write_latch, read_latch;
     logic [23:0] diag_address;
     logic [7:0] diag_byte;
     logic running, half_frame, second_pending;
     logic signed [17:0] second_left, second_right;
-    logic [19:0] accum_left, accum_right, send_reverb, send_chorus;
-    logic [19:0] dac_sum_left, dac_sum_right;
-    // Effect returns for the mix, the products scaled by 1/32. The mix adds
-    // them halved, which reads bits 20:0.
-    logic signed [20:0] effect_left [0:5], effect_right [0:5];
-
-    logic [13:0] tap_address_a, tap_address_b;
-    logic [15:0] tap_read_a, tap_read_b, tap_a, tap_b;
-    logic delay_write_a, delay_write_b;
-    logic [13:0] delay_address_a, delay_address_b;
-    logic [15:0] delay_word_a, delay_word_b;
-    logic store_a, store_b, stored_a, stored_b;
-    logic [13:0] store_address_a, store_address_b, stored_address_a, stored_address_b;
-    logic [19:0] store_value_a, store_value_b;
-    logic [15:0] stored_word_a, stored_word_b;
-    // Effect step registers: products, the intermediate node, the chorus
-    // fade envelope and the chorus oscillator advance. A gp_multiply product
-    // has 26 significant bits.
-    logic signed [25:0] effect_product [0:3];
-    logic [19:0] op_value [0:3];
-    logic [7:0] op_weight [0:3];
-    logic [3:0] op_delayed;
-    logic [19:0] effect_node;
-    ramp_step_t fade_step;
-    logic [14:0] fade_level;
-    logic [20:0] chorus_step;
-    logic [16:0] chorus_sum;
-
-    // Voice operands, latched from the slot's registers in the first step.
-    logic voice_previous_key, voice_next_key;
-    logic [15:0] voice_control, voice_phase;
-    logic [19:0] voice_start, voice_stop, voice_loop, voice_history;
-    logic [31:0] voice_band, voice_low;
-    logic [15:0] voice_pan, voice_sends, voice_filter;
-    logic [14:0] voice_response;
-    logic [15:0] voice_adjust [0:2];
-    logic [14:0] voice_level [0:2];
-    logic [13:0] phase_low;
-    logic [20:0] walk [0:4];
-    logic [2:0] walk_count;
-    logic [21:0] exponent_address;
-    // 4.6 Kib of interpolation coefficients fit in LUTs. Left to inference,
-    // Vivado places three replicated copies in 18 Kib block RAMs.
-    (* rom_style = "distributed" *) logic [11:0] coefficient [0:2];
-    logic [3:0] tap_shift [0:3];
-    // The sums add these terms halved, which reads bits 20:0.
-    logic signed [20:0] difference [0:3], scaled [0:2];
-    logic [19:0] history_sum, interpolation_sum;
-    int filter_product [0:2];
-    logic [31:0] filter_lowpass, filter_feedback, filter_highpass;
-    ramp_step_t lane_step [0:2];
-    // Envelope lanes 0 and 1 give the voice gains. Lane 2, the filter
-    // envelope, gives only a level.
-    ramp_t lane [0:1];
-    logic [14:0] filter_level;
-    logic signed [25:0] mix_product [0:3];
-    logic [19:0] mix_gain, mix_sample, mix_left, mix_right, mix_wet0, mix_wet1;
-
-    logic [2:0] fetch_index;
-    logic signed [7:0] samples [0:3];
-    logic [3:0] old_shift, new_shift;
-    logic exponent_high, next_exponent, voice_active, voice_key, voice_edge;
-    logic [2:0] whole_steps;
-    logic [19:0] filtered;
 
     wire frame_due = sample_tick && !half_frame && (!pcm_valid || pcm_ready);
-    assign frame_missed = !reset && sample_tick && !half_frame && state != CLEAR_DELAY &&
-                          !(state == IDLE && frame_due);
-    wire diagnostic_write = reg_valid && reg_write && reg_address == 6'h23;
-    wire [21:0] diag_location = wave_location(diag_address, config_voice[5], gp4);
-    // Tap k of the voice reads the wave at the address k steps from its start.
-    wire [21:0] tap_location = wave_location({voice_control[11:8], walk[fetch_index - 1'b1][19:0]},
-                                             config_voice[5], gp4);
-    wire [21:0] current_location = state == DIAGNOSTIC ? diag_location :
-                                   fetch_index == 0 ? exponent_address : tap_location;
-    wire wave_selected = current_location != 22'h3fffff;
-    assign wave_valid = (state == VOICE_FETCH || state == DIAGNOSTIC) && wave_selected;
-    assign wave_address = current_location;
-    wire wave_done = !wave_selected || wave_ready;
-    wire [7:0] wave_byte = wave_selected ? wave_data : 8'b0;
-    assign reg_ready = (state == IDLE && !frame_due && !diagnostic_write) ||
-                       (state == DIAGNOSTIC && wave_done);
+    wire frame_start = state == IDLE && frame_due;
+    assign frame_missed = !reset && sample_tick && !half_frame && state != CLEAR && !frame_start;
     assign oversampling = config_dac[6];
     assign last_voice_slot = config_voice[4:0];
     assign pcm_left = dac_word(dac_left);
     assign pcm_right = dac_word(dac_right);
 
-    function automatic logic bank_a(input logic [5:0] address);
-        return (address >= 6'h04 && address < 6'h10) || (address >= 6'h24 && address < 6'h30);
-    endfunction
+    // Voice state. Bank A holds 20-bit words 0-5 of each slot; GP4 extends
+    // the filter band (1) and low-pass state (3) to 32 bits. Bank B holds
+    // 16-bit words 0-11.
+    logic        a1_enable, a1_write, a2_write, b1_enable, b1_write, b2_write;
+    logic [7:0]  a1_address, a2_address;
+    logic [8:0]  b1_address, b2_address;
+    logic [31:0] a2_wdata;
+    logic [15:0] b1_wdata, b2_wdata;
+    wire  [31:0] a1_data, a2_data;
+    wire  [15:0] b1_data, b2_data;
+    logic [31:0] sum;
+    sc55_gp_ram #(.WIDTH(32), .ADDRESS_BITS(8)) bank_a (
+        .clk, .enable_1(a1_enable), .write_1(a1_write), .address_1(a1_address), .wdata_1(sum), .rdata_1(a1_data),
+        .write_2(a2_write), .address_2(a2_address), .wdata_2(a2_wdata), .rdata_2(a2_data)
+    );
+    sc55_gp_ram #(.WIDTH(16), .ADDRESS_BITS(9)) bank_b (
+        .clk, .enable_1(b1_enable), .write_1(b1_write), .address_1(b1_address), .wdata_1(b1_wdata), .rdata_1(b1_data),
+        .write_2(b2_write), .address_2(b2_address), .wdata_2(b2_wdata), .rdata_2(b2_data)
+    );
 
-    function automatic logic bank_b(input logic [5:0] address);
-        return (address >= 6'h10 && address < 6'h20) || (address >= 6'h30 && address < 6'h38);
-    endfunction
-
-    function automatic logic [13:0] delay_address(input int bank, index);
-        return voice_b[bank][index][13:0] + envelope_count;
-    endfunction
+    // ---------------------------------------------------------------- H8 port
+    // Writes are queued and take effect in order once the GP is between
+    // frames. A read waits for the queue; one that returns the read latch
+    // (39h-3Bh) does not wait for the frame.
+    logic [13:0] write_queue [0:15];
+    logic [3:0] queue_head, queue_tail;
+    wire queue_empty = queue_head == queue_tail;
+    wire queue_full = queue_tail + 1'b1 == queue_head;
+    logic latch_a, latch_b;   // a RAM read for the read latch is in progress
+    wire latch_read = reg_address == 6'h39 || reg_address == 6'h3a || reg_address == 6'h3b;
+    wire between_frames = state == IDLE && !frame_due;
+    assign reg_ready = reg_write ? !queue_full && state != CLEAR :
+                       queue_empty && !latch_a && !latch_b && (between_frames || (latch_read && state != CLEAR));
+    wire read_accept = reg_valid && !reg_write && reg_ready;
+    wire queue_pop = between_frames && !queue_empty;
+    wire [5:0] pop_address;
+    wire [7:0] pop_data;
+    assign {pop_address, pop_data} = write_queue[queue_head];
+    wire [5:0] host_address = queue_empty ? reg_address : pop_address;
+    wire host_a = (host_address >= 6'h04 && host_address < 6'h10) || (host_address >= 6'h24 && host_address < 6'h30);
+    wire host_b = (host_address >= 6'h10 && host_address < 6'h20) || (host_address >= 6'h30 && host_address < 6'h38);
+    wire [2:0] host_a_word = {!host_address[3], !host_address[2], host_address[5]};
+    wire [3:0] host_b_word = {host_address[5], host_address[3:1]};
+    always_ff @(posedge clk) begin
+        if (reg_valid && reg_write && reg_ready) write_queue[queue_tail] <= {reg_address, reg_wdata};
+        if (reset) {queue_head, queue_tail} <= '0;
+        else begin
+            queue_tail <= queue_tail + 4'(reg_valid && reg_write && reg_ready);
+            queue_head <= queue_head + 4'(queue_pop);
+        end
+    end
 
     always_comb begin
         case (reg_address)
@@ -165,802 +136,666 @@ module sc55_gp (
         endcase
     end
 
-    // Two independent reads feed the effects arithmetic on the next clock.
-    // Each phase names physical delay taps through the GP's programmable RAM.
+    // ----------------------------------------------------------- Address unit
+    typedef enum logic [3:0] {U_IDLE, U_CONTROL, U_PHASE, U_PITCH, U_RESPONSE, U_PREPARE, U_EXPONENT,
+                              U_FETCH, U_DRAIN, U_STORE, U_STORE_CONTROL, U_WAIT, U_CHORUS} unit_state_t;
+    unit_state_t unit_state;
+    logic [4:0] unit_slot;
+    logic [5:0] fetched;         // voices whose samples are ready
+    logic effects_done;          // the effects no longer need slots 29 and 31
+    logic [15:0] control, phase;
+    logic [19:0] start, stop, loop;
+    logic [16:0] phase_sum;
+    logic response;
+    logic [20:0] walk;           // direction and address of the next tap
+    logic [2:0] walk_index;
+    logic [19:0] next_position;
+    logic next_direction;
+    logic end_group;
+    logic exponent_high;
+    logic [2:0] fetch_index;
+    logic wave_mapped;
+    logic same_group;            // the requested tap is in the start's group
+
+    logic chorus, chorus_done;   // the oscillator's turn, and its end
+    logic diag_requested;
+    logic key;                   // the voice is on; valid from U_PHASE
+    always_ff @(posedge clk)
+        key <= chorus || (unit_slot < 28 && enable_mask[unit_slot] && pending_mask[unit_slot]);
+    wire previous_key = control[5];
+    wire sounding = key && previous_key;
+    wire backwards = phase[15], alternate = control[6], reverse = control[7];
+    wire [2:0] whole_steps = phase_sum[16:14];
+    wire [20:0] walk_next = wave_step(walk[19:0], stop, loop, alternate, reverse, walk[20]);
+
+    // The exponent nibble covers 16 samples. It precedes the group that the
+    // voice enters next.
+    wire [19:0] exponent_position = !alternate && end_group ? loop : start;
+    wire bit_four = exponent_position[4];
+    wire group_up = (bit_four ^ reverse) && sounding && (alternate ? backwards ^ !end_group : !end_group);
+    wire group_down = alternate && !(backwards ^ !end_group) && sounding && !(bit_four ^ reverse);
+    wire [19:0] packed_address = 20'(exponent_position[19:5]) +
+        (group_up == group_down ? 20'd0 : (group_up ^ reverse) ? 20'd1 : 20'hfffff);
+    wire past_loop = start >= loop && loop != 0;
+    wire voice_edge = past_loop ^ reverse;
+
+    wire wave_done = !wave_mapped || wave_ready;
+    wire [7:0] wave_byte = wave_mapped ? wave_data : 8'b0;
+    logic [23:0] location;
     always_comb begin
-        tap_address_a = 0;
-        tap_address_b = 0;
-        case (effect_slot)
-            1, 2: tap_address_a = delay_address(28, int'(effect_slot));
-            3: begin tap_address_a = delay_address(28, 3); tap_address_b = delay_address(28, 5); end
-            4: begin tap_address_a = delay_address(28, 4); tap_address_b = delay_address(29, 1); end
-            5: tap_address_a = delay_address(29, 0);
-            6: tap_address_a = delay_address(29, 8);
-            8: tap_address_a = delay_address(28, 9);
-            9: tap_address_a = delay_address(29, 5);
-            10: tap_address_a = delay_address(28, 8);
-            11: tap_address_a = delay_address(29, 4);
-            12: tap_address_a = delay_address(28, 6);
-            13: begin tap_address_a = delay_address(28, 10); tap_address_b = delay_address(29, 2); end
-            14: begin tap_address_a = delay_address(29, 6); tap_address_b = delay_address(28, 7); end
-            15: begin tap_address_a = delay_address(28, 11); tap_address_b = delay_address(29, 3); end
-            16: tap_address_a = delay_address(29, 7);
-            17: tap_address_a = delay_address(29, 10) + 1'b1;
-            18: tap_address_a = delay_address(29, 11) + 1'b1;
-            19: tap_address_a = delay_address(29, 10);
-            20: tap_address_a = delay_address(29, 11);
-            default: begin end
-        endcase
+        if (state == DIAGNOSTIC) location = diag_address;
+        else if (unit_state == U_EXPONENT) location = {control[11:8], packed_address};
+        else location = {control[11:8], walk[19:0]};
+    end
+    wire [21:0] mapped = wave_location(location, config_voice[5], gp4);
+
+    // Returned bytes, one clock later.
+    logic byte_valid, byte_exponent, byte_same, byte_used;
+    logic [1:0] byte_tap;
+    logic [7:0] byte_data;
+    logic [3:0] new_shift;
+    // Per tap: played past, exponent shift, sample. Per voice: sounding,
+    // interpolation phase.
+    logic [12:0] taps [0:127];
+    logic [6:0] tap_phase [0:31];
+    logic voice_sounding [0:31];
+    always_ff @(posedge clk) begin
+        byte_valid <= unit_state == U_FETCH && wave_done;
+        byte_exponent <= fetch_index == 0;
+        byte_tap <= 2'(fetch_index - 1'b1);
+        byte_same <= same_group;
+        byte_used <= whole_steps >= fetch_index;
+        byte_data <= wave_byte;
+        if (byte_valid && byte_exponent) new_shift <= exponent_high ? byte_data[7:4] : byte_data[3:0];
+        if (byte_valid && !byte_exponent)
+            taps[{unit_slot, byte_tap}] <= {byte_used, 4'd10 - (byte_same ? control[15:12] : new_shift), byte_data};
+        if (unit_state == U_STORE) begin
+            tap_phase[unit_slot] <= phase[13:7];
+            voice_sounding[unit_slot] <= sounding;
+        end
     end
 
-    function automatic logic [19:0] allpass_node(input int source,
-                                                    input logic [15:0] delay_word,
-                                                    input logic include_half);
-        return add_clip(source, (include_half ? unpack_delay(delay_word, 1'b1) : 0) ^ 'hfffff, 1'b1);
-    endfunction
-
-    // Sum of two products scaled by 1/32 and halved with rounding.
-    function automatic logic [19:0] blend(input int first, second);
-        int m1, m2;
-        m1 = first >>> 5;
-        m2 = second >>> 5;
-        return add_clip(m1 >>> 1, m2 >>> 1, 1'(m1 | m2));
-    endfunction
-
-    // The delay writes of an effect phase. Its first step registers them,
-    // before the phase updates any register, and the second step performs
-    // them. The second write wins when the programmed tap addresses alias.
+    // Address unit and H8 accesses share port 2.
     always_comb begin
-        {store_a, store_address_a, store_value_a} = {1'b0, 14'b0, 20'b0};
-        {store_b, store_address_b, store_value_b} = {1'b0, 14'b0, 20'b0};
-        case (effect_slot)
-            5: {store_a, store_address_a, store_value_a} = {1'b1, delay_address(28, 0), voice_a[29][4]};
-            6: begin
-                {store_a, store_address_a, store_value_a} = {1'b1, delay_address(28, 1), voice_a[29][5]};
-                {store_b, store_address_b, store_value_b} = {1'b1, delay_address(28, 2), voice_a[28][0]};
+        a2_write = 1'b0;
+        b2_write = 1'b0;
+        a2_address = {unit_slot, 3'd4};
+        b2_address = {unit_slot, 4'd7};
+        a2_wdata = 32'(next_position);
+        b2_wdata = {next_direction, phase[14], phase_sum[13:0]};
+        if (state == CLEAR) begin
+            a2_write = 1'b1;
+            b2_write = 1'b1;
+            a2_address = clear_address[7:0];
+            b2_address = clear_address[8:0];
+            a2_wdata = '0;
+            b2_wdata = '0;
+        end else if (state == FRAME) begin
+            case (unit_state)
+                U_PHASE: begin
+                    a2_address = {unit_slot, 3'd0};
+                    b2_address = {unit_slot, 4'd8};
+                end
+                U_PITCH: begin
+                    a2_address = {unit_slot, 3'd2};
+                    b2_address = {control[4:0], 4'd0};
+                end
+                U_RESPONSE: b2_address = {unit_slot, 4'd6};
+                U_STORE: begin
+                    a2_write = running && sounding;
+                    b2_address = {unit_slot, 4'd8};
+                    b2_write = chorus ? running : running || !sounding;
+                    if (!chorus && !sounding) b2_wdata = '0;
+                    else if (!chorus && response && !phase[14] && !irq && voice_edge) b2_wdata[14] = 1'b1;
+                end
+                U_STORE_CONTROL: begin
+                    b2_write = running && key;
+                    b2_wdata = control;
+                    b2_wdata[5] = 1'b1;
+                    if (!chorus && (next_position[19:4] != start[19:4] || !previous_key))
+                        b2_wdata[15:12] = new_shift;
+                end
+                default: begin end
+            endcase
+        end else begin
+            a2_address = {channel, host_a_word};
+            b2_address = {channel, host_b_word};
+            a2_wdata = 32'({write_latch[19:8], pop_data});
+            b2_wdata = {write_latch[15:8], pop_data};
+            a2_write = queue_pop && host_a && host_address[1:0] == 3;
+            b2_write = queue_pop && host_b && host_address[0];
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            unit_state <= U_IDLE;
+            {wave_valid, irq, irq_channel, fetched, unit_slot, chorus, chorus_done, diag_requested} <= '0;
+        end else begin
+            if (read_accept && reg_address == 6'h3e) irq <= 1'b0;
+            case (unit_state)
+                U_IDLE: begin
+                    unit_slot <= '0;
+                    if (frame_start) begin
+                        {fetched, chorus, chorus_done} <= '0;
+                        unit_state <= U_CONTROL;
+                    end
+                end
+                U_CONTROL: unit_state <= U_PHASE;
+                U_PHASE: begin
+                    start <= a2_data[19:0];
+                    control <= b2_data;
+                    unit_state <= U_PITCH;
+                end
+                U_PITCH: begin
+                    stop <= a2_data[19:0];
+                    phase <= b2_data;
+                    // A silent voice keeps no position and needs no samples.
+                    unit_state <= key ? U_RESPONSE : U_STORE;
+                end
+                U_RESPONSE: begin
+                    loop <= a2_data[19:0];
+                    phase_sum <= 17'(phase[13:0]) + 17'(b2_data);
+                    unit_state <= U_PREPARE;
+                end
+                U_PREPARE: begin
+                    response <= b2_data[0];
+                    end_group <= (backwards ? loop[19:4] : stop[19:4]) == start[19:4];
+                    walk <= {backwards, start};
+                    walk_index <= 3'd1;
+                    next_position <= start;
+                    next_direction <= backwards;
+                    fetch_index <= '0;
+                    unit_state <= chorus ? U_CHORUS : U_EXPONENT;
+                end
+                U_EXPONENT: begin
+                    {wave_address, wave_mapped} <= {mapped, mapped != '1};
+                    wave_valid <= mapped != '1;
+                    exponent_high <= bit_four ^ ((alternate || !end_group) && previous_key);
+                    unit_state <= U_FETCH;
+                end
+                // The walk stays one tap ahead of the read in progress.
+                U_FETCH: if (wave_done) begin
+                    fetch_index <= fetch_index + 1'b1;
+                    if (fetch_index == 4 || !sounding) begin
+                        wave_valid <= 1'b0;
+                        unit_state <= U_DRAIN;
+                    end else begin
+                        {wave_address, wave_mapped} <= {mapped, mapped != '1};
+                        wave_valid <= mapped != '1;
+                        same_group <= walk[19:4] == start[19:4];
+                        walk_voice(3'd4);
+                    end
+                end
+                // The last byte reaches the sample RAM.
+                U_DRAIN: unit_state <= U_STORE;
+                // The chorus oscillator moves one step at most.
+                U_CHORUS: begin
+                    walk_voice(3'd1);
+                    unit_state <= U_STORE;
+                end
+                U_STORE: begin
+                    if (!chorus && sounding && response && !phase[14] && !irq && voice_edge) begin
+                        irq <= 1'b1;
+                        irq_channel <= unit_slot;
+                    end
+                    if (key) unit_state <= U_STORE_CONTROL;
+                    else next_voice();
+                end
+                U_STORE_CONTROL: if (chorus) begin
+                    chorus_done <= 1'b1;
+                    unit_state <= U_IDLE;
+                end else next_voice();
+                // Slot 31 follows once the effects have used its state.
+                default: if (effects_done) begin
+                    chorus <= 1'b1;
+                    unit_slot <= 5'd31;
+                    unit_state <= U_CONTROL;
+                end
+            endcase
+            diag_requested <= state == DIAGNOSTIC && !(diag_requested && wave_done);
+            if (state == DIAGNOSTIC) begin
+                if (!diag_requested) begin
+                    {wave_address, wave_mapped} <= {mapped, mapped != '1};
+                    wave_valid <= mapped != '1;
+                end else if (wave_done) wave_valid <= 1'b0;
             end
-            7: {store_a, store_address_a, store_value_a} = {1'b1, delay_address(28, 3), voice_a[28][1]};
-            10: {store_a, store_address_a, store_value_a} = {1'b1, delay_address(28, 4), voice_a[28][3]};
-            11: begin
-                {store_a, store_address_a, store_value_a} = {1'b1, delay_address(28, 5), voice_a[28][2]};
-                {store_b, store_address_b, store_value_b} = {1'b1, delay_address(29, 0), voice_a[28][5]};
+        end
+    end
+
+    task automatic walk_voice(input logic [2:0] last);
+        walk <= walk_next;
+        walk_index <= walk_index + 1'b1;
+        if (whole_steps >= walk_index && walk_index <= last) begin
+            next_position <= walk_next[19:0];
+            if (walk_index != 4) next_direction <= walk_next[20];
+        end
+    endtask
+
+    task automatic next_voice;
+        fetched <= fetched + 1'b1;
+        if (unit_slot == last_voice_slot) unit_state <= U_WAIT;
+        else begin
+            unit_slot <= unit_slot + 1'b1;
+            unit_state <= U_CONTROL;
+        end
+    endtask
+
+    // -------------------------------------------------------- Arithmetic unit
+    // Each microinstruction addresses the RAMs at stage 0, selects its
+    // operands at stage 1, multiplies or adds at stage 2 and has its sum at
+    // stage 3 or its product at stage 4.
+    logic [7:0] pc;
+    logic [5:0] next_slot;       // the voice that the microprogram takes next
+    logic [4:0] slot;
+    op_t op;                     // stage 0
+    wire voice_ready = fetched > next_slot;
+
+    // Effect returns that a voice pass adds to the mix.
+    logic return_valid, return_right, return_chorus;
+    logic [7:0] return_a;
+    logic [8:0] return_b;
+    wire [4:0] return_slot = slot == last_voice_slot ? 5'd31 : slot + 1'b1;
+    always_ff @(posedge clk) begin
+        return_valid <= 1'b1;
+        case (return_slot)
+            17: {return_a, return_b, return_right, return_chorus} <= {5'd28, 3'd5, 5'd30, 4'd2, 2'b01};
+            18: {return_a, return_b, return_right, return_chorus} <= {5'd28, 3'd2, 5'd30, 4'd3, 2'b11};
+            21: {return_a, return_b, return_right, return_chorus} <= {5'd29, 3'd5, 5'd31, 4'd2, 2'b00};
+            22: {return_a, return_b, return_right, return_chorus} <= {5'd29, 3'd5, 5'd31, 4'd3, 2'b11};
+            23: {return_a, return_b, return_right, return_chorus} <= {5'd28, 3'd1, 5'd31, 4'd4, 2'b00};
+            31: {return_a, return_b, return_right, return_chorus} <= {5'd28, 3'd1, 5'd31, 4'd5, 2'b11};
+            default: begin
+                return_valid <= 1'b0;
+                {return_a, return_b, return_right, return_chorus} <= {5'd28, 3'd1, 5'd31, 4'd5, 2'b00};
             end
-            16: begin
-                {store_a, store_address_a, store_value_a} = {1'b1, delay_address(29, 1), voice_a[28][4]};
-                {store_b, store_address_b, store_value_b} = {1'b1, delay_address(28, 8), voice_a[28][1]};
-            end
-            17: {store_a, store_address_a, store_value_a} = {1'b1, delay_address(28, 9), voice_a[29][5]};
-            19: {store_a, store_address_a, store_value_a} = {1'b1, delay_address(29, 4), voice_a[29][4]};
-            20: begin
-                {store_a, store_address_a, store_value_a} = {1'b1, delay_address(29, 5), voice_a[28][0]};
-                {store_b, store_address_b, store_value_b} = {1'b1, delay_address(29, 9), voice_a[29][1]};
-            end
-            default: begin end
         endcase
     end
 
     always_ff @(posedge clk) begin
-        if (state == EFFECT_RUN && step == 0) begin
-            stored_a <= store_a && !(store_b && store_address_a == store_address_b);
-            stored_b <= store_b;
-        end else {stored_a, stored_b} <= '0;
-        {stored_address_a, stored_word_a} <= {store_address_a, pack_delay(store_value_a)};
-        {stored_address_b, stored_word_b} <= {store_address_b, pack_delay(store_value_b)};
-    end
-
-    // Each delay port performs at most one access on a clock.
-    always_comb begin
-        {delay_write_a, delay_address_a, delay_word_a} = {1'b0, tap_address_a, 16'b0};
-        {delay_write_b, delay_address_b, delay_word_b} = {1'b0, tap_address_b, 16'b0};
-        if (state == CLEAR_DELAY)
-            {delay_write_a, delay_address_a} = {1'b1, clear_address};
-        else begin
-            if (stored_a) {delay_write_a, delay_address_a, delay_word_a} = {1'b1, stored_address_a, stored_word_a};
-            if (stored_b) {delay_write_b, delay_address_b, delay_word_b} = {1'b1, stored_address_b, stored_word_b};
-        end
-    end
-
-    // One process per port, as in the Xilinx true dual-port RAM template. The
-    // ports never write the same address on one clock, so their order is moot.
-    // A read takes the two EFFECT_ADDRESS clocks, and tap_a and tap_b map to
-    // the block RAM output registers.
-    always @(posedge clk) begin
-        if (delay_write_a) delay_ram[delay_address_a] <= delay_word_a;
-        else if (state == EFFECT_ADDRESS) tap_read_a <= delay_ram[delay_address_a];
-        if (state == EFFECT_ADDRESS && step == 1) tap_a <= tap_read_a;
-    end
-
-    always @(posedge clk) begin
-        if (delay_write_b) delay_ram[delay_address_b] <= delay_word_b;
-        else if (state == EFFECT_ADDRESS) tap_read_b <= delay_ram[delay_address_b];
-        if (state == EFFECT_ADDRESS && step == 1) tap_b <= tap_read_b;
-    end
-
-    // Second EFFECT_ADDRESS clock: the multiplier operands of the phase,
-    // selected while the delay memory read completes. A product of the delay
-    // tap uses the tap value at effect step 0.
-    task automatic effect_operands;
-        logic [15:0] weights, gain;
-        logic [19:0] value;
-        op_delayed <= '0;
-        for (int i = 0; i < 4; ++i) begin
-            op_value[i] <= '0;
-            op_weight[i] <= '0;
-        end
-        case (effect_slot)
-            0: begin
-                {op_value[0], op_weight[0]} <= {voice_a[29][1], voice_b[31][1][15:8]};
-                {op_value[1], op_weight[1]} <= {send_chorus, voice_b[31][1][7:0]};
-                {op_value[2], op_weight[2]} <= {voice_a[29][0], voice_b[30][1][15:8]};
-                {op_value[3], op_weight[3]} <= {send_reverb, voice_b[30][1][7:0]};
-                fade_step <= ramp_start(1, voice_b[30][0], voice_b[30][9], voice_b[31][7][5],
-                                        running, envelope_count);
-            end
-            1: {op_value[0], op_weight[0]} <= {voice_a[29][0], voice_b[30][4][15:8]};
-            5, 6: begin
-                weights = voice_b[30][effect_slot == 5 ? 7 : 8];
-                {op_value[0], op_weight[0]} <= {voice_a[29][effect_slot == 5 ? 2 : 3], weights[15:8]};
-                op_weight[1] <= weights[7:0];
-                op_delayed[1] <= 1'b1;
-            end
-            7: begin
-                {op_value[0], op_weight[0]} <= {voice_a[29][2], voice_b[30][9][15:8]};
-                {op_value[1], op_weight[1]} <= {voice_a[29][3], voice_b[30][9][15:8]};
-            end
-            8, 9: {op_value[0], op_weight[0]} <= {voice_a[28][effect_slot == 8 ? 2 : 4], voice_b[30][6][15:8]};
-            10, 11: {op_value[0], op_weight[0]} <= {effect_slot == 10 ? voice_a[28][1] : voice_a[29][4],
-                                                    voice_b[30][6][15:8]};
-            17, 18, 21, 22, 23, 24: begin
-                case (effect_slot)
-                    17: begin value = voice_a[28][5]; gain = voice_b[30][2]; end
-                    18: begin value = voice_a[28][2]; gain = voice_b[30][3]; end
-                    21: begin value = voice_a[29][5]; gain = voice_b[31][2]; end
-                    22: begin value = voice_a[29][5]; gain = voice_b[31][3]; end
-                    23: begin value = voice_a[28][1]; gain = voice_b[31][4]; end
-                    default: begin value = voice_a[28][1]; gain = voice_b[31][5]; end
-                endcase
-                {op_value[0], op_weight[0]} <= {value, gain[15:8]};
-                {op_value[1], op_weight[1]} <= {value, gain[7:0]};
-                if (effect_slot == 24) begin
-                    chorus_step <= wave_step(voice_a[31][4], voice_a[31][0], voice_a[31][2],
-                                             voice_b[31][7][6], voice_b[31][7][7], voice_b[31][8][15]);
-                    chorus_sum <= 17'(voice_b[31][8][13:0]) + 17'(voice_b[voice_b[31][7][4:0]][0]);
-                end
-            end
-            19, 20: begin
-                weights = voice_b[31][effect_slot == 19 ? 9 : 10];
-                op_weight[0] <= weights[15:8];
-                op_delayed[0] <= 1'b1;
-                {op_value[1], op_weight[1]} <= {effect_slot == 19 ? voice_a[29][5] : voice_a[28][1], weights[15:8]};
-            end
-            default: begin end
-        endcase
-    endtask
-
-    // Effect step 0: the products of the selected operands.
-    task automatic effect_multiply;
-        int delayed;
-        delayed = unpack_delay(tap_a);
-        for (int i = 0; i < 4; ++i)
-            effect_product[i] <= 26'(gp_multiply(op_delayed[i] ? delayed : int'(op_value[i]), int'(op_weight[i])));
-    endtask
-
-    // Effect step 1: the intermediate node of the phase.
-    task automatic effect_sum;
-        int delayed;
-        delayed = unpack_delay(tap_a);
-        case (effect_slot)
-            0: fade_step <= ramp_level(fade_step);
-            1: effect_node <= allpass_node(int'(effect_product[0]) >>> 6, tap_a, |voice_b[30][4][5:4]);
-            2: effect_node <= allpass_node(int'(voice_a[29][5]), tap_a, |voice_b[30][4][5:4]);
-            3: effect_node <= allpass_node(int'(voice_a[28][0]), tap_a, |voice_b[30][4][5:4]);
-            4: effect_node <= allpass_node(int'(voice_a[28][1]), tap_a, |voice_b[30][5][5:4]);
-            8, 9: effect_node <= add_scaled(int'(voice_a[28][effect_slot == 8 ? 3 : 5]), int'(effect_product[0]), 6);
-            10, 11: effect_node <= add_scaled(delayed, int'(effect_product[0]), 6);
-            14, 16: effect_node <= add_clip(delayed, int'(voice_a[28][2]));
-            19, 20: effect_node <= add_clip(delayed, ((int'(effect_product[0]) >>> 5) >>> 1) ^ 'hfffff, 1'b1);
-            24: effect_node <= running && chorus_sum[16:14] != 0 && voice_b[31][7][5] ?
-                               chorus_step[19:0] : voice_a[31][4];
-            default: begin end
-        endcase
-    endtask
-
-    // Effect step 2: products of the node.
-    task automatic effect_node_multiply;
-        case (effect_slot)
-            0: fade_level <= ramp_finish(fade_step, 1'b1).level;
-            1, 2, 3, 4: effect_product[1] <= 26'(gp_multiply(int'(effect_node),
-                                                             int'(voice_b[30][effect_slot == 4 ? 5 : 4][7:0])));
-            8, 9, 10, 11: effect_product[1] <= 26'(gp_multiply(int'(effect_node), int'(voice_b[30][6][7:0])));
-            default: begin end
-        endcase
-    endtask
-
-    task automatic effect_output(input int index);
-        effect_left[index] <= 21'(int'(effect_product[0]) >>> 5);
-        effect_right[index] <= 21'(int'(effect_product[1]) >>> 5);
-    endtask
-
-    // Effect step 3: register updates of the phase.
-    task automatic effect_commit;
-        int delayed, chorus_phase;
-        logic [19:0] allpass_out;
-        delayed = unpack_delay(tap_a);
-        allpass_out = add_scaled(delayed, int'(effect_product[1]), 6);
-        case (effect_slot)
-            0: begin
-                chorus_phase = int'(voice_b[31][8]);
-                if (chorus_phase[15]) voice_b[31][9] <= 16'(chorus_phase & 'h7fff);
-                else voice_b[31][10] <= 16'(chorus_phase & 'h7fff);
-                chorus_phase = 'h4000 - chorus_phase;
-                if (chorus_phase[15]) voice_b[31][10] <= 16'(chorus_phase & 'h7fff);
-                else voice_b[31][9] <= 16'(chorus_phase & 'h7fff);
-                voice_a[29][1] <= blend(int'(effect_product[0]), int'(effect_product[1]));
-                voice_b[30][9] <= 16'(fade_level);
-                voice_a[29][0] <= blend(int'(effect_product[2]), int'(effect_product[3]));
-            end
-            1: begin voice_a[29][4] <= effect_node; voice_a[29][5] <= allpass_out; end
-            2: begin voice_a[29][5] <= effect_node; voice_a[28][0] <= allpass_out; end
-            3: begin
-                voice_a[28][0] <= effect_node;
-                voice_a[28][1] <= allpass_out;
-                voice_a[28][2] <= 20'(unpack_delay(tap_b));
-            end
-            4: begin
-                voice_a[28][1] <= effect_node;
-                voice_a[28][3] <= allpass_out;
-                voice_a[28][4] <= 20'(unpack_delay(tap_b));
-            end
-            5: voice_a[29][2] <= blend(int'(effect_product[0]), int'(effect_product[1]));
-            6: voice_a[29][3] <= blend(int'(effect_product[0]), int'(effect_product[1]));
-            7: begin
-                voice_a[28][3] <= add_scaled(int'(voice_a[28][3]), int'(effect_product[0]), 6);
-                voice_a[28][5] <= add_scaled(int'(voice_a[28][3]), int'(effect_product[1]), 6);
-            end
-            8: begin
-                voice_a[28][3] <= effect_node;
-                voice_a[28][2] <= add_scaled(int'(voice_a[28][2]), int'(effect_product[1]), 6);
-                voice_a[28][1] <= 20'(delayed);
-            end
-            9: begin
-                voice_a[28][5] <= effect_node;
-                voice_a[28][4] <= add_scaled(int'(voice_a[28][4]), int'(effect_product[1]), 6);
-                voice_a[29][4] <= 20'(delayed);
-            end
-            10: begin
-                voice_a[28][1] <= effect_node;
-                voice_a[29][5] <= add_scaled(int'(voice_a[28][1]), int'(effect_product[1]), 6);
-            end
-            11: begin
-                voice_a[29][4] <= effect_node;
-                voice_a[28][0] <= add_scaled(int'(voice_a[29][4]), int'(effect_product[1]), 6);
-            end
-            12: voice_a[28][5] <= 20'(delayed);
-            13: begin
-                voice_a[28][5] <= add_clip(int'(voice_a[28][5]), delayed);
-                voice_a[28][2] <= 20'(unpack_delay(tap_b));
-            end
-            14: begin
-                voice_a[28][5] <= add_clip(int'(effect_node), int'(voice_a[28][5]));
-                voice_a[28][2] <= 20'(unpack_delay(tap_b));
-            end
-            15: begin
-                voice_a[28][2] <= add_clip(int'(voice_a[28][2]), delayed);
-                voice_a[28][3] <= 20'(unpack_delay(tap_b));
-            end
-            16: voice_a[28][2] <= add_clip(int'(effect_node), int'(voice_a[28][3]));
-            17: begin effect_output(0); voice_a[29][5] <= 20'(delayed); end
-            18: begin effect_output(1); voice_a[28][1] <= 20'(delayed); end
-            19: voice_a[29][5] <= add_scaled(int'(effect_node), int'(effect_product[1]) >>> 5, 1);
-            20: voice_a[28][1] <= add_scaled(int'(effect_node), int'(effect_product[1]) >>> 5, 1);
-            21: effect_output(2);
-            22: effect_output(3);
-            23: effect_output(4);
-            24: begin
-                effect_output(5);
-                if (running) begin
-                    voice_b[31][8][13:0] <= chorus_sum[13:0];
-                    if (chorus_sum[16:14] != 0) begin
-                        voice_b[31][8][15] <= chorus_step[20];
-                        if (voice_b[31][7][5]) voice_a[31][4] <= chorus_step[19:0];
+        if (state != FRAME) begin
+            pc <= '0;
+            next_slot <= '0;
+            effects_done <= 1'b0;
+            op <= NOP;
+        end else begin
+            op <= microcode(pc);
+            case (pc)
+                DISPATCH: begin
+                    effects_done <= 1'b1;
+                    if (next_slot > 6'(last_voice_slot)) begin
+                        if (chorus_done) pc <= TAIL;
+                    end else if (voice_ready) begin
+                        slot <= next_slot[4:0];
+                        next_slot <= next_slot + 1'b1;
+                        pc <= voice_sounding[next_slot[4:0]] ? VOICE : SILENT;
                     end
                 end
-                voice_b[29][10] <= 16'(voice_a[31][0] - (effect_node - voice_a[31][2]));
-                voice_b[29][11] <= effect_node[15:0];
-                voice_a[31][1] <= 0;
-                voice_a[31][3] <= 0;
-                send_reverb <= 0;
-                send_chorus <= 0;
-            end
-            default: begin end
-        endcase
-    endtask
-
-    // Voice step 0: latch the slot's registers.
-    task automatic latch_voice;
-        voice_previous_key <= voice_b[slot][7][5];
-        voice_next_key <= slot < 28 && enable_mask[slot] && pending_mask[slot];
-        voice_control <= voice_b[slot][7];
-        voice_phase <= voice_b[slot][8];
-        voice_start <= voice_a[slot][4];
-        voice_stop <= voice_a[slot][0];
-        voice_loop <= voice_a[slot][2];
-        voice_history <= voice_a[slot][5];
-        voice_band <= {filter_high[slot][0], voice_a[slot][1]};
-        voice_low <= {filter_high[slot][1], voice_a[slot][3]};
-        voice_pan <= voice_b[slot][1];
-        voice_sends <= voice_b[slot][2];
-        voice_response <= voice_b[slot][6][14:0];
-        voice_filter <= voice_b[slot][11];
-        for (int i = 0; i < 3; ++i) begin
-            voice_adjust[i] <= voice_b[slot][3 + i];
-            voice_level[i] <= voice_b[slot][9 + i][14:0];
-        end
-    endtask
-
-    // Voice step 1: the exponent fetch, pitch phase and envelope operands.
-    task automatic prepare_voice;
-        logic key, previous_key, active, key_on, backwards, alternate, reverse;
-        logic [19:0] exponent_position, packed_address;
-        logic [3:0] bank;
-        logic [16:0] phase_sum;
-        logic end_group, bit_four, add_exponent, subtract_exponent;
-        logic [20:0] edge_test;
-        previous_key = voice_previous_key;
-        key = voice_next_key;
-        active = previous_key && key;
-        key_on = key && !previous_key;
-        backwards = voice_phase[15];
-        alternate = voice_control[6];
-        reverse = voice_control[7];
-        bank = voice_control[11:8];
-        exponent_position = backwards ? voice_loop : voice_stop;
-        end_group = exponent_position[19:4] == voice_start[19:4];
-        edge_test = key_on ? 21'(exponent_position) + 21'(voice_loop) :
-                    21'(voice_start) + 21'(20'(-voice_loop));
-        voice_edge <= edge_test[20] ^ reverse;
-        exponent_position = !alternate && end_group ? voice_loop : voice_start;
-        bit_four = exponent_position[4];
-        packed_address = exponent_position >> 5;
-        add_exponent = (bit_four ^ reverse) && active &&
-                       (alternate ? backwards ^ !end_group : !end_group);
-        subtract_exponent = alternate && !(backwards ^ !end_group) && active && !(bit_four ^ reverse);
-        if (add_exponent != subtract_exponent)
-            packed_address = (add_exponent ^ reverse) ? packed_address + 1'b1 : packed_address - 1'b1;
-        exponent_address <= wave_location({bank, packed_address}, config_voice[5], gp4);
-        exponent_high <= bit_four ^ ((alternate || !end_group) && previous_key);
-        old_shift <= voice_control[15:12];
-
-        phase_sum = {3'b0, voice_phase[13:0]} + 17'(voice_b[voice_control[4:0]][0]);
-        for (int tap = 0; tap < 3; ++tap)
-            coefficient[tap] <= INTERPOLATION[tap][voice_phase[13:7]];
-        whole_steps <= phase_sum[16:14];
-        phase_low <= phase_sum[13:0];
-        walk[0] <= {backwards, voice_start};
-        walk_count <= 0;
-        voice_active <= active;
-        voice_key <= key;
-        fetch_index <= 0;
-        for (int i = 0; i < 3; ++i)
-            lane_step[i] <= ramp_start(i, voice_adjust[i], 16'(voice_level[i]), active, running, envelope_count);
-    endtask
-
-    // During the fetch, one wave step per clock yields the next tap address.
-    task automatic walk_voice;
-        if (walk_count != 4) begin
-            walk[walk_count + 1'b1] <= wave_step(walk[walk_count][19:0], voice_stop, voice_loop,
-                                                voice_control[6], voice_control[7], walk[walk_count][20]);
-            walk_count <= walk_count + 1'b1;
-        end
-    endtask
-
-    // Decode step 0: the next playback position and the tap exponent shifts.
-    task automatic advance_voice;
-        logic [2:0] last, turn;
-        logic [19:0] next_address;
-        logic next_direction, next_group;
-        last = whole_steps > 4 ? 3'd4 : whole_steps;
-        turn = whole_steps > 3 ? 3'd3 : whole_steps;
-        next_address = whole_steps == 0 ? voice_start : walk[last][19:0];
-        next_group = whole_steps != 0 && voice_start[19:4] != walk[last][19:4];
-        next_direction = whole_steps == 0 ? voice_phase[15] : walk[turn][20];
-        if (running) begin
-            voice_b[slot][8][13:0] <= phase_low;
-            voice_b[slot][8][15] <= next_direction;
-            if (voice_active) voice_a[slot][4] <= next_address;
-        end
-        next_exponent <= next_group || (voice_key && !voice_previous_key);
-        for (int tap = 0; tap < 4; ++tap)
-            tap_shift[tap] <= 4'(10 - (voice_start[19:4] == walk[tap][19:4] ? int'(old_shift) : int'(new_shift)));
-    endtask
-
-    // Decode step 1: tap differences and interpolation terms. The filter's
-    // feedback path depends only on its state and starts here as well.
-    task automatic decode_terms;
-        int term, coarse, fine, resonance;
-        for (int tap = 0; tap < 4; ++tap) begin
-            difference[tap] <= 21'((32'($signed(samples[tap])) <<< 11) >>> tap_shift[tap]);
-            if (tap < 3) begin
-                term = gp_multiply(int'(coefficient[tap]) << 6, 32'($signed(samples[tap]))) >>> 8;
-                scaled[tap] <= 21'((term <<< 1) >>> tap_shift[tap]);
-            end
-        end
-        coarse = int'(voice_filter[15:8]);
-        fine = int'(voice_filter[7:1]);
-        resonance = int'(voice_response[14:8]);
-        if (gp4) begin
-            filter_product[0] <= int'(voice_band) * int'($signed(voice_filter[15:8]));
-            filter_product[1] <= int'(voice_band) * fine;
-            filter_product[2] <= int'(voice_band) * resonance;
-        end else begin
-            filter_product[0] <= gp_multiply(int'(voice_band[19:0]), coarse);
-            filter_product[1] <= gp_multiply(int'(voice_band[19:0]), fine);
-            filter_product[2] <= gp_multiply(int'(voice_band[19:0]), resonance);
-        end
-    endtask
-
-    // Decode steps 2 and 3: two taps of the history and interpolation sums.
-    task automatic decode_sum(input int first);
-        logic [19:0] history, sum;
-        history = first == 0 ? voice_history : history_sum;
-        sum = first == 0 ? voice_history : interpolation_sum;
-        for (int tap = first; tap < first + 2; ++tap) begin
-            if (int'(whole_steps) > tap) history = add_scaled(int'(history), int'(difference[tap]), 1);
-            if (tap < 3) sum = add_scaled(int'(sum), int'(scaled[tap]), 1);
-        end
-        history_sum <= history;
-        interpolation_sum <= sum;
-    endtask
-
-    // Filter step 2: the band state from the high-pass products.
-    function automatic logic [31:0] filter_band();
-        logic [19:0] band;
-        if (gp4) return voice_band + 32'(gp4_round(filter_product[0], 6) + gp4_round(filter_product[1], 13));
-        band = add_scaled(int'(voice_band[19:0]), filter_product[0], 6);
-        return {12'b0, add_scaled(int'(band), filter_product[1], 13)};
-    endfunction
-
-    function automatic logic [19:0] voice_gain(input int coarse, fine);
-        return add_clip(coarse >>> 6, fine >>> 13, 1'((coarse >>> 5) | (fine >>> 12)));
-    endfunction
-
-    wire last_slot = slot == config_voice[4:0];
-
-    // Mix step 4: products of the voice sample and the next slot's effect
-    // returns, added before the voice's own contribution.
-    task automatic mix_multiply;
-        logic [19:0] left, right, wet0, wet1;
-        logic [15:0] pan, sends;
-        logic [4:0] next_slot;
-        pan = voice_active ? voice_pan : 16'b0;
-        sends = voice_active ? voice_sends : 16'b0;
-        mix_product[0] <= 26'(gp_multiply(int'(mix_sample), int'(pan[15:8])));
-        mix_product[1] <= 26'(gp_multiply(int'(mix_sample), int'(pan[7:0])));
-        mix_product[2] <= 26'(gp_multiply(int'(mix_sample), int'(sends[15:8])));
-        mix_product[3] <= 26'(gp_multiply(int'(mix_sample), int'(sends[7:0])));
-        left = voice_a[31][1];
-        right = voice_a[31][3];
-        wet0 = send_reverb;
-        wet1 = send_chorus;
-        next_slot = last_slot ? 5'd31 : slot + 1'b1;
-        case (next_slot)
-            17: begin left = add_scaled(int'(left), int'(effect_left[0]), 1); wet1 = add_scaled(int'(wet1), int'(effect_right[0]), 1); end
-            18: begin right = add_scaled(int'(right), int'(effect_left[1]), 1); wet1 = add_scaled(int'(wet1), int'(effect_right[1]), 1); end
-            21: begin left = add_scaled(int'(left), int'(effect_left[2]), 1); wet0 = add_scaled(int'(wet0), int'(effect_right[2]), 1); end
-            22: begin right = add_scaled(int'(right), int'(effect_left[3]), 1); wet1 = add_scaled(int'(wet1), int'(effect_right[3]), 1); end
-            23: begin left = add_scaled(int'(left), int'(effect_left[4]), 1); wet0 = add_scaled(int'(wet0), int'(effect_right[4]), 1); end
-            31: begin right = add_scaled(int'(right), int'(effect_left[5]), 1); wet1 = add_scaled(int'(wet1), int'(effect_right[5]), 1); end
-            default: begin end
-        endcase
-        mix_left <= left;
-        mix_right <= right;
-        mix_wet0 <= wet0;
-        mix_wet1 <= wet1;
-    endtask
-
-    // Mix step 5: the voice's register updates and mix contribution.
-    task automatic mix_commit;
-        logic [19:0] left, right;
-        if (voice_active && voice_response[0] && !voice_b[slot][8][14] && !irq && voice_edge) begin
-            if (running) voice_b[slot][8][14] <= 1'b1;
-            irq_channel <= slot;
-            irq <= 1'b1;
-        end
-        voice_b[slot][9] <= voice_active ? 16'(lane[0].level) : 16'b0;
-        voice_b[slot][10] <= voice_active ? 16'(lane[1].level) : 16'b0;
-        voice_b[slot][11] <= 16'(filter_level);
-        left = add_scaled(int'(mix_left), int'(mix_product[0]), 6);
-        right = add_scaled(int'(mix_right), int'(mix_product[1]), 6);
-        send_reverb <= add_scaled(int'(mix_wet0), int'(mix_product[2]), 6);
-        send_chorus <= add_scaled(int'(mix_wet1), int'(mix_product[3]), 6);
-        if (last_slot) begin
-            accum_left <= left;
-            accum_right <= right;
-        end else begin
-            voice_a[31][1] <= left;
-            voice_a[31][3] <= right;
-        end
-        if (running && voice_key) begin
-            voice_b[slot][7][15:12] <= next_exponent ? new_shift : old_shift;
-            voice_b[slot][7][5] <= 1'b1;
-        end
-        if (!voice_active) begin
-            voice_b[slot][8] <= 0;
-            if (running) begin
-                voice_a[slot][1] <= 0;
-                voice_a[slot][3] <= 0;
-                voice_a[slot][5] <= 0;
-                filter_high[slot][0] <= 0;
-                filter_high[slot][1] <= 0;
-            end
-        end
-    endtask
-
-    function automatic logic [15:0] lfsr_step(input logic [15:0] bits_in);
-        return {bits_in[0] ^ bits_in[1] ^ bits_in[7] ^ bits_in[12], bits_in[15:1]};
-    endfunction
-
-    // Second step of the DAC output: dither, noise shaping and oversampling.
-    task automatic mix_dac;
-        logic [19:0] noise_mask, bias, mask, left, right, shaped_left, shaped_right;
-        logic [15:0] lfsr;
-        if (|config_dac[5:4]) begin
-            case (config_dac[3:2])
-                1: noise_mask = 3;
-                2: noise_mask = 7;
-                3: noise_mask = 15;
-                default: noise_mask = 0;
+                VOICE_END, SILENT_END: pc <= DISPATCH;
+                TAIL_END: begin end
+                default: pc <= pc + 1'b1;
             endcase
-            bias = config_dac[1:0] == 1 ? 20'd256 : config_dac[1:0] == 2 ? 20'd1024 : 0;
-            mask = 15;
-        end else begin
-            noise_mask = config_dac[3:2] == 2 ? 20'd1 : config_dac[3:2] == 3 ? 20'd3 : 0;
-            bias = config_dac[1:0] == 1 ? 20'd64 : config_dac[1:0] == 2 ? 20'd256 : 0;
-            mask = 3;
         end
-        if (!config_dac[7]) mask = 0;
-        if (&config_dac[5:4]) bias[12] = 1'b1;
-        lfsr = lfsr_step(voice_b[30][10]);
-        voice_b[30][10] <= lfsr;
-        left = dac_sum_left;
-        right = dac_sum_right;
-        shaped_left = add_clip(int'(left), (int'(bias) | (int'(lfsr) & int'(noise_mask))));
-        shaped_right = add_clip(int'(right), (int'(bias) | (int'(lfsr) & int'(noise_mask))));
-        voice_a[30][0] <= left & mask;
-        voice_a[30][1] <= right & mask;
-        voice_a[30][2] <= shaped_left;
-        voice_a[30][4] <= shaped_right;
-        dac_left <= 18'((shaped_left & ~mask) >> 2);
-        dac_right <= 18'((shaped_right & ~mask) >> 2);
-        pcm_valid <= 1'b1;
-        lfsr = lfsr_step(lfsr);
-        left = add_clip(int'(left), (int'(left) & int'(mask)));
-        right = add_clip(int'(right), (int'(right) & int'(mask)));
-        shaped_left = add_clip(int'(left), (int'(bias) | (int'(lfsr) & int'(noise_mask))));
-        shaped_right = add_clip(int'(right), (int'(bias) | (int'(lfsr) & int'(noise_mask))));
-        voice_a[30][3] <= shaped_left;
-        voice_a[30][5] <= shaped_right;
-        if (oversampling) begin
-            voice_b[30][10] <= lfsr;
-            voice_a[30][0] <= left & mask;
-            voice_a[30][1] <= right & mask;
-        end
-        second_left <= 18'((shaped_left & ~mask) >> 2);
-        second_right <= 18'((shaped_right & ~mask) >> 2);
-        second_pending <= oversampling;
-    endtask
+    end
 
-    always_ff @(posedge clk) begin : gp_clock
-        automatic logic [2:0] bank_a_index;
-        automatic logic [3:0] bank_b_index;
+    function automatic logic [4:0] unit_of(input slot_t select, input logic [4:0] voice);
+        return select[2] ? {3'b111, select[1:0]} : voice;
+    endfunction
+
+    logic response_highpass;
+    ramp_result_t envelope;
+    logic [15:0] lfsr, voice_gain, filter_gain;
+    logic [3:0] dac_mask;
+    logic [3:0] temp_read, temp_write;
+    always_comb begin
+        // Stage 0: RAM accesses. sum holds the result written here.
+        a1_enable = op.a.access != OFF && !(op.a.when_more && slot == last_voice_slot);
+        a1_write = op.a.access == WRITE;
+        a1_address = {unit_of(op.a.slot, slot), op.a.word};
+        if (op.a.returned) a1_address = op.a.access == WRITE ? {5'd31, 1'b0, return_right, 1'b1} : return_a;
+        b1_enable = op.b.access != OFF && !(op.b.when_oversampling && !oversampling);
+        b1_write = op.b.access == WRITE;
+        b1_address = {unit_of(op.b.slot, slot), op.b.word};
+        if (op.b.returned) b1_address = return_b;
+        case (op.b.source)
+            B_SUM: b1_wdata = sum[15:0];
+            B_LEVEL: b1_wdata = {1'b0, envelope.level};
+            B_LFSR: b1_wdata = lfsr;
+            // The chorus phase goes to the fade gain of its half period.
+            default: begin
+                b1_wdata = {1'b0, sum[14:0]};
+                b1_address[3:0] = sum[15] ^ op.b.word[0] ? 4'd9 : 4'd10;
+            end
+        endcase
+        temp_read = op.temp;
+        case (op.temp_by)
+            T_FILTER: temp_read[0] = response_highpass;
+            T_OVERSAMPLING: temp_read[0] = oversampling;
+            T_RETURN: temp_read[0] = op.temp[1] ? return_chorus : return_right;
+            default: begin end
+        endcase
+        temp_write = op.temp_by == T_RETURN ? temp_read : op.add.to;
+    end
+
+    // Stage 1 registers.
+    op_t op1;
+    logic [3:0] temp_read_1, temp_write_1;
+    logic return_mute_1;
+    logic tap_used;
+    logic [3:0] tap_shift;
+    logic signed [7:0] tap_sample;
+    logic [11:0] coefficient;
+    always_ff @(posedge clk) begin
+        op1 <= state == FRAME ? op : NOP;
+        temp_read_1 <= temp_read;
+        temp_write_1 <= temp_write;
+        return_mute_1 <= op.b.returned && !return_valid;
+        {tap_used, tap_shift, tap_sample} <= taps[{slot, op.tap}];
+        coefficient <= interpolation(op.tap, tap_phase[slot]);
+    end
+
+    // Values shared by the operand selections.
+    logic signed [31:0] product_raw, product, product_before;
+    logic signed [19:0] tap_value;    // the last delay memory word read
+    logic round_before;
+    wire signed [19:0] tap_half = tap_value >>> 1;
+    logic half_enable, fade_active;
+    logic [31:0] temp [0:15];
+    wire [31:0] temp_data = temp[temp_read_1];
+    logic [20:0] shifted;             // shifter output with a rounding bit
+    ramp_step_t ramp;
+    logic [15:0] adjust;
+    logic [3:0] shift_2, shift_3, shift_4;
+
+    // Dither and noise shaping of the DAC output.
+    logic [3:0] noise_mask;
+    logic [12:0] bias;
+    always_comb begin
+        if (|config_dac[5:4]) begin
+            noise_mask = config_dac[3:2] == 1 ? 4'd3 : config_dac[3:2] == 2 ? 4'd7 : config_dac[3:2] == 3 ? 4'd15 : 4'd0;
+            bias = config_dac[1:0] == 1 ? 13'd256 : config_dac[1:0] == 2 ? 13'd1024 : 13'd0;
+            dac_mask = 4'd15;
+        end else begin
+            noise_mask = config_dac[3:2] == 2 ? 4'd1 : config_dac[3:2] == 3 ? 4'd3 : 4'd0;
+            bias = config_dac[1:0] == 1 ? 13'd64 : config_dac[1:0] == 2 ? 13'd256 : 13'd0;
+            dac_mask = 4'd3;
+        end
+        if (!config_dac[7]) dac_mask = '0;
+        if (&config_dac[5:4]) bias[12] = 1'b1;
+    end
+
+    // Multiplier: a 32-bit value (20 bits outside the GP4 filter) times a
+    // signed 8-bit gain. The operand and two product registers are the DSP
+    // slice's own.
+    logic signed [31:0] multiplicand, factor;
+    logic signed [7:0] multiplier, gain;
+    logic wide_2, wide_3, wide_4;
+    logic signed [31:0] product_stage;
+    wire wide_multiply = gp4 && op1.mul.filter;
+    always_comb begin
+        case (op1.mul.value)
+            M_A: factor = a1_data;
+            M_TEMP: factor = temp_data;
+            M_TAP: factor = 32'(tap_value);
+            M_SUM: factor = sum;
+            default: factor = 32'({coefficient, 6'b0});
+        endcase
+        if (!wide_multiply) factor = 32'($signed(factor[19:0]));
+        case (op1.mul.gain)
+            G_HIGH: gain = b1_data[15:8];
+            G_LOW: gain = b1_data[7:0];
+            G_RESONANCE: gain = {1'b0, b1_data[14:8]};
+            G_FILTER_HIGH: gain = filter_gain[15:8];
+            G_FILTER_FINE: gain = {1'b0, filter_gain[7:1]};
+            G_VOICE_HIGH: gain = voice_gain[15:8];
+            G_VOICE_FINE: gain = {1'b0, voice_gain[7:1]};
+            default: gain = tap_sample;
+        endcase
+        if (return_mute_1) gain = '0;
+    end
+    always_ff @(posedge clk) begin
+        if (op1.mul.value != M_HOLD) multiplicand <= factor;
+        multiplier <= return_hold && op1.mul.value == M_HOLD ? 8'b0 : gain;
+        product_stage <= 32'(multiplicand * multiplier);
+        product_raw <= product_stage;
+        {wide_4, wide_3, wide_2} <= {wide_3, wide_2, wide_multiply};
+        product_before <= product;
+    end
+    // The second product of a muted return has no RAM access of its own.
+    logic return_hold;
+    always_ff @(posedge clk)
+        if (op1.mul.value != M_HOLD) return_hold <= return_mute_1;
+    // Outside the GP4 filter a product keeps its sign and low 25 bits.
+    assign product = wide_4 ? product_raw : {{7{product_raw[27]}}, product_raw[24:0]};
+
+    // Shifter: tap differences, interpolation terms and envelope steps. Its
+    // output has one bit below the adder's, for rounding.
+    logic signed [20:0] shift_in;
+    logic [3:0] shift_by;
+    always_comb begin
+        case (op1.shift)
+            H_SAMPLE: {shift_in, shift_by} = {21'(tap_sample) <<< 11, tap_shift};
+            H_PRODUCT: {shift_in, shift_by} = {{{2{product[25]}}, product[25:8], 1'b0}, shift_4};
+            default: {shift_in, shift_by} = {ramp_source(ramp), 1'b0, ramp.shift};
+        endcase
+    end
+    always_ff @(posedge clk) begin
+        if (op1.shift != H_NONE)
+            shifted <= op1.shift == H_SAMPLE && !tap_used ? '0 : 21'(shift_in >>> shift_by);
+        {shift_4, shift_3, shift_2} <= {shift_3, shift_2, tap_shift};
+    end
+
+    // Adder: saturates to 20 bits, or wraps for the GP4 filter, envelopes and
+    // address arithmetic.
+    logic signed [31:0] left_value, right_value, add_left, add_right;
+    logic round, carry_value, add_carry, add_active, add_clips, temp_enable_2, temp_enable_3;
+    logic [3:0] temp_write_2, temp_write_3;
+    always_comb begin
+        case (op1.add.x)
+            X_ZERO: left_value = '0;
+            X_A: left_value = a1_data;
+            X_B: left_value = 32'(b1_data);
+            X_TEMP: left_value = temp_data;
+            X_SUM: left_value = sum;
+            X_TAP: left_value = 32'(tap_value);
+            X_PRODUCT: left_value = product_before >>> 6;
+            X_ENVELOPE: left_value = 32'(ramp.addend);
+            default: left_value = 32'h4000;
+        endcase
+        round = 1'b0;
+        case (op1.add.y)
+            Y_TAP: right_value = 32'(tap_value);
+            Y_NOT_HALF: right_value = half_enable ? ~32'(tap_half) : '1;
+            Y_PRODUCT: {right_value, round} = {product >>> 6, product[5]};
+            Y_NOT_PRODUCT: right_value = ~(product >>> 6);
+            Y_FINE: {right_value, round} = {product >>> 13, product[12]};
+            Y_SHIFTED: {right_value, round} = {32'($signed(shifted[20:1])), shifted[0]};
+            Y_SUM: right_value = sum;
+            Y_NOT_SUM: right_value = ~sum;
+            Y_SUM_MASKED: right_value = 32'(sum[3:0] & dac_mask);
+            Y_DITHER: right_value = {19'b0, bias[12:4], bias[3:0] | (lfsr[3:0] & noise_mask)};
+            default: right_value = '0;
+        endcase
+        case (op1.add.carry)
+            C_ROUND: carry_value = round;
+            C_ROUND_BOTH: carry_value = round | round_before;
+            C_ONE: carry_value = 1'b1;
+            default: carry_value = 1'b0;
+        endcase
+    end
+    wire [31:0] total = add_left + add_right + 32'(add_carry);
+    wire overflow = add_left[19] == add_right[19] && total[19] != add_left[19];
+    always_ff @(posedge clk) begin
+        round_before <= product[5];
+        add_active <= op1.add.x != X_NONE;
+        {add_left, add_right, add_carry} <= {left_value, right_value, carry_value};
+        add_clips <= op1.add.mode == CLIP || (op1.add.mode == FILTER && !gp4);
+        {temp_enable_2, temp_write_2} <= {op1.add.x != X_NONE && op1.add.keep, temp_write_1};
+        {temp_enable_3, temp_write_3} <= {temp_enable_2, temp_write_2};
+        if (state == CLEAR) begin
+            sum <= '0;
+            {temp_enable_3, temp_write_3} <= {1'b1, clear_address[3:0]};
+        end else if (add_active) begin
+            if (!add_clips) sum <= total;
+            else if (overflow) sum <= {{13{add_left[19]}}, {19{!add_left[19]}}};
+            else sum <= 32'($signed(total[19:0]));
+        end
+        if (temp_enable_3) temp[temp_write_3] <= sum;
+    end
+
+    // Envelopes: the setting and level are read in turn, the shifter and the
+    // adder advance the level, and the result is stored from sum.
+    assign envelope = ramp_finish(ramp, sum[19:4], op.b.word[1:0] == 2'd2);
+    always_ff @(posedge clk) begin
+        case (op1.act)
+            ACT_ADJUST: adjust <= b1_data;
+            ACT_LEVEL: ramp <= ramp_start(adjust, b1_data[14:0], 1'b1, 1'b1, running, envelope_count);
+            ACT_LEVEL_SILENT: ramp <= ramp_start(adjust, b1_data[14:0], 1'b0, 1'b0, running, envelope_count);
+            ACT_LEVEL_FADE: ramp <= ramp_start(adjust, b1_data[14:0], fade_active, 1'b1, running, envelope_count);
+            ACT_FADE: fade_active <= b1_data[5];
+            ACT_FILTER: filter_gain <= b1_data;
+            ACT_RESPONSE: response_highpass <= b1_data[1];
+            ACT_HALF: half_enable <= |b1_data[5:4];
+            default: begin end
+        endcase
+        // Words 9 and 10 are the two gain envelopes of a voice.
+        if (op.b.access == WRITE && op.b.source == B_LEVEL && op.b.word[1:0] != 2'd3) voice_gain <= envelope.gain;
+        if (op1.act == ACT_LFSR) lfsr <= lfsr_step(b1_data);
+        else if (op1.act == ACT_LFSR_STEP) lfsr <= lfsr_step(lfsr);
+    end
+
+    // Delay memory: bank B holds the tap offsets. The address leaves two
+    // clocks after the microinstruction and the word returns two later.
+    logic [2:0] tap_pending;
+    always_ff @(posedge clk) begin
+        delay_write <= 1'b0;
+        if (op1.delay != D_NONE) begin
+            delay_write <= op1.delay == D_WRITE;
+            delay_address <= b1_data[13:0] + envelope_count + 14'(op1.delay == D_READ_NEXT);
+            delay_wdata <= pack_delay(a1_data[19:0]);
+        end
+        tap_pending <= {tap_pending[1:0], op1.delay == D_READ || op1.delay == D_READ_NEXT};
+        if (tap_pending[2]) tap_value <= unpack_delay(delay_rdata);
+    end
+
+    // ---------------------------------------------------------- Frame control
+    // The second sample of a frame leaves as long after its tick as the first,
+    // which the microprogram computes.
+    logic [11:0] second_due;
+    always_ff @(posedge clk) second_due <= {second_due[10:0], sample_tick && half_frame};
+    wire [17:0] dac_value = {sum[19:4], sum[3:2] & ~dac_mask[3:2]};
+    always_ff @(posedge clk) begin
         if (reset) begin
-            state <= CLEAR_DELAY;
-            step <= 0;
-            clear_address <= 0;
-            running <= 1'b0;
-            half_frame <= 1'b0;
-            second_pending <= 1'b0;
-            pcm_valid <= 1'b0;
+            state <= CLEAR;
+            {running, half_frame, second_pending, pcm_valid} <= '0;
             {dac_left, dac_right, second_left, second_right} <= '0;
             {enable_mask, pending_mask, enable_changed, channel, config_dac, config_voice} <= '0;
-            {write_latch, read_latch, diag_address, diag_byte, irq, irq_channel} <= '0;
-            {accum_left, accum_right, send_reverb, send_chorus, envelope_count} <= '0;
-            for (int i = 0; i < 32; ++i) begin
-                for (int j = 0; j < 6; ++j) voice_a[i][j] <= 0;
-                for (int j = 0; j < 12; ++j) voice_b[i][j] <= 0;
-                filter_high[i][0] <= 0;
-                filter_high[i][1] <= 0;
-            end
+            {write_latch, read_latch, diag_address, diag_byte, envelope_count} <= '0;
+            {latch_a, latch_b} <= '0;
         end else begin
             if (pcm_valid && pcm_ready) pcm_valid <= 1'b0;
-            if (sample_tick) begin
-                half_frame <= !half_frame;
-                if (half_frame) begin
-                    second_pending <= 1'b0;
-                    if (second_pending && (!pcm_valid || pcm_ready)) begin
-                        dac_left <= second_left;
-                        dac_right <= second_right;
-                        pcm_valid <= 1'b1;
-                    end
+            if (sample_tick) half_frame <= !half_frame;
+            if (second_due[11]) begin
+                second_pending <= 1'b0;
+                if (second_pending && (!pcm_valid || pcm_ready)) begin
+                    dac_left <= second_left;
+                    dac_right <= second_right;
+                    pcm_valid <= 1'b1;
                 end
             end
-            step <= step + 1'b1;
+            case (op.act)
+                ACT_DAC_LEFT: dac_left <= dac_value;
+                ACT_DAC_RIGHT: begin
+                    dac_right <= dac_value;
+                    pcm_valid <= 1'b1;
+                end
+                ACT_SECOND_LEFT: second_left <= dac_value;
+                ACT_SECOND_RIGHT: begin
+                    second_right <= dac_value;
+                    second_pending <= oversampling;
+                end
+                default: begin end
+            endcase
+            if (op1.act == ACT_COUNT)
+                envelope_count <= (running ? envelope_count : b1_data[13:0]) - 1'b1;
+
+            {latch_a, latch_b} <= '0;
+            if (latch_a) read_latch <= a2_data[19:0];
+            if (latch_b) read_latch <= {4'b0, b2_data};
             case (state)
-                CLEAR_DELAY: begin
-                    clear_address <= clear_address + 1'b1;
-                    if (&clear_address) state <= IDLE;
-                end
-                IDLE: begin
-                    step <= 0;
-                    if (frame_due) state <= FRAME_HEAD;
-                    else if (diagnostic_write) begin
-                        diag_address[7:0] <= reg_wdata;
-                        state <= DIAGNOSTIC;
-                    end else if (reg_valid) begin
-                        bank_a_index = {!reg_address[3], !reg_address[2], reg_address[5]};
-                        bank_b_index = {reg_address[5], reg_address[3:1]};
-                        if (reg_write) begin
-                            if (reg_address < 4) begin
-                                case (reg_address[1:0])
-                                    0: pending_mask[27:24] <= reg_wdata[3:0];
-                                    1: pending_mask[23:16] <= reg_wdata;
-                                    2: pending_mask[15:8] <= reg_wdata;
-                                    3: pending_mask[7:0] <= reg_wdata;
-                                endcase
-                                enable_changed <= 1'b1;
-                            end else if (bank_a(reg_address)) begin
-                                case (reg_address[1:0])
-                                    1: write_latch[19:16] <= reg_wdata[3:0];
-                                    2: write_latch[15:8] <= reg_wdata;
-                                    3: begin
-                                        write_latch[7:0] <= reg_wdata;
-                                        voice_a[channel][bank_a_index] <= {write_latch[19:8], reg_wdata};
-                                        if (bank_a_index == 1 || bank_a_index == 3)
-                                            filter_high[channel][bank_a_index[1]] <= 0;
-                                    end
-                                    default: begin end
-                                endcase
-                            end else if (bank_b(reg_address)) begin
-                                if (reg_address[0]) begin
-                                    write_latch[7:0] <= reg_wdata;
-                                    voice_b[channel][bank_b_index] <= {write_latch[15:8], reg_wdata};
-                                end else write_latch[15:8] <= reg_wdata;
-                            end else case (reg_address)
-                                6'h21: diag_address[23:16] <= reg_wdata;
-                                6'h22: diag_address[15:8] <= reg_wdata;
-                                6'h3c: config_dac <= reg_wdata;
-                                6'h3d: config_voice <= reg_wdata;
-                                6'h3e: channel <= reg_wdata[4:0];
-                                default: begin end
-                            endcase
-                        end else begin
-                            if (reg_address < 4 && enable_changed) begin
-                                enable_mask <= pending_mask;
-                                enable_changed <= 1'b0;
-                            end
-                            if (reg_address == 6'h3e) irq <= 1'b0;
-                            if (bank_a(reg_address) && reg_address[1:0] == 1)
-                                read_latch <= voice_a[channel][bank_a_index];
-                            if (bank_b(reg_address) && !reg_address[0])
-                                read_latch <= {4'b0, voice_b[channel][bank_b_index]};
+                CLEAR: state <= IDLE;
+                IDLE: if (frame_due) state <= FRAME;
+                else if (queue_pop) begin
+                    if (pop_address < 4) begin
+                        case (pop_address[1:0])
+                            0: pending_mask[27:24] <= pop_data[3:0];
+                            1: pending_mask[23:16] <= pop_data;
+                            2: pending_mask[15:8] <= pop_data;
+                            3: pending_mask[7:0] <= pop_data;
+                        endcase
+                        enable_changed <= 1'b1;
+                    end else if (host_a) begin
+                        case (pop_address[1:0])
+                            1: write_latch[19:16] <= pop_data[3:0];
+                            2: write_latch[15:8] <= pop_data;
+                            3: write_latch[7:0] <= pop_data;
+                            default: begin end
+                        endcase
+                    end else if (host_b) begin
+                        if (pop_address[0]) write_latch[7:0] <= pop_data;
+                        else write_latch[15:8] <= pop_data;
+                    end else case (pop_address)
+                        6'h21: diag_address[23:16] <= pop_data;
+                        6'h22: diag_address[15:8] <= pop_data;
+                        6'h23: begin
+                            diag_address[7:0] <= pop_data;
+                            state <= DIAGNOSTIC;
                         end
+                        6'h3c: config_dac <= pop_data;
+                        6'h3d: config_voice <= pop_data;
+                        6'h3e: channel <= pop_data[4:0];
+                        default: begin end
+                    endcase
+                end else if (read_accept) begin
+                    if (reg_address < 4 && enable_changed) begin
+                        enable_mask <= pending_mask;
+                        enable_changed <= 1'b0;
                     end
+                    latch_a <= host_a && reg_address[1:0] == 1;
+                    latch_b <= host_b && !reg_address[0];
                 end
-                DIAGNOSTIC: if (wave_done) begin diag_byte <= wave_byte; state <= IDLE; end
-                FRAME_HEAD: if (step == 0) begin
-                    dac_sum_left <= add_clip(int'(accum_left), int'(voice_a[30][0]));
-                    dac_sum_right <= add_clip(int'(accum_right), int'(voice_a[30][1]));
-                    envelope_count <= (running ? envelope_count : voice_b[31][8][13:0]) - 1'b1;
-                    effect_slot <= 0;
-                end else begin
-                    mix_dac();
-                    step <= 0;
-                    state <= EFFECT_ADDRESS;
+                DIAGNOSTIC: if (diag_requested && wave_done) begin
+                    diag_byte <= wave_byte;
+                    state <= IDLE;
                 end
-                EFFECT_ADDRESS: if (step == 1) begin effect_operands(); step <= 0; state <= EFFECT_RUN; end
-                EFFECT_RUN: case (step)
-                    0: effect_multiply();
-                    1: effect_sum();
-                    2: effect_node_multiply();
-                    default: begin
-                        effect_commit();
-                        effect_slot <= effect_slot + 1'b1;
-                        step <= 0;
-                        if (effect_slot == 24) begin slot <= 0; state <= VOICE_ADDRESS; end
-                        else state <= EFFECT_ADDRESS;
-                    end
-                endcase
-                VOICE_ADDRESS: if (step == 0) latch_voice();
-                else begin
-                    prepare_voice();
-                    state <= VOICE_FETCH;
+                FRAME: if (pc == TAIL_END) begin
+                    running <= 1'b1;
+                    state <= IDLE;
                 end
-                VOICE_FETCH: begin
-                    walk_voice();
-                    step <= 0;
-                    if (wave_done) begin
-                        if (fetch_index == 0) new_shift <= exponent_high ? wave_byte[7:4] : wave_byte[3:0];
-                        else samples[2'(fetch_index - 1'b1)] <= $signed(wave_byte);
-                        fetch_index <= fetch_index + 1'b1;
-                        if (fetch_index == 4) state <= VOICE_DECODE;
-                    end
-                end
-                VOICE_DECODE: case (step)
-                    0: begin
-                        advance_voice();
-                        for (int i = 0; i < 3; ++i) lane_step[i] <= ramp_level(lane_step[i]);
-                    end
-                    1: begin
-                        decode_terms();
-                        for (int i = 0; i < 2; ++i) lane[i] <= ramp_finish(lane_step[i], i == 1);
-                        filter_level <= ramp_finish(lane_step[2], 1'b0).level;
-                    end
-                    2: begin
-                        decode_sum(0);
-                        if (gp4) filter_lowpass <= voice_low + 32'(gp4_round(filter_product[0], 6) +
-                                                                  gp4_round(filter_product[1], 13));
-                        else filter_lowpass <= {12'b0, add_scaled(int'(add_scaled(int'(voice_low[19:0]),
-                                                                                    filter_product[0], 6)),
-                                                                  filter_product[1], 13)};
-                    end
-                    default: begin
-                        decode_sum(2);
-                        if (gp4) filter_feedback <= filter_lowpass + 32'(gp4_round(filter_product[2], 6));
-                        else filter_feedback <= {12'b0, add_scaled(int'(filter_lowpass[19:0]), filter_product[2], 6)};
-                        step <= 0;
-                        state <= VOICE_FILTER;
-                    end
-                endcase
-                VOICE_FILTER: case (step)
-                    0: begin
-                        // The decoded sample is complete on this clock.
-                        voice_a[slot][5] <= history_sum;
-                        if (gp4) filter_highpass <= 32'($signed(interpolation_sum)) - filter_feedback;
-                        else filter_highpass <= {12'b0, add_clip(int'(interpolation_sum),
-                                                                 int'(filter_feedback[19:0]) ^ 'hfffff, 1'b1)};
-                    end
-                    1: begin
-                        if (gp4) begin
-                            filter_product[0] <= int'(filter_highpass) * int'($signed(voice_filter[15:8]));
-                            filter_product[1] <= int'(filter_highpass) * int'(voice_filter[7:1]);
-                        end else begin
-                            filter_product[0] <= gp_multiply(int'(filter_highpass[19:0]), int'(voice_filter[15:8]));
-                            filter_product[1] <= gp_multiply(int'(filter_highpass[19:0]), int'(voice_filter[7:1]));
-                        end
-                    end
-                    default: begin
-                        // Mk I results have zero high bits, matching its unused filter_high.
-                        {filter_high[slot][0], voice_a[slot][1]} <= filter_band();
-                        {filter_high[slot][1], voice_a[slot][3]} <= filter_lowpass;
-                        filtered <= voice_response[1] ? filter_highpass[19:0] : filter_lowpass[19:0];
-                        step <= 0;
-                        state <= VOICE_MIX;
-                    end
-                endcase
-                VOICE_MIX: case (step)
-                    0: begin
-                        mix_product[0] <= 26'(gp_multiply(int'(filtered), int'(lane[0].gain[15:8])));
-                        mix_product[1] <= 26'(gp_multiply(int'(filtered), int'(lane[0].gain[7:1])));
-                    end
-                    1: mix_gain <= voice_gain(int'(mix_product[0]), int'(mix_product[1]));
-                    2: begin
-                        mix_product[0] <= 26'(gp_multiply(int'(mix_gain), int'(lane[1].gain[15:8])));
-                        mix_product[1] <= 26'(gp_multiply(int'(mix_gain), int'(lane[1].gain[7:1])));
-                    end
-                    3: mix_sample <= voice_gain(int'(mix_product[0]), int'(mix_product[1]));
-                    4: mix_multiply();
-                    default: begin
-                        mix_commit();
-                        step <= 0;
-                        if (last_slot) begin
-                            if (running) voice_b[31][7][5] <= 1'b1;
-                            running <= 1'b1;
-                            state <= IDLE;
-                        end else begin slot <= slot + 1'b1; state <= VOICE_ADDRESS; end
-                    end
-                endcase
-                default: state <= CLEAR_DELAY;
             endcase
         end
+    end
+endmodule
+
+// A true dual-port state RAM. Read data arrives one clock after the address.
+// Port 1 keeps its read data while it is not enabled.
+module sc55_gp_ram #(
+    parameter int WIDTH = 16,
+    parameter int ADDRESS_BITS = 9
+) (
+    input  wire  clk,
+    input  wire  enable_1, write_1, write_2,
+    input  wire  [ADDRESS_BITS-1:0] address_1, address_2,
+    input  wire  [WIDTH-1:0] wdata_1, wdata_2,
+    output logic [WIDTH-1:0] rdata_1, rdata_2
+);
+    (* ram_style = "block" *) logic [WIDTH-1:0] memory [0:2**ADDRESS_BITS-1];
+    always @(posedge clk) if (enable_1) begin
+        if (write_1) memory[address_1] <= wdata_1;
+        else rdata_1 <= memory[address_1];
+    end
+    always @(posedge clk) begin
+        if (write_2) memory[address_2] <= wdata_2;
+        else rdata_2 <= memory[address_2];
     end
 endmodule

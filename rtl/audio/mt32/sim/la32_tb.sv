@@ -1,4 +1,4 @@
-// Replay wrapper: la32_sound plus read-only views of internal state that the
+// Replay wrapper: la32_sound with its memories plus read-only views of internal state that the
 // reference trace also records.
 module la32_tb (
     input  wire        clk, reset, pcm_1mib, gen1,
@@ -30,11 +30,27 @@ module la32_tb (
     output wire [14:0] dbg_w186, dbg_w187, dbg_w188,
     output wire        dbg_wave
 );
+    wire [14:2] image_address;
+    wire [31:0] image_rdata;
+    wire [13:0] delay_address_a, delay_address_b;
+    wire delay_write_a, delay_write_b;
+    wire [15:0] delay_wdata_a, delay_wdata_b, delay_rdata_a, delay_rdata_b;
+    synth_image_ram image_ram (
+        .clk, .load(rom_load), .load_address(rom_load_address), .load_data(rom_load_data),
+        .address(image_address), .rdata(image_rdata)
+    );
+    synth_delay_ram delay_ram (
+        .clk, .address_a(reset ? rom_load_address[13:0] : delay_address_a), .address_b(delay_address_b),
+        .write_a(reset || delay_write_a),
+        .write_b(delay_write_b), .wdata_a(reset ? 16'h0000 : delay_wdata_a), .wdata_b(delay_wdata_b),
+        .rdata_a(delay_rdata_a), .rdata_b(delay_rdata_b)
+    );
     la32_sound dut (
         .clk, .reset, .pcm_1mib, .gen1, .step_valid, .step_ready, .partial,
         .bus_valid, .bus_write, .bus_address, .bus_wdata, .bus_ready, .bus_rdata,
         .irq, .sh3, .pwm, .pcm_valid, .pcm_address, .pcm_ready, .pcm_data,
-        .rom_load, .rom_load_address, .rom_load_data,
+        .image_address, .image_rdata, .delay_address_a, .delay_address_b,
+        .delay_write_a, .delay_write_b, .delay_wdata_a, .delay_wdata_b, .delay_rdata_a, .delay_rdata_b,
         .sample_valid, .sample_left, .sample_right
     );
     assign dbg_irq_status = dut.core.irq_status;

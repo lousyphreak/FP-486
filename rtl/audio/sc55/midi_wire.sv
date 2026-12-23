@@ -13,25 +13,28 @@ module sc55_midi_wire #(
 );
     localparam int PTR_BITS = FIFO_DEPTH > 1 ? $clog2(FIFO_DEPTH) : 1;
     localparam int COUNT_BITS = $clog2(FIFO_DEPTH + 1);
-    localparam int PHASE_BITS = $clog2(TICK_HZ);
     localparam int FRAME_RATE = 31_250 / 10;
 
     logic [7:0] fifo [0:FIFO_DEPTH-1];
     logic [PTR_BITS-1:0] head, tail;
     logic [COUNT_BITS-1:0] count;
-    logic [PHASE_BITS-1:0] phase;
-    wire [PHASE_BITS:0] next_phase = {1'b0, phase} + (PHASE_BITS+1)'(FRAME_RATE);
+    wire frame_end;
     assign midi_ready = !reset && count != COUNT_BITS'(FIFO_DEPTH);
-    assign frame_valid = !reset && phi && count != 0 && next_phase >= (PHASE_BITS+1)'(TICK_HZ);
+    assign frame_valid = !reset && phi && count != 0 && frame_end;
     assign frame_data = fifo[head];
     wire enqueue = midi_valid && midi_ready;
     wire dequeue = frame_valid;
+    // A byte that finds the wire idle takes a whole frame time.
+    synth_rate #(.CLOCK_HZ(TICK_HZ), .RATE_0(FRAME_RATE)) frame_rate (
+        .clk, .reset(reset || (dequeue && count == 1 && !enqueue)), .enable(phi && count != 0), .select(1'b0),
+        .tick(frame_end)
+    );
 
     always_ff @(posedge clk) begin
         if (enqueue)
             fifo[tail] <= midi_data;
         if (reset) begin
-            {head, tail, count, phase} <= '0;
+            {head, tail, count} <= '0;
         end else begin
             if (enqueue)
                 tail <= tail == PTR_BITS'(FIFO_DEPTH - 1) ? '0 : tail + 1'b1;
@@ -42,11 +45,6 @@ module sc55_midi_wire #(
                 2'b01: count <= count - 1'b1;
                 default: begin end
             endcase
-
-            if (dequeue && count == 1 && !enqueue)
-                phase <= '0;
-            else if (phi && count != 0)
-                phase <= PHASE_BITS'(dequeue ? next_phase - (PHASE_BITS+1)'(TICK_HZ) : next_phase);
         end
     end
 endmodule

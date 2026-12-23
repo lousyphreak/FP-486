@@ -2,30 +2,37 @@
 // modelled by the MAME i8x9x core that Nuked-MT32 uses.
 //
 // Time counts 12 MHz oscillator periods. The reference advances the CPU in
-// chunks: after every LA32 partial it calls clock(target), which repeatedly
-// takes a chunk of clamp(target - totalcycles, 4, 33) periods and runs whole
-// instructions until the chunk is used up. An instruction that overruns its
-// chunk keeps its effects, but the overrun is discarded, and the next chunk
-// starts at the old chunk end. Peripheral state is brought up to date by
+// chunks: after every LA32 partial it calls clock(target), which runs whole
+// instructions until the periods up to the target are used up. An
+// instruction that overruns its chunk keeps its effects, but the overrun is
+// discarded, and the next chunk starts at the old chunk end. The target
+// advances by 375/32 periods per partial, so a chunk is always 11 or 12
+// periods and ends exactly at the target (the reference's limits of 4 and 33
+// periods never apply). Peripheral state is brought up to date by
 // internal_update() at the start of each chunk, at the event times it
-// predicts, and when the program commits an HSO entry or starts a
-// conversion. This module schedules the same chunks, asks the CPU core for
-// one instruction at a time and recomputes the same events.
+// predicts, and when the program commits an HSO entry or starts a conversion.
 //
-// The update at the start of the next chunk runs as soon as a step ends,
-// while busy is low. Its time is known by then, and the only inputs that
-// can change before the next step, EXTINT edges and received bytes, set
-// request and status bits that the update only ORs into. A step therefore
-// starts its first instruction at once, and a chunk that ends without an
-// event in it ends the step in the clock after its last instruction. An HSO entry
-// that starts a conversion re-enters internal_update() in the reference;
-// such updates step through the CAM slots one at a time, otherwise all slots
-// are evaluated at once.
+// All times are therefore kept relative to the start of the current chunk:
+// the timers as quotient and remainder of 24, the timer prescale, at the
+// chunk start, the end of an A/D conversion and of a serial transmission as
+// periods left, and the current instruction and update times as small
+// offsets. Only an event inside the chunk matters, because the next chunk
+// start updates and predicts again. Within 12 periods each timer ticks at
+// most once, so the only HSO entries that can cause an event are those due at
+// the timer's next tick. The overflow events that the reference adds lie at
+// least 24 periods after the current instruction and never fall in a chunk.
+// The absolute time exists once, in cycles, for the board.
 //
-// Times that the timers see are kept as a quotient and remainder of 24, the
-// timer prescale, so that timer values, event times and comparisons need
-// only additions. The binary count is kept for the board. TIME_BITS = 48
-// keeps the reference's 64-bit times exact for 2^48 periods, 271 days.
+// The HSO CAM is a small RAM that an update scans one active entry a clock,
+// for entries that are due and for the next event. Only when an entry was due
+// does it scan again for the next event, with the state that left. One adder
+// compares the entries with the timers and serves the timer reads. An
+// entry that starts a conversion re-enters internal_update() in the
+// reference; a return stack follows it. The update at the start of the next
+// chunk runs as soon as a step ends, while busy is low. Its time is known by
+// then, and the only inputs that can change before the next step, EXTINT
+// edges and received bytes, set request and status bits that the update only
+// ORs into. A step therefore starts its first instruction at once.
 module mt32_mcs96_io #(
     parameter int TIME_BITS = 48
 ) (
@@ -42,13 +49,13 @@ module mt32_mcs96_io #(
     input  wire        exec_done,
     input  wire [5:0]  exec_states,
     // Special function registers 00h-17h except 08h, which the core keeps.
-    // The core holds sfr_req until sfr_ack, which answers in the same clock
-    // unless the write first runs internal_update().
+    // The core holds sfr_req until sfr_ack, a clock later or after the
+    // internal_update() that a write runs.
     input  wire        sfr_req, sfr_write,
     input  wire [4:0]  sfr_addr,
     input  wire [7:0]  sfr_wdata,
-    output wire        sfr_ack,
-    output wire  [7:0] sfr_rdata,
+    output logic       sfr_ack,
+    output logic [7:0] sfr_rdata,
     output logic [7:0] pending,
     input  wire        irq_ack,
     input  wire [2:0]  irq_level,
@@ -61,295 +68,168 @@ module mt32_mcs96_io #(
     output logic [7:0] tx_data,
     output logic [7:0] pwm
 );
-    localparam int QB = TIME_BITS - 4;
-    // A time as quotient and remainder of 24. Packed with the remainder in the
-    // low bits, the vector compares like the time itself.
-    typedef struct packed {
-        logic [QB-1:0] q;
-        logic [4:0]    r;
-    } qtime_t;
-    // An event as the offset from the tick at which internal_update was
-    // called: whole ticks and the remainder of the event time.
-    typedef struct packed {
-        logic [17:0] ticks;
-        logic [4:0]  r;
-    } offset_t;
-
     localparam logic [7:0] IRQ_TIMER = 8'h01, IRQ_AD = 8'h02, IRQ_HSO = 8'h08,
                            IRQ_SOFT = 8'h20, IRQ_SERIAL = 8'h40, IRQ_EXTINT = 8'h80;
-
-    function automatic qtime_t qadd(input qtime_t t, input logic [7:0] d);
-        logic [3:0] dq;
-        logic [5:0] r;
-        dq = 4'(d / 8'd24);
-        r = 6'(t.r) + 6'(d % 8'd24);
-        if (r >= 6'd24) return '{q: t.q + QB'(dq) + 1'b1, r: 5'(r - 6'd24)};
-        return '{q: t.q + QB'(dq), r: r[4:0]};
-    endfunction
-
-    function automatic logic [16:0] until_match(input logic [15:0] target, now);
-        logic [15:0] d;
-        d = target - now;
-        return d == 0 ? 17'h10000 : {1'b0, d};
-    endfunction
-
-    function automatic offset_t min_offset(input offset_t a, b);
-        return b < a ? b : a;
-    endfunction
+    localparam logic [9:0] AD_PERIODS = 10'd504;        // 168 states
+    localparam logic [13:0] TX_PERIODS = 14'd9600;
 
     typedef enum logic [3:0] {
-        IDLE, PREPARE, CHECK, NEXT, EXECUTE,
-        U_TIMERS, U_TRIGGER, U_SLOT, U_LEVEL_END, U_HOLD, U_CANDIDATES, U_MIN4, U_MIN, U_CHUNK
+        IDLE, RUN, ACCOUNT, NEXT,
+        U_TIMER1, U_TIMER2, U_SLOT, U_LEVEL_END, U_RETURN, U_NEXT_SCAN, U_NEXT_SLOT, U_AD, U_SERIAL
     } state_t;
-    state_t state, update_return;
+    state_t state;
 
-    // Clock bookkeeping: target is the oscillator count that the next clock()
-    // call runs to, total the chunk start, now the current instruction time,
-    // elapsed the distance between them. idle_cycles is what total_cycles()
-    // returns between clock() calls.
-    logic [TIME_BITS-1:0] target, target_next, total_bin, now_bin, idle_cycles, chunk_end_bin;
-    logic [4:0] target_fraction;
-    qtime_t total, now, chunk_end;
-    logic [5:0] chunk;
-    logic [7:0] elapsed;
-    // The next event and whether it falls before the chunk end, which is
-    // what a nonzero bcount means in the reference. event_ahead is its
-    // distance from the tick of the last update in periods, saturated.
-    qtime_t event_time;
-    logic event_in_chunk;
-    logic [7:0] event_ahead;
     // stepping marks a step in progress, step_held a step that arrived while
-    // the update for the next chunk start was still running. prepared says
-    // that update is done: between steps nothing that the reference does at
-    // the start of clock() depends on the extint or serial input, so the
-    // update runs as soon as the previous step ends.
-    logic stepping, step_held, prepared;
-    // internal_update() working registers.
-    qtime_t update_time;
-    logic [15:0] timer1_at, timer2_at;
-    logic timer2_borrow;
-    offset_t candidates [0:11];
-    offset_t partial_min [0:2];
+    // the update for the next chunk start was still running.
+    logic stepping, step_held;
+    assign busy = stepping || step_held || !core_ready;
 
-    // Peripheral registers.
-    logic [7:0] hso_cmd [0:7];
-    logic [15:0] hso_time [0:7];
-    logic [7:0] hso_active, hold_cmd, hso_command;
-    logic [15:0] hold_time;
+    // A time as quotient and remainder of 24, the quotient modulo 2^16.
+    typedef struct packed {
+        logic [15:0] q;
+        logic [4:0]  r;
+    } timer_t;
+    function automatic timer_t advance(input timer_t t, input logic [3:0] periods);
+        logic [5:0] r;
+        r = 6'(t.r) + 6'(periods);
+        return r >= 6'd24 ? '{q: t.q + 1'b1, r: 5'(r - 6'd24)} : '{q: t.q, r: r[4:0]};
+    endfunction
+
+    // The target advances by 11 + 23/32 periods.
+    logic [4:0] fraction;       // of the target, in 1/32 periods
+    logic [3:0] chunk;          // length of the current chunk, 11 or 12
+    wire  [3:0] next_chunk = 4'd11 + 4'(fraction >= 5'd9);
+    timer_t timer1, timer2;     // at the chunk start
+    // Offset of the running instruction or of the update in progress, and of
+    // the next event, or the chunk length when none falls in the chunk.
+    logic [3:0] at, limit;
+    logic [7:0] elapsed;        // periods used in the chunk
+    // cycles is the current instruction time in a step; between steps it is
+    // what total_cycles() returns between clock() calls, the last
+    // instruction's end plus the chunk length. The next step takes elapsed
+    // off again, which gives the new chunk start.
+    logic [8:0] advance_by;
+    // Nearly every instruction fills its chunk: it takes at least 12 periods
+    // and no event is due. Its time and the chunk length are then added
+    // together.
+    logic fills_chunk;
+    wire  [7:0] instruction_periods = 8'(exec_states) * 8'd3;
+
+    // Conversion and transmission end, relative to the chunk start.
+    logic ad_busy, tx_busy;
+    logic [9:0] ad_left;
+    logic [13:0] tx_left;
+
+    // HSO CAM: seven command bits and the time. Entry 8 is the holding
+    // register for a command that arrives with the CAM full.
+    logic [22:0] cam [0:15];
+    logic [7:0] active;
+    logic [3:0] cam_waddr;
+    wire  [3:0] cam_raddr;
+    logic cam_we;
+    wire  [22:0] entry = cam[cam_raddr];
+    wire  [6:0] entry_cmd = entry[22:16];
+    logic [6:0] hso_command;
     logic [7:0] hso_time_low;
-    qtime_t timer2_base, ad_done, serial_timer;
-    logic [15:0] ad_result;
+
     // The A/D channel, IOC1 bits 1-3 (EXTINT routing and the timer overflow
     // interrupt enables). IOC0, SP_CON, HSI_MODE and the baud rate have no
     // effect in the reference and are not stored.
-    logic [2:0] ad_channel, ioc1;
-    logic [7:0] ios0, ios1, sbuf, sp_stat, port2, serial_buf;
+    logic [2:0] ad_channel, ad_result_channel, ioc1;
+    logic [9:0] ad_value;
+    logic [7:0] ios0, ios1, sbuf, sp_stat;
+    logic [1:0] port2;          // bits 5 and 0
     logic extint_q;
-    // An SFR write that calls internal_update() is acknowledged afterwards.
-    logic sfr_pending;
-    wire sfr_updates = sfr_write && ((sfr_addr == 5'h02 && sfr_wdata[3]) ||
-                                     (sfr_addr == 5'h05 && hso_active != 8'hff));
-    assign sfr_ack = sfr_req && state == EXECUTE && (sfr_pending || !sfr_updates);
-
     wire [9:0] knob_value = knob > 10'd1020 ? 10'd1020 : knob;
-    wire [15:0] timer1_now = now.q[15:0];
-    wire [15:0] timer2_now = now.q[15:0] - timer2_base.q[15:0] - 16'(now.r < timer2_base.r);
+    wire [2:0] convert_channel = state == RUN ? sfr_wdata[2:0] : ad_channel;
 
-    assign busy = stepping || step_held || !core_ready;
-    assign cycles = stepping ? now_bin : idle_cycles;
-
-    // internal_update() starts with the timer overflow flags.
-    typedef struct packed {
-        logic [7:0] ios1, pending;
-    } flags_t;
-    function automatic flags_t timer_flags(input logic [15:0] timer1, timer2, input logic [7:0] ios1_in,
-                                           input logic [1:0] enables);
-        flags_t f;
-        f = '{ios1: ios1_in, pending: 8'h00};
-        if (timer1 == 0 && !f.ios1[5]) begin
-            f.ios1[5] = 1'b1;
-            if (enables[0]) f.pending |= IRQ_TIMER;
-        end
-        if (timer2 == 0 && !f.ios1[4]) begin
-            f.ios1[4] = 1'b1;
-            if (enables[1]) f.pending |= IRQ_TIMER;
-        end
-        return f;
-    endfunction
-
-    // trigger_cam() for one CAM slot.
-    typedef struct packed {
-        logic [7:0] ios0, ios1, active, pending;
-        logic timer2_reset, ad_start;
-    } cam_t;
-    function automatic cam_t cam_trigger(input cam_t s_in, input logic [2:0] slot, input logic [5:0] cmd);
-        cam_t s;
-        s = s_in;
-        if (s.active == 8'hff && !s.ios0[7]) s.ios0[6] = 1'b0;
-        s.active[slot] = 1'b0;
-        case (cmd[3:0])
-            4'h0, 4'h1, 4'h2, 4'h3, 4'h4, 4'h5: s.ios0[cmd[2:0]] = cmd[5];
-            4'h6: s.ios0[1:0] = {2{cmd[5]}};
-            4'h7: s.ios0[3:2] = {2{cmd[5]}};
-            4'h8, 4'h9, 4'ha, 4'hb: s.ios1[{1'b0, cmd[1:0]}] = 1'b1;
-            4'he: s.timer2_reset = 1'b1;
-            4'hf: s.ad_start = 1'b1;
-            default: begin end
-        endcase
-        if (cmd[4]) s.pending |= cmd[3] ? IRQ_SOFT : IRQ_HSO;
-        return s;
-    endfunction
-
-    // All slots at once. This equals the reference's slot loop unless a
-    // matching slot starts a conversion, because ad_start() re-enters
-    // internal_update(); U_SLOT then steps through the slots one at a time.
-    flags_t first_flags;
-    cam_t all_slots;
-    logic [7:0] trig;
-    logic reenter;
-    always_comb begin
-        first_flags = timer_flags(timer1_at, timer2_at, ios1, ioc1[2:1]);
-        all_slots = '{ios0: ios0, ios1: first_flags.ios1, active: hso_active, pending: first_flags.pending,
-                      timer2_reset: 1'b0, ad_start: 1'b0};
-        for (int i = 0; i < 8; ++i) begin
-            trig[i] = hso_active[i] && hso_time[i] == (hso_cmd[i][6] ? timer2_at : timer1_at);
-            if (trig[i]) all_slots = cam_trigger(all_slots, 3'(i), hso_cmd[i][5:0]);
-        end
-        reenter = all_slots.ad_start;
-    end
-
-    // The end of internal_update(): A/D completion, serial transmit and the
-    // move of a held command into the first free slot.
-    wire ad_finished = ad_done != 0 && update_time >= ad_done;
-    wire serial_finished = update_time == serial_timer;
-    logic [2:0] free_slot;
-    logic refill;
-    always_comb begin
-        free_slot = 3'd0;
-        refill = 1'b0;
-        for (int i = 7; i >= 0; --i) if (!hso_active[i]) begin
-            free_slot = 3'(i);
-            refill = ios0[7];
-        end
-    end
-
-    // Return stack of the re-entered updates: the slot that started the
-    // conversion and that level's timer 2 value.
+    // Update in progress. chunk_update marks the one at a chunk start and
+    // sfr_update one that an SFR write waits for. An entry can reset timer 2
+    // while the rest of the pass still uses its old value, so the reset is
+    // noted and applied before the search for the next event. fresh_timer2
+    // says that this level started after the reset and sees timer 2 at 0.
+    // triggered says that an entry was due, which invalidates the next event
+    // found so far.
+    logic chunk_update, sfr_update, timer2_reset, fresh_timer2, triggered;
     logic [2:0] slot;
-    logic [15:0] slot_timer2;
+    logic [3:0] scan_from;
     logic [3:0] depth;
-    logic [2:0] stack_slot [0:9];
-    logic [15:0] stack_timer2 [0:9];
-    wire [15:0] timer2_update = 16'(update_time.q - timer2_base.q - QB'(update_time.r < timer2_base.r));
-
-    // Event candidates relative to update_time's tick.
-    offset_t cand [0:11];
+    logic [3:0] stack [0:15];
+    wire [3:0] stack_top = stack[depth - 1'b1];
+    wire [7:0] scan_mask = active & ~8'((9'd1 << scan_from) - 9'd1);
+    logic [2:0] scan_slot, free_slot;
     always_comb begin
-        logic [17:0] since;
-        for (int i = 0; i < 8; ++i) begin
-            if (!hso_active[i]) cand[i] = '1;
-            else if (hso_cmd[i][6])
-                cand[i] = '{ticks: 18'(until_match(hso_time[i], timer2_at)) - 18'(timer2_borrow),
-                            r: timer2_base.r};
-            else cand[i] = '{ticks: 18'(until_match(hso_time[i], timer1_at)), r: 5'd0};
-        end
-        cand[8] = ad_done == 0 ? '1 : '{ticks: ad_done.q[17:0] - update_time.q[17:0], r: ad_done.r};
-        cand[9] = serial_timer == 0 ? '1 :
-                  '{ticks: serial_timer.q[17:0] - update_time.q[17:0], r: serial_timer.r};
-        // The overflow events use total_cycles(), the current instruction time,
-        // with the timer values at the update time.
-        since = now.q[17:0] - update_time.q[17:0];
-        cand[10] = '{ticks: since + 18'h10000 - 18'(timer1_at), r: now.r};
-        cand[11] = '{ticks: since + 18'h10000 - 18'(timer2_at), r: now.r};
-    end
-
-    // Chunk length clamp(target - total_cycles(), 4, 33) for the first chunk
-    // of a step and for a further one.
-    function automatic logic [5:0] chunk_length(input logic [TIME_BITS-1:0] diff);
-        return diff > 33 ? 6'd33 : diff < 4 ? 6'd4 : diff[5:0];
-    endfunction
-    wire [5:0] first_len = chunk_length(target_next - total_bin);
-    wire [5:0] next_len = chunk_length(target - total_bin);
-
-    // The periods that the finished instruction charged.
-    wire [7:0] spent = 8'(exec_states) * 8'd3;
-    wire [7:0] elapsed_next = elapsed + spent;
-
-    // One slot of the stepped slot loop, and internal_update() from its start
-    // when that slot starts a conversion.
-    wire slot_match = hso_active[slot] && hso_time[slot] == (hso_cmd[slot][6] ? slot_timer2 : timer1_at);
-    cam_t slot_cam;
-    flags_t slot_flags;
-    assign slot_cam = cam_trigger('{ios0: ios0, ios1: ios1, active: hso_active, pending: 8'h00,
-                                    timer2_reset: 1'b0, ad_start: 1'b0}, slot, hso_cmd[slot][5:0]);
-    assign slot_flags = timer_flags(timer1_at, timer2_update, slot_cam.ios1, ioc1[2:1]);
-    wire nested = slot_match && slot_cam.ad_start;
-
-    // The interrupt of the caller's slot after a re-entered update, see
-    // U_LEVEL_END.
-    wire [1:0] irq_select = refill && free_slot == stack_slot[depth - 1] ? hold_cmd[4:3] :
-                            hso_cmd[stack_slot[depth - 1]][4:3];
-
-    // The next event among the candidates.
-    offset_t event_offset;
-    assign event_offset = min_offset(min_offset(partial_min[0], partial_min[1]), partial_min[2]);
-
-    // The end of internal_update() in U_TRIGGER without re-entry and in
-    // U_LEVEL_END (finish_update).
-    wire finishing = (state == U_TRIGGER && !reenter) || state == U_LEVEL_END;
-
-    // INT_PENDING and SP_STAT after this clock.
-    logic [7:0] pending_next, sp_stat_next;
-    always_comb begin
-        pending_next = pending;
-        sp_stat_next = sp_stat;
-        if (reset) begin
-            pending_next = '0;
-            sp_stat_next = '0;
-        end else begin
-            case (state)
-                EXECUTE: if (!sfr_pending && sfr_req) begin
-                    if (!sfr_write) begin
-                        if (sfr_addr == 5'h11) sp_stat_next &= 8'h80;
-                    end else if (sfr_addr == 5'h09) pending_next = sfr_wdata;
-                end
-                U_TRIGGER: pending_next |= reenter ? first_flags.pending : all_slots.pending;
-                U_SLOT: if (slot_match) pending_next |= slot_cam.ad_start ? slot_flags.pending : slot_cam.pending;
-                U_LEVEL_END: if (depth != 0 && irq_select[1]) pending_next |= irq_select[0] ? IRQ_SOFT : IRQ_HSO;
-                default: begin end
-            endcase
-            if (finishing && ad_finished) pending_next |= IRQ_AD;
-            if (finishing && serial_finished) begin
-                pending_next |= IRQ_SERIAL;
-                sp_stat_next |= 8'h20;
-            end
-            // Interrupt sources outside the CPU's instruction stream. The
-            // board changes extint and delivers serial bytes between steps.
-            if (extint && !extint_q && !ioc1[0]) pending_next |= IRQ_EXTINT;
-            if (rx_valid) begin
-                sp_stat_next |= 8'h40;
-                pending_next |= IRQ_SERIAL;
-            end
-            if (irq_ack) pending_next[irq_level] = 1'b0;
+        scan_slot = 3'd0;
+        free_slot = 3'd0;
+        for (int i = 7; i >= 0; --i) begin
+            if (scan_mask[i]) scan_slot = 3'(i);
+            if (!active[i]) free_slot = 3'(i);
         end
     end
+    wire last_free = &(active | (8'h01 << free_slot));
+    wire refill = state == U_LEVEL_END && ios0[7] && active != 8'hff;
 
+    // The timer adder. The timer ticks once at offset 24 - r; ticked says
+    // that this has happened at the offset in question. The adder gives
+    // time - timer, or with ticked in place of the time the inverted current
+    // timer value for the SFR reads. An overflow check looks for time 0.
+    wire slot_state = state == U_SLOT || state == U_NEXT_SLOT;
+    wire use_timer2 = state == U_TIMER2 || (slot_state ? entry_cmd[6] : state == RUN && sfr_addr[2]);
+    wire timer2_zero = use_timer2 && fresh_timer2 && (state == U_TIMER2 || state == U_SLOT);
+    wire timer_t timer = use_timer2 ? timer2 : timer1;
+    wire ticked = !timer2_zero && 6'(timer.r) + 6'(at) >= 6'd24;
+    wire [4:0] tick_offset = 5'd24 - timer.r;
+    wire [15:0] adder_time = state == RUN ? {16{ticked}} : slot_state ? entry[15:0] : 16'h0000;
+    wire [15:0] adder_timer = timer2_zero ? 16'h0000 : timer.q;
+    wire [15:0] difference = adder_time + ~adder_timer + 16'(state != RUN);
+    wire none_apart = difference[15:1] == 0;
+    wire due = none_apart && difference[0] == ticked;
+    wire due_next = none_apart && difference[0] && !ticked;
+
+    // Candidates for the next event.
+    logic candidate;
+    logic [3:0] candidate_at;
+    always_comb begin
+        case (state)
+            // Ends that the update itself is about to process do not count.
+            U_TIMER1, U_AD: begin
+                candidate = ad_busy && ad_left[9:4] == 0 && ad_left[3:0] > at;
+                candidate_at = ad_left[3:0];
+            end
+            U_TIMER2, U_SERIAL: begin
+                candidate = tx_busy && tx_left[13:4] == 0 && tx_left[3:0] != at;
+                candidate_at = tx_left[3:0];
+            end
+            default: begin
+                candidate = slot_state && due_next && !tick_offset[4];
+                candidate_at = tick_offset[3:0];
+            end
+        endcase
+    end
+
+    // The end of internal_update()'s slot loop.
+    wire ad_finished = ad_busy && ad_left <= 10'(at);
+    wire tx_finished = tx_busy && tx_left == 14'(at);
+
+    // SFR accesses.
+    wire sfr_access = state == RUN && sfr_req && !sfr_ack;
+    wire sfr_store = sfr_access && sfr_write;
+    wire start_command = sfr_store && sfr_addr == 5'h02 && sfr_wdata[3];
+    wire commit = sfr_store && sfr_addr == 5'h05;
+    wire cam_full = active == 8'hff;
     logic [7:0] sfr_value;
-    assign sfr_rdata = sfr_value;
     always_comb begin
         case (sfr_addr)
-            5'h02: sfr_value = ad_result[7:0];
-            5'h03: sfr_value = ad_result[15:8];
+            5'h02: sfr_value = {ad_value[1:0], 2'b00, ad_busy, ad_result_channel};
+            5'h03: sfr_value = ad_value[9:2];
             5'h06: sfr_value = 8'h00;  // HSI status, no HSI input is connected.
             5'h07: sfr_value = sbuf;
             5'h09: sfr_value = pending;
-            5'h0a: sfr_value = timer1_now[7:0];
-            5'h0b: sfr_value = timer1_now[15:8];
-            5'h0c: sfr_value = timer2_now[7:0];
-            5'h0d: sfr_value = timer2_now[15:8];
+            5'h0a, 5'h0c: sfr_value = ~difference[7:0];
+            5'h0b, 5'h0d: sfr_value = ~difference[15:8];
             5'h0e: sfr_value = {3'b000, la32_sh3, 4'b0000};
             5'h0f: sfr_value = 8'hff;  // The 8098 has no port 1.
-            5'h10: sfr_value = 8'hfd & (port2 | (extint ? 8'h1e : 8'h1a));
+            5'h10: sfr_value = 8'hfd & ({2'b00, port2[1], 4'b0000, port2[0]} | (extint ? 8'h1e : 8'h1a));
             5'h11: sfr_value = sp_stat;
             5'h15: sfr_value = ios0;
             5'h16: sfr_value = ios1;
@@ -357,310 +237,271 @@ module mt32_mcs96_io #(
         endcase
     end
 
+    // trigger_cam() for the entry in U_SLOT. The interrupt of an entry that
+    // starts a conversion follows after the re-entered update, from the
+    // entry's command at that time, which a held command may have replaced.
+    wire trigger = state == U_SLOT && due;
+    wire convert = trigger && entry_cmd[3:0] == 4'hf;
+    wire entry_irq = ((trigger && !convert) || state == U_RETURN) && entry_cmd[4];
+
+    // One write port: a commit goes to the first free entry or the holding
+    // register, and the holding register moves to the first free entry.
+    assign cam_raddr = state == U_LEVEL_END ? 4'd8 : {1'b0, slot};
+    assign cam_we = commit || refill;
+    assign cam_waddr = commit && cam_full ? 4'd8 : {1'b0, free_slot};
+    always_ff @(posedge clk) begin
+        if (cam_we) cam[cam_waddr] <= refill ? entry : {hso_command, sfr_wdata, hso_time_low};
+        // Counts only when convert raises depth.
+        if (state == U_SLOT) stack[depth] <= {fresh_timer2, slot};
+    end
+
+    // INT_PENDING and SP_STAT.
+    always_ff @(posedge clk) begin
+        logic [7:0] pending_next, sp_stat_next;
+        pending_next = pending;
+        sp_stat_next = sp_stat;
+        if (sfr_store && sfr_addr == 5'h09) pending_next = sfr_wdata;
+        if (sfr_access && !sfr_write && sfr_addr == 5'h11) sp_stat_next &= 8'h80;
+        if ((state == U_TIMER1 && due && !ios1[5] && ioc1[1]) || (state == U_TIMER2 && due && !ios1[4] && ioc1[2]))
+            pending_next |= IRQ_TIMER;
+        if (entry_irq) pending_next |= entry_cmd[3] ? IRQ_SOFT : IRQ_HSO;
+        if (state == U_LEVEL_END && ad_finished) pending_next |= IRQ_AD;
+        if (state == U_LEVEL_END && tx_finished) begin
+            pending_next |= IRQ_SERIAL;
+            sp_stat_next |= 8'h20;
+        end
+        // Interrupt sources outside the CPU's instruction stream. The board
+        // changes extint and delivers serial bytes between steps.
+        if (extint && !extint_q && !ioc1[0]) pending_next |= IRQ_EXTINT;
+        if (rx_valid) begin
+            sp_stat_next |= 8'h40;
+            pending_next |= IRQ_SERIAL;
+        end
+        if (irq_ack) pending_next[irq_level] = 1'b0;
+        pending <= reset ? 8'h00 : pending_next;
+        sp_stat <= reset ? 8'h00 : sp_stat_next;
+        if (rx_valid) sbuf <= rx_data;
+        if (reset) sbuf <= '0;
+        extint_q <= extint && !reset;
+    end
+
     always_ff @(posedge clk) begin
         exec_start <= 1'b0;
         tx_valid <= 1'b0;
+        sfr_ack <= 1'b0;
         if (step) step_held <= 1'b1;
 
-        if (reset) begin
-            state <= PREPARE;
-            stepping <= 1'b0;
-            step_held <= 1'b0;
-            prepared <= 1'b0;
-            target <= '0;
-            target_next <= TIME_BITS'(11);
-            chunk_end_bin <= '0;
-            event_ahead <= '0;
-            target_fraction <= '0;
-            total_bin <= '0;
-            now_bin <= '0;
-            idle_cycles <= '0;
-            total <= '0;
-            now <= '0;
-            chunk_end <= '0;
-            chunk <= '0;
-            elapsed <= '0;
-            event_time <= '0;
-            event_in_chunk <= 1'b0;
-            update_time <= '0;
-            for (int i = 0; i < 8; ++i) begin
-                hso_cmd[i] <= '0;
-                hso_time[i] <= '0;
+        case (state)
+            // A step starts the chunk that the prepared update belongs to,
+            // and with it the first instruction, which always precedes the
+            // next event.
+            IDLE: if ((step || step_held) && core_ready) begin
+                step_held <= 1'b0;
+                stepping <= 1'b1;
+                cycles <= cycles + TIME_BITS'($signed(advance_by));
+                elapsed <= '0;
+                exec_start <= 1'b1;
+                state <= RUN;
             end
-            hso_active <= '0;
-            hold_cmd <= '0;
-            hold_time <= '0;
-            hso_command <= '0;
-            hso_time_low <= '0;
-            timer2_base <= '0;
-            ad_done <= '0;
-            serial_timer <= '0;
-            ad_result <= '0;
-            ad_channel <= '0;
-            ios0 <= '0;
-            ios1 <= '0;
-            ioc1 <= 3'b000;
-            sbuf <= '0;
-            port2 <= 8'h01;
-            serial_buf <= '0;
-            pwm <= '0;
-            extint_q <= 1'b0;
-            sfr_pending <= 1'b0;
-            tx_data <= '0;
-        end else begin
-            case (state)
-                // A step starts the chunk that the prepared update belongs
-                // to, and with it the first instruction, which always
-                // precedes the next event.
-                IDLE: if ((step || step_held) && core_ready && prepared) begin
-                    step_held <= 1'b0;
-                    // clock((la32_cycles * 375) >> 8) with la32_cycles
-                    // advancing by 8: 11 + 23/32 periods per partial.
-                    target <= target_next;
-                    target_fraction <= target_fraction + 5'd23;
-                    target_next <= target_next + TIME_BITS'(11) + TIME_BITS'(target_fraction + 5'd23 >= 5'd9);
-                    if (total_bin < target_next) begin
-                        chunk <= first_len;
-                        chunk_end <= qadd(total, 8'(first_len));
-                        chunk_end_bin <= total_bin + TIME_BITS'(first_len);
-                        now_bin <= total_bin;
-                        elapsed <= '0;
-                        event_in_chunk <= event_ahead < 8'(total.r) + 8'(first_len);
-                        prepared <= 1'b0;
-                        stepping <= 1'b1;
-                        exec_start <= 1'b1;
-                        state <= EXECUTE;
-                    end
+            RUN: begin
+                sfr_rdata <= sfr_value;
+                fills_chunk <= limit == chunk && exec_states >= 6'd4;
+                advance_by <= 9'(instruction_periods) + (limit == chunk && exec_states >= 6'd4 ? 9'(chunk) : 9'd0);
+                if (exec_done) begin
+                    elapsed <= elapsed + instruction_periods;
+                    state <= ACCOUNT;
                 end
-                // internal_update() at the start of the next chunk.
-                PREPARE: begin
-                    now <= total;
-                    update_time <= total;
-                    update_return <= IDLE;
-                    prepared <= 1'b1;
-                    state <= U_TIMERS;
+                if (sfr_access) begin
+                    if (start_command || (commit && !cam_full)) begin
+                        sfr_update <= 1'b1;
+                        limit <= chunk;
+                        state <= U_TIMER1;
+                    end else sfr_ack <= 1'b1;
                 end
-                // A further chunk within the same clock() call.
-                CHECK: if (total_bin < target) begin
-                    chunk <= next_len;
-                    chunk_end <= qadd(total, 8'(next_len));
-                    chunk_end_bin <= total_bin + TIME_BITS'(next_len);
-                    now <= total;
-                    now_bin <= total_bin;
-                    elapsed <= '0;
-                    update_time <= total;
-                    update_return <= NEXT;
-                    state <= U_TIMERS;
-                end else begin
-                    stepping <= 1'b0;
-                    state <= PREPARE;
-                end
-                // The execute_run() loop: run an instruction while the current
-                // time is before the next event in the chunk (or the chunk end
-                // when there is none), otherwise process that event.
-                NEXT: if (event_in_chunk ? now < event_time : elapsed < 8'(chunk)) begin
-                    exec_start <= 1'b1;
-                    state <= EXECUTE;
-                end else if (event_in_chunk) begin
-                    update_time <= event_time;
-                    update_return <= NEXT;
-                    state <= U_TIMERS;
-                end else begin
-                    idle_cycles <= now_bin + TIME_BITS'(chunk);
-                    total_bin <= chunk_end_bin;
-                    total <= chunk_end;
-                    state <= CHECK;
-                end
-                EXECUTE: begin
-                    if (sfr_pending) begin
-                        // Return from an internal_update() that an SFR write
-                        // started; sfr_ack answers now.
-                        if (sfr_req) sfr_pending <= 1'b0;
-                    end else if (sfr_req) begin
-                        if (!sfr_write) begin
-                            if (sfr_addr == 5'h16) ios1 <= ios1 & 8'hc0;
-                        end else case (sfr_addr)
-                            5'h02: begin
-                                ad_channel <= sfr_wdata[2:0];
-                                if (sfr_wdata[3]) begin
-                                    ad_result <= {sfr_wdata[2:0] == 3'd7 ? knob_value : 10'd0, 6'(8 | sfr_wdata[2:0])};
-                                    ad_done <= '{q: now.q + QB'(21), r: now.r};
-                                    update_time <= now;
-                                    update_return <= EXECUTE;
-                                    sfr_pending <= 1'b1;
-                                    state <= U_TIMERS;
-                                end
-                            end
-                            5'h04: hso_time_low <= sfr_wdata;
-                            5'h05: begin
-                                // The command goes to the first free slot.
-                                if (hso_active != 8'hff) begin
-                                    hso_active[free_slot] <= 1'b1;
-                                    hso_cmd[free_slot] <= hso_command;
-                                    hso_time[free_slot] <= {sfr_wdata, hso_time_low};
-                                    if ((hso_active | (8'h01 << free_slot)) == 8'hff) ios0[6] <= 1'b1;
-                                    update_time <= now;
-                                    update_return <= EXECUTE;
-                                    sfr_pending <= 1'b1;
-                                    state <= U_TIMERS;
-                                end else begin
-                                    ios0[7:6] <= 2'b11;
-                                    hold_cmd <= hso_command;
-                                    hold_time <= {sfr_wdata, hso_time_low};
-                                end
-                            end
-                            5'h06: hso_command <= sfr_wdata;
-                            5'h07: begin
-                                serial_buf <= sfr_wdata;
-                                serial_timer <= '{q: now.q + QB'(400), r: now.r};
-                            end
-                            5'h10: port2 <= sfr_wdata & 8'h21;
-                            5'h15: if (sfr_wdata[1]) timer2_base <= now;
-                            5'h16: ioc1 <= sfr_wdata[3:1];
-                            5'h17: pwm <= sfr_wdata;
-                            default: begin end
-                        endcase
-                    end
-                    if (exec_done) begin
-                        now <= qadd(now, spent);
-                        now_bin <= now_bin + TIME_BITS'(spent);
-                        elapsed <= elapsed_next;
-                        // Without an event in the chunk, the next instruction
-                        // or the chunk end follows directly.
-                        if (event_in_chunk) state <= NEXT;
-                        else if (elapsed_next < 8'(chunk)) exec_start <= 1'b1;
-                        else begin
-                            idle_cycles <= now_bin + TIME_BITS'(spent) + TIME_BITS'(chunk);
-                            total_bin <= chunk_end_bin;
-                            total <= chunk_end;
-                            if (chunk_end_bin < target) state <= CHECK;
-                            else begin
-                                stepping <= 1'b0;
-                                state <= PREPARE;
-                            end
-                        end
-                    end
-                end
-                // internal_update(update_time). The instruction time now is
-                // what the reference calls total_cycles().
-                U_TIMERS: begin
-                    timer1_at <= update_time.q[15:0];
-                    timer2_at <= 16'(update_time.q - timer2_base.q - QB'(update_time.r < timer2_base.r));
-                    state <= U_TRIGGER;
-                end
-                U_TRIGGER: begin
-                    if (reenter) begin
-                        ios1 <= first_flags.ios1;
-                        slot <= 3'd0;
-                        slot_timer2 <= timer2_at;
-                        depth <= 4'd0;
-                        state <= U_SLOT;
-                    end else begin
-                        ios0 <= all_slots.ios0;
-                        ios1 <= all_slots.ios1;
-                        hso_active <= all_slots.active;
-                        if (all_slots.timer2_reset) timer2_base <= update_time;
-                        finish_update();
-                        state <= U_HOLD;
-                    end
-                end
-                // The slot loop of the reference with its re-entry.
-                U_SLOT: begin
-                    if (slot_match) begin
-                        ios0 <= slot_cam.ios0;
-                        ios1 <= slot_cam.ios1;
-                        hso_active <= slot_cam.active;
-                        if (slot_cam.timer2_reset) timer2_base <= update_time;
-                        if (slot_cam.ad_start) begin
-                            ad_result <= {ad_channel == 3'd7 ? knob_value : 10'd0, 6'(8 | ad_channel)};
-                            ad_done <= '{q: update_time.q + QB'(21), r: update_time.r};
-                            // internal_update() again from its start.
-                            ios1 <= slot_flags.ios1;
-                            stack_slot[depth] <= slot;
-                            stack_timer2[depth] <= slot_timer2;
-                            depth <= depth + 1'b1;
-                            slot <= 3'd0;
-                            slot_timer2 <= timer2_update;
-                        end
-                    end
-                    if (!nested) begin
-                        slot <= slot + 1'b1;
-                        if (slot == 3'd7) state <= U_LEVEL_END;
-                    end
-                end
-                U_LEVEL_END: begin
-                    finish_update();
-                    if (depth != 0) begin
-                        // The re-entered update moves a held command before
-                        // its caller continues with the next slot. The
-                        // caller's trigger_cam() then picks the interrupt
-                        // from the slot's command, which the move may have
-                        // replaced (irq_select).
-                        if (refill) move_hold();
-                        slot <= stack_slot[depth - 1] + 1'b1;
-                        slot_timer2 <= stack_timer2[depth - 1];
-                        depth <= depth - 1'b1;
-                        if (stack_slot[depth - 1] != 3'd7) state <= U_SLOT;
-                    end else state <= U_HOLD;
-                end
-                U_HOLD: begin
-                    if (refill) move_hold();
-                    // Timer 2 again, the trigger may have reset it.
-                    timer2_at <= timer2_update;
-                    timer2_borrow <= update_time.r < timer2_base.r;
-                    state <= U_CANDIDATES;
-                end
-                U_CANDIDATES: begin
-                    candidates <= cand;
-                    state <= U_MIN4;
-                end
-                U_MIN4: begin
-                    for (int g = 0; g < 3; ++g)
-                        partial_min[g] <= min_offset(min_offset(candidates[4 * g], candidates[4 * g + 1]),
-                                                     min_offset(candidates[4 * g + 2], candidates[4 * g + 3]));
-                    state <= U_MIN;
-                end
-                U_MIN: begin
-                    event_time <= '{q: update_time.q + QB'(event_offset.ticks), r: event_offset.r};
-                    event_ahead <= event_offset.ticks >= 18'd3 ? 8'hff :
-                                   8'(event_offset.ticks[1:0]) * 8'd24 + 8'(event_offset.r);
-                    state <= U_CHUNK;
-                end
-                U_CHUNK: begin
-                    event_in_chunk <= event_time < chunk_end;
-                    state <= update_return;
-                end
-                default: state <= IDLE;
-            endcase
+            end
+            ACCOUNT: begin
+                cycles <= cycles + TIME_BITS'($signed(advance_by));
+                advance_by <= 9'(chunk);
+                state <= NEXT;
+                if (fills_chunk) end_chunk();
+            end
+            // The execute_run() loop: run an instruction while the current
+            // time is before the next event in the chunk or the chunk end,
+            // otherwise process that event or end the chunk.
+            NEXT: if (elapsed < 8'(limit)) begin
+                at <= elapsed[3:0];
+                exec_start <= 1'b1;
+                state <= RUN;
+            end else if (limit != chunk) begin
+                at <= limit;
+                limit <= chunk;
+                state <= U_TIMER1;
+            end else begin
+                cycles <= cycles + TIME_BITS'($signed(advance_by));
+                end_chunk();
+            end
 
-            // The board delivers serial bytes between steps; the requests
-            // they raise are in pending_next.
-            extint_q <= extint;
-            if (rx_valid) sbuf <= rx_data;
+            // internal_update() at the offset at. It starts with the timer
+            // overflow flags. The conversion and the transmission are
+            // checked for the next event at the same time.
+            U_TIMER1: begin
+                if (due) ios1[5] <= 1'b1;
+                scan_from <= '0;
+                state <= U_TIMER2;
+            end
+            U_TIMER2: begin
+                if (due) ios1[4] <= 1'b1;
+                scan(U_SLOT, U_LEVEL_END);
+            end
+            // The slot loop: entries that are due, and the next event as long
+            // as none is.
+            U_SLOT: begin
+                scan(U_SLOT, U_LEVEL_END);
+                if (due) begin
+                    triggered <= 1'b1;
+                    if (cam_full && !ios0[7]) ios0[6] <= 1'b0;
+                    active[slot] <= 1'b0;
+                    case (entry_cmd[3:0])
+                        4'h0, 4'h1, 4'h2, 4'h3, 4'h4, 4'h5: ios0[entry_cmd[2:0]] <= entry_cmd[5];
+                        4'h6: ios0[1:0] <= {2{entry_cmd[5]}};
+                        4'h7: ios0[3:2] <= {2{entry_cmd[5]}};
+                        4'h8, 4'h9, 4'ha, 4'hb: ios1[{1'b0, entry_cmd[1:0]}] <= 1'b1;
+                        4'he: timer2_reset <= 1'b1;
+                        4'hf: begin
+                            // internal_update() again from its start.
+                            fresh_timer2 <= timer2_reset;
+                            depth <= depth + 1'b1;
+                            state <= U_TIMER1;
+                        end
+                        default: begin end
+                    endcase
+                end
+            end
+            // A/D completion, serial transmission and the move of a held
+            // command into the first free slot. A re-entered update then
+            // returns to its caller's slot loop.
+            U_LEVEL_END: begin
+                if (ad_finished) ad_busy <= 1'b0;
+                if (tx_finished) begin
+                    tx_busy <= 1'b0;
+                    tx_valid <= 1'b1;
+                end
+                if (refill) begin
+                    active[free_slot] <= 1'b1;
+                    ios0[7] <= 1'b0;
+                    if (last_free) ios0[6] <= 1'b1;
+                end
+                {fresh_timer2, slot} <= stack_top;
+                scan_from <= 4'(stack_top[2:0]) + 1'b1;
+                if (depth != 0) begin
+                    depth <= depth - 1'b1;
+                    state <= U_RETURN;
+                end else begin
+                    fresh_timer2 <= 1'b0;
+                    scan_from <= '0;
+                    triggered <= 1'b0;
+                    if (triggered) begin
+                        limit <= chunk;
+                        state <= U_NEXT_SCAN;
+                    end else end_update();
+                end
+            end
+            U_RETURN: scan(U_SLOT, U_LEVEL_END);
+            // The next event after entries were due: other entries due at the
+            // next tick of their timer, the conversion and the transmission.
+            U_NEXT_SCAN, U_NEXT_SLOT: scan(U_NEXT_SLOT, U_AD);
+            U_AD: state <= U_SERIAL;
+            U_SERIAL: end_update();
+            default: state <= IDLE;
+        endcase
+        if (candidate && candidate_at < limit) limit <= candidate_at;
+
+        // Timer 2 restarts at the current offset.
+        if (sfr_store && sfr_addr == 5'h15 && sfr_wdata[1]) timer2_reset <= 1'b1;
+        if (timer2_reset && ((state == U_LEVEL_END && depth == 0) || state == RUN)) begin
+            timer2_reset <= 1'b0;
+            timer2 <= at == 0 ? '0 : '{q: 16'hffff, r: 5'd24 - 5'(at)};
         end
-        pending <= pending_next;
-        sp_stat <= sp_stat_next;
+
+        // ad_start(), from an AD_COMMAND write or an HSO entry.
+        if (start_command || convert) begin
+            ad_busy <= 1'b1;
+            ad_left <= AD_PERIODS + 10'(at);
+            ad_result_channel <= convert_channel;
+            ad_value <= convert_channel == 3'd7 ? knob_value : 10'd0;
+        end
+
+        if (sfr_store) begin
+            case (sfr_addr)
+                5'h02: ad_channel <= sfr_wdata[2:0];
+                5'h04: hso_time_low <= sfr_wdata;
+                // The command goes to the first free slot.
+                5'h05: if (!cam_full) begin
+                    active[free_slot] <= 1'b1;
+                    if (last_free) ios0[6] <= 1'b1;
+                end else ios0[7:6] <= 2'b11;
+                5'h06: hso_command <= sfr_wdata[6:0];
+                5'h07: begin
+                    tx_data <= sfr_wdata;
+                    tx_busy <= 1'b1;
+                    tx_left <= TX_PERIODS + 14'(at);
+                end
+                5'h10: port2 <= {sfr_wdata[5], sfr_wdata[0]};
+                5'h16: ioc1 <= sfr_wdata[3:1];
+                5'h17: pwm <= sfr_wdata;
+                default: begin end
+            endcase
+        end else if (sfr_access && sfr_addr == 5'h16) ios1[5:0] <= '0;
+
+        if (reset) begin
+            // The first chunk is prepared like any other, from offset 0.
+            state <= U_TIMER1;
+            {stepping, step_held, cycles, elapsed, advance_by, at} <= '0;
+            fraction <= 5'd23;
+            chunk <= 4'd11;
+            limit <= 4'd11;
+            {timer1, timer2, ad_busy} <= '0;
+            // The reference's transmission end is 0 after reset, which the
+            // update at time 0 takes for a transmission that has ended.
+            tx_busy <= 1'b1;
+            {tx_left, tx_data} <= '0;
+            {active, hso_command, hso_time_low} <= '0;
+            {ad_channel, ad_result_channel, ad_value, ioc1, ios0, ios1, pwm} <= '0;
+            port2 <= 2'b01;
+            chunk_update <= 1'b1;
+            {sfr_update, timer2_reset, fresh_timer2, triggered, depth} <= '0;
+        end
     end
 
-    // finish_update(); its interrupt requests and status bits are in
-    // pending_next and sp_stat_next.
-    task automatic finish_update;
-        if (ad_finished) begin
-            ad_done <= '0;
-            ad_result[3] <= 1'b0;
-        end
-        if (serial_finished) begin
-            serial_timer <= '0;
-            tx_valid <= 1'b1;
-            tx_data <= serial_buf;
-        end
+    // Moves the start of the time base to the next chunk and starts the
+    // internal_update() there. elapsed is up to date and still counts from
+    // the old start.
+    task automatic end_chunk();
+        timer1 <= advance(timer1, chunk);
+        timer2 <= advance(timer2, chunk);
+        ad_left <= ad_left - 10'(chunk);
+        tx_left <= tx_left - 14'(chunk);
+        advance_by <= -9'(elapsed);
+        fraction <= fraction + 5'd23;
+        chunk <= next_chunk;
+        limit <= next_chunk;
+        at <= '0;
+        stepping <= 1'b0;
+        chunk_update <= 1'b1;
+        state <= U_TIMER1;
     endtask
 
-    task automatic move_hold;
-        hso_active[free_slot] <= 1'b1;
-        hso_cmd[free_slot] <= hold_cmd;
-        hso_time[free_slot] <= hold_time;
-        ios0[7] <= 1'b0;
-        if ((hso_active | (8'h01 << free_slot)) == 8'hff) ios0[6] <= 1'b1;
+    task automatic end_update();
+        chunk_update <= 1'b0;
+        sfr_update <= 1'b0;
+        sfr_ack <= sfr_update;
+        state <= chunk_update ? IDLE : sfr_update ? RUN : NEXT;
+    endtask
+
+    // Selects the next active entry for the state found, or ends the scan.
+    task automatic scan(input state_t found, input state_t finished);
+        slot <= scan_slot;
+        scan_from <= 4'(scan_slot) + 1'b1;
+        state <= scan_mask != 0 ? found : finished;
     endtask
 endmodule

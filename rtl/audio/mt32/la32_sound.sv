@@ -18,7 +18,9 @@
 // clock.
 //
 // The mix of sample n uses the PWM volume after the CPU's share of partial
-// 31, so it starts when the step of partial 0 of sample n + 1 is accepted.
+// 31, so it starts when the step of partial 0 of sample n + 1 is accepted. Its
+// 121 clocks end long before the steps that replace its inputs: partial 24
+// for the reverb output and partial 31 for the dry channels.
 // sh3 is the LA32 sample phase input of the CPU (la32_sh3 in the reference):
 // low from the step of partial 16, high from the step of partial 0 once a
 // sample has completed.
@@ -27,9 +29,7 @@
 // with the LA32 on the low byte lane and the LA32's A0 on the CPU's A1, so
 // LA32 register n sits at 0x0C00 + 2n and odd addresses do nothing. It feeds
 // the reverb chip the LA32 output without the DAC bit shift (see mt32_mix).
-module la32_sound #(
-    parameter string REVERB_ROM_INIT = ""
-) (
+module la32_sound (
     input  wire        clk, reset,
     input  wire        pcm_1mib, gen1,
     input  wire        step_valid,
@@ -51,10 +51,13 @@ module la32_sound #(
     output wire [19:0] pcm_address,
     input  wire        pcm_ready,
     input  wire [15:0] pcm_data,
-    // Reverb ROM load (bytes).
-    input  wire        rom_load,
-    input  wire [14:0] rom_load_address,
-    input  wire [7:0]  rom_load_data,
+    // Reverb program ROM and delay memory, see mt32_reverb.
+    output wire [14:2] image_address,
+    input  wire [31:0] image_rdata,
+    output wire [13:0] delay_address_a, delay_address_b,
+    output wire        delay_write_a, delay_write_b,
+    output wire [15:0] delay_wdata_a, delay_wdata_b,
+    input  wire [15:0] delay_rdata_a, delay_rdata_b,
     // 32 kHz output.
     output wire        sample_valid,
     output wire signed [15:0] sample_left, sample_right
@@ -92,8 +95,9 @@ module la32_sound #(
         .pcm_valid, .pcm_address, .pcm_ready, .pcm_data, .dry
     );
 
-    mt32_reverb #(.ROM_INIT(REVERB_ROM_INIT)) reverb (
-        .clk, .reset, .rom_load, .rom_load_address, .rom_load_data,
+    mt32_reverb reverb (
+        .clk, .reset, .image_address, .image_rdata, .delay_address_a, .delay_address_b,
+        .delay_write_a, .delay_write_b, .delay_wdata_a, .delay_wdata_b, .delay_rdata_a, .delay_rdata_b,
         .start(step), .input4(gen1 ? dry[2] : expand(dry[2])), .input20(gen1 ? dry[0] : expand(dry[0])),
         .busy(rv_busy),
         .ctrl_write(access && bus_write && rv_select), .ctrl_select(rv_reg), .ctrl_data(bus_wdata),
