@@ -7,6 +7,21 @@
 - **Quad-SPI boot:** `make flash` writes the bitstream and the firmware image (`0xC00000`) to the QMTECH core board's S25FL256L via `openFPGALoader` through the Pico's DirtyJTAG (`JTAG_CABLE`, `JTAG_FREQ`). Quad reads at 50 MHz configure the FPGA in ~0.3 s instead of ~15 s on x1 SPI. Quad reads require the flash's QE bit (factory-set on QMTECH modules; `openFPGALoader` cannot set QE on the S25FL256L).
 - **BIOS-only updates:** `make flash-firmware` rewrites only the firmware area at `0xC00000` and reloads the FPGA—no Vivado rebuild needed.
 
+## Experimental 1080p60 HDMI route
+
+The standalone DDR3 framebuffer experiment targets the Pico carrier pinout in [hdmi_pins_pico.xdc](../constraints/hdmi_pins_pico.xdc). The experiment came before the FP-486 system could switch HDMI modes: the system now starts in 720p60 and [changes to modes up to 1920×1200 at 60 Hz](architecture.md#hdmi-output) at runtime. With the local sibling project available, run `make -C ../hdmi-framebuffer -j24 pico1080` to build its SRAM image. The framebuffer fills itself with eight colour bars and a one-pixel checkerboard after DDR3 calibration.
+
+VIC 16 needs 2200 × 1125 × 60 = 148.5 MHz. A 10-bit DDR serializer needs 742.5 MHz to send 1.485 Gb/s per lane. Vivado 2026.2 routed both clock arrangements on the XC7K325T-1 with the same 742.5 MHz MMCM VCO and no relaxation of the serializer clock period.
+
+| Serializer / pixel clock | Worst setup | Worst hold | Serializer minimum-period slack |
+| --- | ---: | ---: | ---: |
+| BUFG / BUFG | +0.857 ns | +0.084 ns | −0.253 ns |
+| BUFIO / BUFR | +1.695 ns | +0.067 ns | −0.061 ns |
+
+The BUFIO route has one failing timing endpoint. The 1.347 ns period is shorter than the rated 1.408 ns minimum at the BUFIO input. [DS182, tables 36–37](https://www.mouser.com/pdfDocs/ds182_Kintex_7_Data_Sheet.pdf#page=43) gives 625 MHz for BUFG and 710 MHz for BUFIO. A generated bitstream does not establish hardware operation. [Project F](https://github.com/projf/display_controller) reports success with a TMDS141 buffer on Nexys Video. The [FP-486 schematic](../board/hdmi.kicad_sch) uses a [TPD12S016](https://www.ti.com/lit/ds/symlink/tpd12s016.pdf#page=15) for TMDS protection and has no active TMDS redriver.
+
+The standalone result covers scanout at 248.832 MB/s of active RGB565 data. A system build would also need to accommodate the regional pixel clock, widen the raster coordinates to 12 and 11 bits, update VGA and ViRGE scaling, blanking and line-fetch deadlines, and retime the 48 kHz audio divider and OPL resampling in [hdmi_audio.sv](../rtl/audio/hdmi_audio.sv).
+
 ## Simulation and Test Suite
 
 Run all non-ROM Verilator and host tests with:
