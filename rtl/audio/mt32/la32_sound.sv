@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-MT32, Copyright (C) 2024-2026 nukeykt.
+//
 // MT-32 sound section: the LA32, the reverb chip and the output mix, with
 // the CPU-side decode of their registers.
 //

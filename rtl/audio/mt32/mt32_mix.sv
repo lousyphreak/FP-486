@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-MT32, Copyright (C) 2024-2026 nukeykt.
+//
 // MT-32 output mix: the dry LA32 channels plus 17/25 of the reverb output,
 // scaled by the CPU's PWM volume and clamped, with the reference's integer
 // truncation. Sequential: 121 clocks per sample.

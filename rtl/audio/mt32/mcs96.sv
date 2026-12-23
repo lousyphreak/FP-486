@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-3-Clause
+// Derived from the MCS-96 core of MAME, Copyright (C) Olivier Galibert,
+// BSD-3-Clause (COPYING.BSD-3-Clause).
+//
 // Intel 8098 (MCS-96) of the second-generation MT-32, CM-32L and LAPC-I,
 // following the MAME i8x9x core that Nuked-MT32 runs, so that it is cycle
 // equivalent to that reference.

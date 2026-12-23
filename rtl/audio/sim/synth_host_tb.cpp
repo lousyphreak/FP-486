@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // Drives the synth host only through its I/O registers and MIDI input, with
 // the ROM window in a DDR3 model whose reads often take 200 clocks. For each
 // argument group it starts a synth, plays a MIDI fixture and writes PCM and GP
@@ -42,16 +44,20 @@ static uint64_t latency()
     return r < 10 ? 200 : r < 40 ? 25 + rng() % 61 : 25;
 }
 
-static uint64_t rom_checks = 0;
+static uint64_t rom_checks = 0, stall_until = 0;
+static uint32_t stalled = 0;    // a request that was not accepted: 1, WE, line
 // One clock with the DDR3 model. Returns after the rising edge.
 static void tick()
 {
     const bool reply = !replies.empty() && replies.front().ready <= now;
     t.ddr_ack = reply;
     for (int i = 0; i < 4; ++i) t.ddr_rdata[i] = reply ? replies.front().data[i] : 0xdeadbeef;
-    t.ddr_stall = rng() % 100 < 15;
+    t.ddr_stall = rng() % 100 < 15 || now < stall_until;
     t.clk = 0;
     t.eval();
+    const uint32_t request = t.ddr_stb ? 1u << 31 | uint32_t(t.ddr_we) << 30 | t.ddr_addr : 0;
+    CHECK(!stalled || request == stalled, "stalled DDR3 request %08x became %08x", stalled, request);
+    stalled = t.ddr_stall ? request : 0;
     if (t.ddr_stb && !t.ddr_stall) {
         CHECK((t.ddr_addr >> 18) == (BASE_LINE >> 18), "DDR3 line %06x outside the SC-55 window", t.ddr_addr);
         const uint32_t base = (t.ddr_addr & 0x3ffff) << 4;
@@ -65,7 +71,8 @@ static void tick()
         last_ready = r.ready;
         replies.push_back(r);
     }
-    if (t.rom_ready) {
+    // A read in progress when the synth stops completes with nobody waiting.
+    if (t.rom_valid && t.rom_ready) {
         const uint32_t a = t.rom_addr & ~3u;
         const uint32_t want = image[a] | image[a + 1] << 8 | image[a + 2] << 16 | uint32_t(image[a + 3]) << 24;
         CHECK(t.rom_data == want, "ROM %06x returned %08x, expected %08x", t.rom_addr, t.rom_data, want);
@@ -277,6 +284,42 @@ static void check_restart(unsigned model)
         samples += t.pcm_valid;
     }
     CHECK(samples == 64, "no output after restart");
+
+    // Stops at any moment of the start sequence or soon after it, some with a
+    // restart before the synth has stopped, some while the DDR3 stalls a read
+    // of the running synth. Each start first writes out a
+    // partly filled upload line, and nothing else may change the window.
+    std::mt19937 when(1);
+    for (int i = 0; i < 60; ++i) {
+        io(true, CONTROL, model << 1);
+        while (io(false, CONTROL) & (RUNNING | LOADING)) {}
+        const uint32_t a = 0x3ffff8 + 4 * (i & 1), value = when();
+        io(true, ADDRESS, a);
+        io(true, DATA, value);
+        for (int b = 0; b < 4; ++b) image[a + b] = uint8_t(value >> (8 * b));
+        if (a == 0x3ffff8) {    // the model number
+            io(true, ADDRESS, a);
+            io(true, DATA, model, 1);
+            image[a] = uint8_t(model);
+        }
+        io(true, CONTROL, 1 | model << 1);
+        for (uint32_t n = when() % (i % 3 ? 400'000 : 5'000); n; --n) tick();
+        if (i % 4 == 0) {
+            if (i % 8 == 0) {
+                while (!t.running) tick();
+                for (uint64_t start = now; !t.ddr_stb && now - start < 1'000'000;) tick();
+                stall_until = now + 40;
+            }
+            io(true, CONTROL, model << 1);
+            io(true, CONTROL, 1 | model << 1);
+        }
+        CHECK(!(io(false, CONTROL) & (HEADER | FAULTS)), "stop %d: refused or faulted", i);
+    }
+    for (uint64_t start = now; !(io(false, CONTROL) & RUNNING);)
+        if (now - start > 2'000'000) throw std::runtime_error("synth did not start after random stops");
+    for (samples = 0, restart = now; samples < 64 && now - restart < 50'000'000; samples += t.pcm_valid) tick();
+    CHECK(samples == 64, "no output after random stops");
+    CHECK(ddr == image, "DDR3 window differs after random stops");
 }
 
 int main(int argc, char **argv)

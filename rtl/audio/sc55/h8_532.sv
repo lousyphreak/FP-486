@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-SC55, Copyright (C) 2021, 2024 nukeykt.
+//
 // H8/500 CPU in maximum mode, as used by the SC-55's H8/532.
 // Instruction encodings and architectural state follow the Hitachi manual.
 //

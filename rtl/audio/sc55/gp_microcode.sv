@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-SC55, Copyright (C) 2021, 2024 nukeykt.
+//
 // Microprogram of the GP's arithmetic unit (gp.sv).
 //
 // Timing, for a microinstruction in clock i:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-3-Clause
+// Derived from the MCS-96 core of MAME, Copyright (C) Olivier Galibert,
+// BSD-3-Clause (COPYING.BSD-3-Clause).
+//
 // Time base and on-chip peripherals of the 8098 in the MT-32 family, as
 // modelled by the MAME i8x9x core that Nuked-MT32 uses.
 //

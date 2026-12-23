@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-MT32, Copyright (C) 2024-2026 nukeykt.
+//
 // Roland LA32 synthesis chip, after Nuked-MT32's model of John McMaster's
 // die decap. The chip computes 32 partials per 32 kHz sample.
 //

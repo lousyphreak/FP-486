@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // Rate generator for clock enables: over CLOCK_HZ enabled clocks, tick is
 // high on RATE_0 (or with select high RATE_1) of them, evenly spread. The
 // phase counts in units of the rates' greatest common divisor, so it is only

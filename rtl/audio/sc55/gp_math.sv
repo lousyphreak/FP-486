@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-SC55, Copyright (C) 2021, 2024 nukeykt.
+//
 // Fixed-point datapath operations and ROM interpolation coefficients of the
-// TC24SC201AF. Chip behavior follows the Nuked-SC55 decap reference (GPL-2+).
+// TC24SC201AF. Chip behavior follows the Nuked-SC55 decap reference.
 package sc55_gp_math;
     function automatic logic signed [19:0] unpack_delay(input logic [15:0] packed_word);
         return 20'($signed(packed_word[13:0])) <<< {packed_word[15:14], 1'b0};

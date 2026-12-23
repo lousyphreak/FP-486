@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-SC55, Copyright (C) 2021, 2024 nukeykt.
+//
 // Roland TC24SC201AF (GP). Voice and effect state lives in two block RAMs,
 // the register file that the H8 programs, and two units work on it:
 //

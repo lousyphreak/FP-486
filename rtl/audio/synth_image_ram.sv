@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // 32 KiB of on-chip ROM for the running synth: the SC-55's H8 program or the
 // MT-32 reverb chip's program. The host loads it by bytes before it releases
 // the synth's reset; the synth reads 32-bit words, the byte at the lowest

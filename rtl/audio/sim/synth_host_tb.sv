@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // The synth host with taps on its cores for the C++ driver.
 module synth_host_tb (
     input  wire         clk, reset,
@@ -25,16 +27,17 @@ module synth_host_tb (
     output wire         gp_write,
     output wire [5:0]   gp_addr,
     output wire [7:0]   gp_data,
-    output wire         rom_ready,
+    output wire         rom_valid, rom_ready,
     output wire [21:0]  rom_addr,
     output wire [31:0]  rom_data
 );
     synth_host host (.*);
-    assign la32_sample_start = host.la32_synth.sample_start;
-    assign gp_write = host.sc55_synth.gp_write;
-    assign gp_addr = host.sc55_synth.gp_addr;
-    assign gp_data = host.sc55_synth.gp_data;
-    assign rom_ready = host.rom_ready;
-    assign rom_addr = host.rom_addr;
-    assign rom_data = host.rom_data;
+    assign la32_sample_start = host.core.la.synth.sample_start;
+    assign gp_write = host.core.gs.synth.gp_write;
+    assign gp_addr = host.core.gs.synth.gp_addr;
+    assign gp_data = host.core.gs.synth.gp_data;
+    assign rom_valid = host.core.word_valid;
+    assign rom_ready = host.core.word_ready;
+    assign rom_addr = {host.core.word_addr, 2'b00};
+    assign rom_data = host.core.word_data;
 endmodule

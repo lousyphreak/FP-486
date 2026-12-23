@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-MT32, Copyright (C) 2024-2026 nukeykt.
+//
 // LA32 on-die tables from Nuked-MT32 (from John McMaster's die decap).
 // POW holds the exponent table in bits 11:0 and its slope in bits 15:12.
 // LOGSIN holds the log-sine table.

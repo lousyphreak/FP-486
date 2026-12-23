@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Tests of the SC-55 and MT-32 cores and their host (make synth-test).
 
 All tests are independent jobs that share one pool of workers, the longest

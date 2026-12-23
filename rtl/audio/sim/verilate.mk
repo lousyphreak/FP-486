@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
 # How the synth tests build their simulations. clang's models run about 1.6
 # times as fast as gcc's.
 SIM_CXX ?= $(or $(shell command -v clang++),g++)

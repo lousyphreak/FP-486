@@ -1,8 +1,11 @@
-// SC-55 main board. The host selects a model and loads its ROMs in reset:
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-SC55, Copyright (C) 2021, 2024 nukeykt.
+//
+// SC-55 main board. synth_core selects a model and loads its ROMs in reset:
 // the sub-CPU ROM through sub_load, the H8 on-chip ROM directly into the
-// image memory. The SRAM, that image and the GP delay memory are the synth
-// host's shared memories (synth_work_ram, synth_image_ram, synth_delay_ram),
-// which the host clears or loads. Reset clears the memories in here at
+// image memory. The SRAM, that image and the GP delay memory are
+// synth_core's shared memories (synth_work_ram, synth_image_ram, synth_delay_ram),
+// which synth_core clears or loads. Reset clears the memories in here at
 // load_addr, so it must last until load_addr has taken every value.
 // H8_HZ sets the Mk I H8 clock. Mk II and ST use the board's fixed clocks:
 // a 24 MHz crystal (H8 phi 12 MHz, GP 24 MHz) and a 10 MHz sub-CPU crystal.

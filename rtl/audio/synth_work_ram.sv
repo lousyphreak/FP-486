@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // 32 KiB of CPU RAM for the running synth: the SC-55's SRAM or the MT-32's
 // RAM. Read data is valid two clocks after its address (block RAM and output
 // register).

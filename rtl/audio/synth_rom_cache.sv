@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // Serves the active synth's ROM port from two block RAM caches over the 4 MiB
-// window in DDR3. Reads below 0x300000 (SC-55 wave ROMs, MT-32 family PCM)
+// ROM image in external memory. Reads below 0x300000 (SC-55 wave ROMs, MT-32 family PCM)
 // and reads above it (SC-55 programs, MT-32 family control ROM) each use a
-// 16 KiB two-way cache of 16-byte lines, one DDR3 read per line. Each way
+// 16 KiB two-way cache of 16-byte lines, one memory read per line. Each way
 // keeps both caches in 1024 words of 144 bits, the line, its tag and a valid
 // bit, which fills four 1024 x 36 RAMB36 tiles; the top address bit selects
 // the cache. A hit answers two clocks after the request appears. A miss
@@ -18,6 +20,8 @@ module synth_rom_cache (
     // Invalidates every line. busy stays high until all sets are cleared.
     input  wire         clear,
     output wire         busy,
+    // No request in progress and no line outstanding.
+    output wire         idle,
     input  wire         rom_valid,
     // The 32-bit word to read.
     input  wire [21:2]  rom_addr,
@@ -66,6 +70,7 @@ module synth_rom_cache (
     always_ff @(posedge clk) if (busy || rom_ready) recent[write_set] <= !busy && hit[1];
 
     assign busy = state == CLEAR;
+    assign idle = state == IDLE;
     assign rom_ready = state == RESPOND && (hit[0] || hit[1]);
     assign rom_data = hit[1] ? word[1] : word[0];
     assign fill_stb = state == MISS_WAIT && !miss_sent;

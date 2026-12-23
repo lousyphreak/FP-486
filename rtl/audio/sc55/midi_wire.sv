@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // Host queue followed by a 31,250-baud, 8N1 MIDI sender.
 // phi is a TICK_HZ clock enable.
 module sc55_midi_wire #(

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-SC55, Copyright (C) 2021, 2024 nukeykt.
+//
 // The H8/532 timers, interrupt controller, SCI and ADC. Register offsets are
 // relative to FF80. The board supplies the external GP and gate-array IRQs.
 // Mk I clocks the external timer inputs at phi/4. Mk II and ST clock TMCI

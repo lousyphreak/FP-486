@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-MT32, Copyright (C) 2024-2026 nukeykt.
+//
 // Second-generation MT-32 reverb chip, after Nuked-MT32's model of
 // InfoSecDJ's die decap. It runs a 64-step program per 32 kHz sample from a
 // 32 KiB ROM over a 16K x 16 delay RAM. The LA32 drives two steps per

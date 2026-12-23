@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-3-Clause
+// Derived from the MCS-96 core of MAME, Copyright (C) Olivier Galibert,
+// BSD-3-Clause (COPYING.BSD-3-Clause).
+//
 // Instruction engine of the 8098 (MCS-96) as modelled by the MAME mcs96 core
 // that Nuked-MT32 runs, including its quirks. Each exec_start runs one
 // do_exec_full() fetch and instruction: the interrupt entry if one is

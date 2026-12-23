@@ -29,7 +29,7 @@ RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_
 	io/i8042.sv io/ps2_host.sv io/uart16550.sv io/uart16550_line.sv \
 	io/sb_mixer.sv io/sbpro_fm.sv io/sb_dsp.sv io/mpu401.sv io/midi_port.sv io/fdc.sv io/rtl8029.sv \
 	audio/pc_speaker_audio.sv audio/hdmi_audio.sv \
-	audio/synth_host.sv audio/synth_rom_cache.sv audio/synth_rate.sv audio/synth_work_ram.sv audio/synth_image_ram.sv \
+	audio/synth_host.sv audio/synth_core.sv audio/synth_rom_cache.sv audio/synth_rate.sv audio/synth_work_ram.sv audio/synth_image_ram.sv \
 	audio/synth_delay_ram.sv audio/synth_resampler.sv audio/sb_resampler.sv audio/audio_mixer.sv \
 	storage/sd_link.sv storage/sd_host.sv storage/sd_disk.sv storage/ide_disk.sv storage/ide_busmaster.sv \
 	storage/cdrom_drive.sv storage/cd_audio.sv debug/ram_counters.sv debug/vga_capture.sv video/vga_pacer.sv)
@@ -704,13 +704,22 @@ LA32_ROMS ?= mt32 firmware/roland/mt32/ctrl_mt32_2_04.rom firmware/roland/mt32/p
 	firmware/roland/cm32l/chip-dumps/r15179917.ic19.bin \
 	mt32old firmware/roland/mt32/ctrl_mt32_1_07.rom firmware/roland/mt32/pcm_mt32.rom \
 	firmware/roland/mt32/chip-dumps/r15179857.ic13.bin
-SYNTH_HOST_TB_RTL := rtl/board/memory_map_pkg.sv $(SC55_RTL) $(MT32_RTL) rtl/audio/synth_rom_cache.sv \
-	rtl/audio/synth_rate.sv rtl/audio/synth_work_ram.sv rtl/audio/synth_image_ram.sv rtl/audio/synth_delay_ram.sv \
-	rtl/audio/synth_host.sv rtl/audio/sim/synth_host_tb.sv
+# synth_core and all it needs (docs/synth-core.md).
+SYNTH_CORE_RTL := $(SC55_RTL) $(MT32_RTL) $(addprefix rtl/audio/,synth_rom_cache.sv synth_rate.sv synth_work_ram.sv \
+	synth_image_ram.sv synth_delay_ram.sv synth_core.sv)
+SYNTH_HOST_TB_RTL := rtl/board/memory_map_pkg.sv $(SYNTH_CORE_RTL) rtl/audio/synth_host.sv rtl/audio/sim/synth_host_tb.sv
 include rtl/audio/sim/verilate.mk
 
-.PHONY: synth-test-core
-synth-test-core:
+# The core must stand on its own, with either synth left out.
+SYNTH_LINT := $(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-PINCONNECTEMPTY -Wno-GENUNNAMED \
+	-Wno-VARHIDDEN -Wno-PROCASSINIT --top-module synth_core
+.PHONY: synth-test-core synth-lint
+synth-lint:
+	$(SYNTH_LINT) $(SYNTH_CORE_RTL)
+	$(SYNTH_LINT) -GMT32=0 $(filter-out $(MT32_RTL),$(SYNTH_CORE_RTL))
+	$(SYNTH_LINT) -GSC55=0 -GCLOCK_HZ=50000000 $(filter-out $(SC55_RTL),$(SYNTH_CORE_RTL))
+
+synth-test-core: synth-lint
 	$(MAKE) -C rtl/audio/sc55 -j$(JOBS) lint tests
 	$(MAKE) -C rtl/audio/mt32 -j$(JOBS) lint tests
 

@@ -122,6 +122,7 @@ UberDDR3/       Pinned DDR3 memory controller submodule
 | [`docs/hardware.md`](docs/hardware.md) | Carrier board, JLCPCB BOM/CPL generation, non-SMT BOM, enclosure, and LEDs |
 | [`docs/schematic.pdf`](docs/schematic.pdf) | Exported 8-page carrier schematic (KiCad 10) |
 | [`board/ERRATA.md`](board/ERRATA.md) | `7628-legend-r2` buck whine root cause, bench measurements, and rework |
+| [`docs/synth-core.md`](docs/synth-core.md) | Using the SC-55 and MT-32 core in other FPGA designs |
 | [`docs/architecture.md`](docs/architecture.md) | Memory map, flash loader, ISA DMA snooping, PCI, video, storage, network, sound & MIDI |
 | [`docs/software.md`](docs/software.md) | `FP486.CFG`, `FP486.EXE`, `FP486W.EXE`, `sdput.py`, Roland `.PAK` packing, 720p S3 drivers |
 | [`docs/pico-link.md`](docs/pico-link.md) | Pico 2 W build/flashing, USB console commands, 50 MHz link protocol, mailbox, acceptance checks |
@@ -139,7 +140,7 @@ FP-486 is licensed under the **GNU General Public License v3.0** ([LICENSE](LICE
 | --- | --- | --- |
 | UberDDR3 | `UberDDR3/` (submodule) | GPL-3.0 |
 | OPL3 FPGA | `rtl/audio/opl3/` | LGPL-3.0-or-later / GPL-3.0 |
-| Roland SC-55 & MT-32 cores | `rtl/audio/sc55/`, `rtl/audio/mt32/` | GPL-2.0-or-later |
+| Roland SC-55 & MT-32 cores, derived from Nuked-SC55 and Nuked-MT32 (nukeykt) and MAME's MCS-96 (Olivier Galibert) | `rtl/audio/sc55/`, `rtl/audio/mt32/`, [`synth_core.sv` and its files](docs/synth-core.md#files), `tools/synth_pack.py` | GPL-2.0-or-later, MCS-96 parts also BSD-3-Clause |
 | ATAPI CD-ROM firmware (86Box port) | `firmware/cdrom/` | GPL-2.0-or-later |
 | SeaBIOS & SeaVGABIOS | `firmware/seabios/` | LGPL-3.0 / GPL-3.0 |
 | [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS/tree/b8f756ad) POST and Setup | `firmware/seabios/src/award.c`, `award_logo.h` | LGPL-3.0 |

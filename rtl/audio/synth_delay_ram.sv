@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
 // 16K x 16 true dual-port delay memory of the running synth: the SC-55 GP's
 // or the MT-32 reverb chip's. Each port reads on every clock, and read data
 // is valid two clocks after its address (block RAM and output register).

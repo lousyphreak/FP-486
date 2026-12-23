@@ -1,15 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-MT32, Copyright (C) 2024-2026 nukeykt.
+//
 // MT-32 family board: the 8098, its 32 KiB RAM, the gate array (ROM
 // banking, LCD interface, buttons), the LA32, the reverb chip and the output
 // mix. gen1 selects the first-generation MT-32, whose C8095 runs the same
 // memory map on a 16-bit bus; only the LA32 decode and the output stage
-// differ (see la32_sound and mt32_mix). The 8098 core runs it unchanged. ROMs live in the synth window in DDR3 and reach the board
-// through one read port: PCM ROM at 0x000000 (512 KiB, or 1 MiB with
-// pcm_1mib), control ROM at 0x300000 (128 KiB, or 64 KiB mirrored when
-// rom_128k is low) and the reverb ROM at 0x320000, which the host copies into
-// the image memory while reset is held. The 32 KiB CPU RAM, the reverb ROM
-// image and the reverb delay memory are the synth host's shared memories
-// (synth_work_ram, synth_image_ram, synth_delay_ram), which it clears or loads
-// while reset is held, so that each start matches a fresh reference.
+// differ (see la32_sound and mt32_mix). The 8098 core runs it unchanged.
+// ROMs live in external memory and reach the board through one read port: PCM
+// ROM at 0x000000 (512 KiB, or 1 MiB with pcm_1mib), control ROM at 0x300000
+// (128 KiB, or 64 KiB mirrored when rom_128k is low) and the reverb ROM at
+// 0x320000, which synth_core copies into the image memory while reset is held.
+// The 32 KiB CPU RAM, the reverb ROM image and the reverb delay memory are
+// synth_core's shared memories (synth_work_ram, synth_image_ram,
+// synth_delay_ram), which it clears or loads while reset is held, so that each
+// start matches a fresh reference.
 //
 // Time advances in LA32 partials, 32 per 32 kHz sample, as in the reference.
 // Each partial runs the LA32 and reverb steps, then the CPU's share of 12 MHz
@@ -51,6 +55,10 @@ module mt32 #(
     output wire         halted,
     output logic [15:0] late_partials
 );
+    // 32 voices keep real time from about 40 MHz with memory reads of up to
+    // 200 clocks. This leaves some margin.
+    if (CLOCK_HZ < 50_000_000)
+        $error("mt32: CLOCK_HZ must be at least 50 MHz");
     localparam logic [21:0] CONTROL_BASE = 22'h300000;
     // Board times are compared modulo 2^20 periods, 87 ms.
     localparam int TIME_BITS = 20;

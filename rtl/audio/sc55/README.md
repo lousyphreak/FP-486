@@ -16,7 +16,9 @@ This standalone SystemVerilog device runs the original SC-55 Mk I, Mk II and ST 
 
 The CPU and GP can be instantiated independently. The C++ in `sim/` supplies ROM responses and MIDI bytes to Verilator and captures the HDL outputs. It contains no synth or CPU model.
 
-The hardware references are the Roland [Mk I](https://www.dosdays.co.uk/media/roland/sc-55/ROLAND_SC-55_SERVICE_NOTES.pdf) and [Mk II](https://www.synfo.nl/servicemanuals/Roland/ROLAND_SC-55MKII_SERVICE_NOTES.pdf) service notes, the [Hitachi H8/532 CPU manual](https://www.triangledigital.org.uk/tds2020hm/cpu.pdf), and the [Mitsubishi MELPS 740 instruction manual](https://bitsavers.org/components/mitsubishi/melps/1989_Series_740_Software_Users_Manual.pdf). GP arithmetic and coefficients use the published decap research. See the pinned [Nuked-SC55 source](https://github.com/nukeykt/Nuked-SC55/tree/8b0a13621f9aa3d6bb365f7c7d165bf595d41e10) by nukeykt and [COPYING](COPYING) for GPL-2.0-or-later terms.
+The hardware references are the Roland [Mk I](https://www.dosdays.co.uk/media/roland/sc-55/ROLAND_SC-55_SERVICE_NOTES.pdf) and [Mk II](https://www.synfo.nl/servicemanuals/Roland/ROLAND_SC-55MKII_SERVICE_NOTES.pdf) service notes, the [Hitachi H8/532 CPU manual](https://www.triangledigital.org.uk/tds2020hm/cpu.pdf), and the [Mitsubishi MELPS 740 instruction manual](https://bitsavers.org/components/mitsubishi/melps/1989_Series_740_Software_Users_Manual.pdf). GP arithmetic and coefficients use the published decap research. See the pinned [Nuked-SC55 source](https://github.com/nukeykt/Nuked-SC55/tree/8b0a13621f9aa3d6bb365f7c7d165bf595d41e10) by nukeykt.
+
+This directory derives from [Nuked-SC55](https://github.com/nukeykt/Nuked-SC55) by nukeykt and is GPL-2.0-or-later like it, see [COPYING](COPYING).
 
 ## ROMs and device interface
 
@@ -30,12 +32,12 @@ Supply user-owned ROM dumps through `ROM_DIR`, for example `firmware/roland/sc55
 | `0x300000` | `sc55_rom1.bin`, 32 KiB | `rom1.bin`, 32 KiB | Same as Mk II |
 | `0x308000` | Unused | `rom_sm.bin`, 4 KiB | Same as Mk II |
 | `0x340000` | `sc55_rom2.bin`, 256 KiB | `rom2.bin`, 512 KiB | `rom2_st.bin`, 256 KiB |
-| `0x3ffff0` | `FP486ROM` and the model number, written by `sim/roms.py` for the board's synth host | Same | Same |
+| `0x3ffff0` | `FP486ROM` and the model number, written by `sim/roms.py` for `synth_core.sv` | Same | Same |
 
 To change profiles, stop MIDI input, mute the synth output and drain any accepted ROM request in the host adapter. Assert `reset`, set `model_select` and replace the ROM window. The SC-55 latches the model on each clock edge in reset. Under reset the host loads the 32 KiB H8 on-chip ROM into the image memory it connects to `image_address`, and the 4 KiB Mitsubishi ROM through `sub_load_valid`, `sub_load_addr` and `sub_load_data`, one byte per rising edge. Deassert load-valid before releasing reset. Resume MIDI after the firmware initializes its receiver.
 
 - `rom_addr[21:0]` is a four-byte-aligned logical offset. The host supplies its physical base. Complete a read by asserting `rom_ready` with the lowest-addressed byte at `rom_data[7:0]`. The arbiter gives a new GP read priority and holds the elected requester until completion. The MCU images at `0x300000` and `0x308000` are staging data for the host's load procedure.
-- The work RAM (`ram_*`), the H8 on-chip ROM image (`image_*`) and the GP delay memory (`delay_*`) are outside this module, so the synth host can share them with the MT-32 family. Every one returns read data two clocks after the address. The host loads the ROM image and clears the other two while it holds `reset`. The core clears its own memories at `load_addr` during that time, so `reset` must last until `load_addr` has taken every value. `sim/sc55_tb.sv` connects private memories for simulation and does the same.
+- The work RAM (`ram_*`), the H8 on-chip ROM image (`image_*`) and the GP delay memory (`delay_*`) are outside this module, so [`synth_core.sv`](../../../docs/synth-core.md) can share them with the MT-32 family. Every one returns read data two clocks after the address. The host loads the ROM image and clears the other two while it holds `reset`. The core clears its own memories at `load_addr` during that time, so `reset` must last until `load_addr` has taken every value. `sim/sc55_tb.sv` connects private memories for simulation and does the same.
 - `midi_valid` and `midi_ready` queue `midi_data[7:0]`. Keep valid and data stable until acceptance. `midi_ready` reports FIFO space. Reset clears the FIFO. The sender delivers one completed 8N1 byte every 320 µs, including the first queued byte. Mk I SCI drops bytes with RE clear, retains RDR on overrun and raises ERI (vector 52) before RXI (vector 53). Mk II and ST receive on the Mitsubishi UART2. [Hitachi SCI manual](https://www.triangledigital.org.uk/tds2020hm/sci.pdf)
 - `clk` defaults to 100 MHz and must be at least 72 MHz and at least six times `H8_HZ`. Elaboration fails otherwise. Mk I uses the `H8_HZ` enable (10 MHz by default) and 32 kHz synthesis. Mk II and ST use the board's fixed clocks. The Mk II block diagram shows a 24 MHz crystal (X1) on the H8, giving a 12 MHz φ, with the GP clocked from the H8's EXTAL. A separate 10 MHz crystal (X3) drives the sub-CPU's XIN. [Mk II service notes, pages 10 and 12](https://www.synfo.nl/servicemanuals/Roland/ROLAND_SC-55MKII_SERVICE_NOTES.pdf) The GP4 frame period derives from the 24 MHz clock and register slot count. The stock 28-slot setting gives approximately 33.103 kHz synthesis. Oversampling produces two stereo samples per synthesis period.
 - Mk II and ST clock the H8 8-bit timer's external input from IC23A, a 74HC74 wired as a divide-by-two of φ. The firmware selects that input (TCR `0x0d`), so the timer advances every two φ cycles. Mk I advances every four.
@@ -76,7 +78,7 @@ Every path is single-cycle, so the core needs no timing exceptions. These are it
 | LUTs, M37409 | 2,797 | 614 |
 | Worst setup slack on the core's paths | +0.114 ns | +1.053 ns |
 
-The 32 KiB SRAM, the H8 on-chip ROM and the GP delay memory belong to the synth host, which shares them with the MT-32 family. The core itself keeps the 4 KiB Mitsubishi ROM and the GP state in block RAM. One more dual-port block RAM holds the H8's 1 KiB of on-chip RAM and, in its other half, the Mitsubishi chip's zero page, the shared RAM, the mailboxes and the registers that only read back.
+The 32 KiB SRAM, the H8 on-chip ROM and the GP delay memory belong to `synth_core.sv`, which shares them with the MT-32 family. The core itself keeps the 4 KiB Mitsubishi ROM and the GP state in block RAM. One more dual-port block RAM holds the H8's 1 KiB of on-chip RAM and, in its other half, the Mitsubishi chip's zero page, the shared RAM, the mailboxes and the registers that only read back.
 
 ## Simulation
 

@@ -9,7 +9,7 @@ is a CM-32L with an MPU-401 on an ISA card, and its control ROM is identical
 to CM-32L 1.00. The CM-64's LA part is a CM-32L; the LAPC-N and the CM-500's
 LA part run the CM-32LN control ROM.
 
-| Model | Board | Control ROM | PCM ROM | Reverb ROM | Synth host model |
+| Model | Board | Control ROM | PCM ROM | Reverb ROM | `synth_core` model |
 |---|---|---|---|---|---|
 | MT-32 1.04–1.07 | first generation | 64 KiB | 512 KiB | 32 KiB (R15179857) | 7 |
 | MT-32 2.03–2.07 | second generation | 128 KiB | 512 KiB | 32 KiB (R15179857) | 4 |
@@ -58,7 +58,8 @@ from InfoSecDJ's die decap. It covers the second-generation MT-32 only.
 the LA32 read the full 1 MiB PCM ROM of the CM-32L, whose sound effects play
 from the upper half, starts the LA32's state memory at zero instead of heap
 contents, and adds the first-generation board described above (`gen1`). Nuked-MT32 and this directory are GPL-2.0-or-later, see
-[COPYING](COPYING).
+[COPYING](COPYING). The CPU core derives from MAME's, see
+[COPYING.BSD-3-Clause](COPYING.BSD-3-Clause).
 
 The headless renderer ([sim/reference.cpp](sim/reference.cpp)) plays MIDI
 scenarios from your own ROM images. Earlier checks with it booted every
@@ -83,13 +84,14 @@ does not depend on ROM read latency. A credit counter adds one partial per
 1/1.024 MHz of real time. Between steps the LA32 and the reverb compute the
 next partial ahead and the 8098 prepares its next time chunk, so a step mostly
 commits results: about 1 fabric clock for a synthesized partial, about 7 plus
-the PCM wait for a PCM partial, and about 14 for the CPU's share. Through the
-synth host's caches the board keeps real time at the 100 MHz fabric clock, with
-32 voices of polyphony and 200-clock DDR3 reads. The control ROM and PCM are
-read through the synth host's ROM caches from the DDR3 window (PCM at 0,
+the PCM wait for a PCM partial, and about 14 for the CPU's share. Through
+synth_core's caches the board keeps real time at the 100 MHz fabric clock, with
+32 voices of polyphony and 200-clock DDR3 reads. It still does at 40 MHz;
+`CLOCK_HZ` must be at least 50 MHz. The control ROM and PCM are
+read through its ROM caches from the DDR3 window (PCM at 0,
 control ROM at 300000h). The 32 KiB work RAM, the reverb ROM and the 16K × 16
-delay RAM are in the synth host, which shares them with the SC-55. Before it
-releases reset, the host copies the reverb ROM (320000h) into its image RAM
+delay RAM are in `synth_core.sv`, which shares them with the SC-55. Before it
+releases reset, it copies the reverb ROM (320000h) into its image RAM
 and clears the other two.
 
 ## Tests
@@ -118,4 +120,4 @@ envelopes.
   reverb chip full-scale input and a random program, and `mix` checks the
   output mix with random values.
 
-The synth host and its tests are described in [docs/architecture.md](../../../docs/architecture.md#sound-midi-and-roland-synths) and [docs/verification.md](../../../docs/verification.md).
+The [synth core](../../../docs/synth-core.md) joins this directory with the SC-55. The board's synth host and its tests are described in [docs/architecture.md](../../../docs/architecture.md#sound-midi-and-roland-synths) and [docs/verification.md](../../../docs/verification.md).

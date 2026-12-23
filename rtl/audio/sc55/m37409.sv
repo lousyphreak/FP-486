@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-SC55, Copyright (C) 2021, 2024 nukeykt.
+//
 // Mitsubishi M37409 as connected in the SC-55 Mk II. Port inputs correspond
 // to an idle front panel and a single MIDI source on UART2. The enable input
 // is the CPU clock, f(XIN)/4. Timer X counts f(XIN)/16, every fourth enable.

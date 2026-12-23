@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Pack Roland synth ROMs into the 4 MiB image that FP486 SYNTH uploads.
 
   synth_pack.py sc55 ROM_DIRECTORY OUT

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from Nuked-SC55, Copyright (C) 2021, 2024 nukeykt.
+//
 // Mitsubishi MELPS 740 CPU, using the M37409's page-zero stack and 13-bit bus.
 // The instruction decoder covers the SC-55 secondary firmware's instruction set.
 //
