@@ -11,6 +11,7 @@ enum {
     EDID_ADDRESS = 0x50,
     SEGMENT_ADDRESS = 0x30,
     DDC_HALF_US = 5,
+    DDC_HOLD_US = 1,
 };
 
 void hdmi_init(void)
@@ -39,6 +40,14 @@ static bool clock_high(absolute_time_t deadline)
     return true;
 }
 
+// Hold SDA past the falling clock edge: some sinks (MS2130 grabbers) take an
+// SDA change right at the edge for a START or STOP and never acknowledge.
+static void clock_low(void)
+{
+    gpio_set_dir(DDC_SCL, GPIO_OUT);
+    busy_wait_us_32(DDC_HOLD_US);
+}
+
 static bool start(absolute_time_t deadline)
 {
     gpio_set_dir(DDC_SDA, GPIO_IN);
@@ -47,7 +56,7 @@ static bool start(absolute_time_t deadline)
         return false;
     gpio_set_dir(DDC_SDA, GPIO_OUT);
     busy_wait_us_32(DDC_HALF_US);
-    gpio_set_dir(DDC_SCL, GPIO_OUT);
+    clock_low();
     return true;
 }
 
@@ -58,7 +67,7 @@ static int bit_transfer(bool release_data, absolute_time_t deadline)
     if (!clock_high(deadline))
         return PICO_ERROR_TIMEOUT;
     int bit = gpio_get(DDC_SDA);
-    gpio_set_dir(DDC_SCL, GPIO_OUT);
+    clock_low();
     return bit;
 }
 
@@ -102,7 +111,7 @@ int hdmi_read_edid(uint8_t block, uint8_t data[HDMI_EDID_BLOCK_SIZE])
         ok = read_byte(&data[i], i == HDMI_EDID_BLOCK_SIZE - 1, deadline);
 
     // STOP, releasing both lines even after a missing acknowledgement.
-    gpio_set_dir(DDC_SCL, GPIO_OUT);
+    clock_low();
     gpio_set_dir(DDC_SDA, GPIO_OUT);
     busy_wait_us_32(DDC_HALF_US);
     bool released = clock_high(deadline);
