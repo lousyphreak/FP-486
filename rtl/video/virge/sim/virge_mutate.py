@@ -30,7 +30,8 @@ RUNS = [["blit", "1", "typical"], ["perf", "1", "typical"], ["tri", "1", "typica
 DMA_RUNS = [["dma", "1", "typical"], ["dma", "2", "slow"], ["dma", "3", "fast"], ["dma", "4", "typical"], ["status", "1", "typical"]]
 # With the faster build for the display, see the Makefile.
 DISPLAY_RUNS = [["display", "1", "typical", "480p-short"], ["display", "2", "fast", "1200p-short"],
-                ["pictures", "1", "typical", "720p-short"], ["retrace", "1", "typical"]]
+                ["pictures", "1", "typical", "720p-short"], ["retrace", "1", "typical"], ["retrace", "3", "typical"],
+                ["retrace", "4", "typical"]]
 
 # (name, file, original text, mutated text)
 MUTATIONS = [
@@ -546,6 +547,7 @@ MUTATIONS = [
     ("pixel pan ignored", "virge_display.sv", "next.pan = vga.attr[19][3:0];", "next.pan = '0;"),
     ("CR51 offset bits ignored", "virge_display.sv", "cfg.cr51[5:4] != 0 ? cfg.cr51[5:4]", "1'b0 ? cfg.cr51[5:4]"),
     ("stream buffer select ignored", "virge_display.sv", "buffer_control[0] ? primary_fb1", "1'b0 ? primary_fb1"),
+    ("stream address at the end of the blanking", "virge_display.sv", "if (retrace) stream_origin", "if (1'b1) stream_origin"),
     ("stream stride doubled", "virge_display.sv", "{4'b0, primary_stride[11:0]}", "{3'b0, primary_stride[11:0], 1'b0}"),
     ("DAC mask ignored", "virge_display.sv", "next.dac_mask = vga.dac_mask;", "next.dac_mask = 8'hff;"),
     ("blink ignored", "virge_display.sv", "next.blink = ar10[3];", "next.blink = 1'b0;"),

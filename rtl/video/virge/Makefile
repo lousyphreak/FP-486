@@ -67,7 +67,7 @@ $(BUILD)/queue-tb/%/Vvirge_queue: virge_queue.sv virge_fifo.sv sim/virge_queue_t
 
 display_tests = for t in display pictures; do for m in $1; do echo "$$t 1 typical $$m"; done; done
 test-display: $(DISPLAY_TB)
-	{ $(call display_tests,$(DISPLAY_MODES)); for part in 1 2 3; do echo "retrace $$part typical"; done; \
+	{ $(call display_tests,$(DISPLAY_MODES)); for part in 1 2 3 4; do echo "retrace $$part typical"; done; \
 	  for t in display pictures; do echo "$$t 2 fast 1200p-short"; echo "$$t 3 slow 720p-short"; done; } | \
 	    VIRGE_BIOS_DIR=bios xargs -P $(TB_JOBS) -L 1 $(DISPLAY_TB)
 test-display-full: $(DISPLAY_TB)

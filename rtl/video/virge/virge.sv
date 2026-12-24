@@ -525,6 +525,7 @@ module virge #(
         .clk, .vga(vga_state), .cfg,
         .primary_control(streams[5'h00]), .primary_fb0(streams[5'h10]), .primary_fb1(streams[5'h11]),
         .primary_stride(streams[5'h12]), .buffer_control(streams[5'h13]), .primary_size(streams[5'h1D]),
+        .retrace(vsync_event),
         // Every line write the MIU issues, whichever client made it.
         .font_write(mem_stb && mem_we && !mem_stall), .font_line(mem_addr), .font_sel(mem_sel),
         .font_data(mem_wdata),

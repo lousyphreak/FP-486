@@ -4939,8 +4939,11 @@ void test_replay() {
 // The vertical retrace against HDMI's: in step with the start of HDMI's
 // vertical blanking whatever the mode's own rate, and with emulate_refresh,
 // modes faster than HDMI at their own rate.
-// Part 1 locked to HDMI, part 2 emulated, part 3 without a retrace.
+// Part 1 locked to HDMI, part 2 emulated, part 3 without a retrace, part 4 the
+// primary stream's address.
+void test_flips();
 void test_retrace(int part) {
+    if (part == 4) return test_flips();
     enable_card();
     open_locks();
     tb->start_pixels();
@@ -5003,6 +5006,71 @@ void test_retrace(int part) {
     for (int i = 0; i < int(2 * hdmi); i++) {
         tb->tick();
         CHECK(!tb->top->rootp->virge__DOT__vga_regs__DOT__vsync_event, "a retrace past the end of the frame");
+    }
+}
+
+// The primary stream's buffer (MM81C0, MM81C4, MM81CC bit 0) changes at the
+// vertical retrace that MM8504 reports, as the VGA's start address does. A
+// flip after the retrace, still in the blanking, waits for the next one:
+// otherwise a program with three buffers would draw into the one on the screen.
+void test_flips() {
+    prepare_pictures();
+    enhanced_mode(80, 480, 320, 0xdc);
+    const uint32_t base[3] = {0x080000, 0x200000, 0x340000};
+    for (int b = 0; b < 3; b++)
+        std::fill_n(&tb->ddr.mem[base[b]], 640 * 4 * 32, uint8_t(0x11 * (b + 1)));
+    mem_write(mmio_addr(0x8180), 4, 7u << 24);
+    mem_write(mmio_addr(0x81c0), 4, base[0]);
+    mem_write(mmio_addr(0x81c4), 4, base[2]);
+    mem_write(mmio_addr(0x81c8), 4, 0);              // the same row over and over
+    mem_write(mmio_addr(0x81cc), 4, 0);
+    mem_write(mmio_addr(0x81f4), 4, 639u << 16 | 480);
+    tb->start_pixels();
+    auto until = [&](auto condition, const char *what) {
+        for (uint64_t start = tb->cycle; !condition(); tb->tick())
+            if (tb->cycle - start > 10000000) { CHECK(false, "flips: %s", what); return; }
+    };
+    auto line = [&](int y) { until([&] { return tb->py == y; }, "HDMI does not get there"); };
+    auto retrace = [&] {
+        until([] { return tb->top->rootp->virge__DOT__vga_regs__DOT__vsync_event; }, "no vertical retrace");
+    };
+    // The buffer in the next frame, by the first and last line of the picture.
+    auto expect = [&](int want, const char *what) {
+        line(0);
+        line(VIEW_H - 1);
+        until([] { return tb->px > VIEW_W + 4; }, "the last line does not end");
+        for (int y : {0, VIEW_H / 2, VIEW_H - 1}) {
+            uint32_t got = tb->picture[y * VIEW_W + VIEW_W / 2];
+            CHECK(got == 0x111111u * (want + 1), "%s: line %d shows %06x, not buffer %d", what, y, got, want);
+        }
+    };
+    retrace();
+    expect(0, "first buffer");
+    struct { const char *name; uint32_t reg, old, value; int from, to; } flips[] = {
+        {"MM81C0", 0x81c0, base[0], base[1], 0, 1}, {"MM81CC", 0x81cc, 0, 1, 1, 2}, {"MM81C4", 0x81c4, base[2], base[0], 2, 0}};
+    for (auto &f : flips) {
+        // After the retrace, at several points of the blanking.
+        for (int wait : {0, 5000, 40000}) {
+            retrace();
+            tb->run(wait);
+            CHECK(tb->py >= VIEW_H, "%s: not in the blanking any more", f.name);
+            mem_write(mmio_addr(f.reg), 4, f.value);
+            tb->run(20);
+            expect(f.from, f.name);
+            // Taken back before the retrace, but for the last time.
+            if (wait != 40000) mem_write(mmio_addr(f.reg), 4, f.old);
+            tb->run(20);
+        }
+        expect(f.to, f.name);
+        // Before the retrace.
+        if (f.reg == 0x81c0) {
+            line(VIEW_H - 3);
+            mem_write(mmio_addr(f.reg), 4, base[0]);
+            expect(0, "MM81C0 before the retrace");
+            line(VIEW_H - 3);
+            mem_write(mmio_addr(f.reg), 4, base[1]);
+            expect(1, "MM81C0 before the retrace");
+        }
     }
 }
 

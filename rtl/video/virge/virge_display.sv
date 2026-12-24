@@ -10,6 +10,7 @@ module virge_display (
     input  wire [31:0] primary_stride,     // MM81C8
     input  wire [31:0] buffer_control,     // MM81CC
     input  wire [31:0] primary_size,       // MM81F4
+    input  wire retrace,                   // The CRTC's vertical retrace begins
 
     // All writes to memory, for the fonts
     input  wire font_write,
@@ -79,6 +80,12 @@ module virge_display (
         else format = gr5[5] || !cr17[0] ? CGA : PLANAR;
     end
 
+    // The primary stream's address takes effect at the vertical retrace that MM8504 reports, as the
+    // VGA's start address does. The display takes its settings later, when the blanking ends.
+    logic [21:0] stream_origin;
+    always_ff @(posedge clk)
+        if (retrace) stream_origin <= buffer_control[0] ? primary_fb1[21:0] : primary_fb0[21:0];
+
     settings_t next, settings;
     always_comb begin
         next = '0;
@@ -102,7 +109,7 @@ module virge_display (
         if (streams) begin
             next.width = 12'(primary_size[26:16]) + 12'd1;
             if (primary_size[10:0] < next.height) next.height = primary_size[10:0];
-            next.origin = {1'b0, buffer_control[0] ? primary_fb1[21:0] : primary_fb0[21:0]};
+            next.origin = {1'b0, stream_origin};
             next.pitch = {4'b0, primary_stride[11:0]};
             next.pan = '0;
         end
