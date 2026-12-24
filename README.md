@@ -98,6 +98,8 @@ Run `make help` for a summary of targets and `make clean` to remove `build/`.
 ```text
 board/          KiCad 10 carrier PCB, JLCPCB BOM/CPL generator, ERRATA.md, housing/ CAD & STLs
 constraints/    Vivado pinouts, 486 bus timing, and placement constraints
+demos/
+  decelerator/  DECELERATOR, a DOS demo for the ViRGE/DX core and the MT-32
 docs/           Hardware, architecture, guest software, Pico link, and verification docs
 firmware/
   cdrom/        ATAPI CD-ROM firmware for the embedded PicoRV32 (86Box port)
