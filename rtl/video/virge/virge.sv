@@ -15,6 +15,8 @@
 //     transfer data;
 //   - status registers (MM8504, MM850C, DMA) and PCI configuration in the BIU,
 //     reached at once.
+// The command DMA (virge_cmd_dma) puts S3d writes from a ring in system memory
+// into the S3d FIFO, between the CPU's.
 // Reads bypass the FIFOs. VGA, extended, MMIO-register and memory reads wait
 // until the command FIFO is empty (15.3); S3d register reads are answered at
 // once and give working values while the engine runs.
@@ -34,7 +36,9 @@ module virge #(
     parameter int IDLE_FLUSH = 16,
     parameter int OUTSTANDING = 64,
     // Entries of the S3d FIFO, a power of two from 16.
-    parameter int S3D_FIFO = 4096
+    parameter int S3D_FIFO = 4096,
+    // The 4 MiB of the memory port that are video memory.
+    parameter logic [27:22] VRAM_PAGE = 6'h3e
 ) (
     input  wire clk, reset,
     // Host.
@@ -53,13 +57,20 @@ module virge #(
     output logic rom_read,
     output logic [14:2] rom_addr,
     input  wire [31:0] rom_data,
-    // Video memory: 16-byte lines.
+    // Memory: 16-byte lines. Video memory is page VRAM_PAGE; the command DMA
+    // reads system memory anywhere.
     output wire mem_cyc, mem_stb, mem_we,
+    output wire [27:22] mem_page,
     output virge_pkg::line_t mem_addr,
     output wire [15:0] mem_sel,
     output wire [127:0] mem_wdata,
     input  wire mem_stall, mem_ack,
     input  wire [127:0] mem_rdata,
+    // The command DMA's ring, see virge_cmd_dma.sv. ring_sync holds until
+    // ring_synced.
+    output wire [31:12] ring_base,
+    output wire ring_large, ring_sync,
+    input  wire ring_synced, ring_fault,
     output wire irq,
     output virge_pkg::ext_config_t config_out,
     // The reads of the display, in runs of up to 16 lines. The replies come in order.
@@ -188,8 +199,9 @@ module virge #(
         .pop(cmd_pop), .pop_data(cmd_head), .empty(cmd_empty), .count(cmd_count)
     );
 
-    s3d_write_t s3d_in, s3d_head;
-    logic s3d_push;
+    s3d_write_t s3d_in, s3d_head, dma_out;
+    logic s3d_push, host_s3d_push;
+    wire dma_out_valid, dma_out_ready, dma_busy, dma_done;
     wire s3d_pop, s3d_full, s3d_empty;
     localparam int S3D_CW = $clog2(S3D_FIFO+1);
     wire [S3D_CW-1:0] s3d_count;
@@ -263,12 +275,13 @@ module virge #(
     always_comb begin
         host_ready = 1'b0;
         cmd_push = 1'b0;
-        s3d_push = 1'b0;
+        host_s3d_push = 1'b0;
         status_write = 1'b0;
         cfg_write_direct = 1'b0;
         cmd_in = '{kind: CMD_MEMORY, bank: vram_bank, addr: vram_addr,
                    sel: host_sel, data: host_wdata};
-        s3d_in = '{image: target == T_IMAGE, reg_addr: host_addr[12:2], sel: host_sel, data: host_wdata};
+        s3d_in = host_valid ? '{image: target == T_IMAGE, reg_addr: host_addr[12:2], sel: host_sel, data: host_wdata} :
+                              dma_out;
         if (state == H_IDLE && host_valid && decode_ready) begin
             if (!host_we)
                 host_ready = 1'b1;
@@ -291,7 +304,7 @@ module virge #(
                 end
                 T_IMAGE, T_S3D: begin
                     host_ready = !s3d_full;
-                    s3d_push = !s3d_full;
+                    host_s3d_push = !s3d_full;
                 end
                 T_STATUS: begin
                     host_ready = 1'b1;
@@ -305,6 +318,10 @@ module virge #(
             endcase
         end
     end
+
+    // The command DMA uses the clocks without a host access.
+    assign dma_out_ready = !host_valid && !s3d_full;
+    assign s3d_push = host_s3d_push || (dma_out_valid && dma_out_ready);
 
     // =============================================================== registers
     logic [9:0] io_port;
@@ -430,18 +447,37 @@ module virge #(
 
     // ---------------------------------------------------------------- status
     wire engine_hold;
+    wire [7:2] status_addr = state == H_IDLE ? host_addr[7:2] : rd_offset[7:2];
+    wire dma_register = status_addr[7:4] == 4'h9;          // MM8590-MM859C
+    wire [31:0] biu_rdata, dma_rdata;
+    assign status_rdata = dma_register ? dma_rdata : biu_rdata;
     wire s3d_empty_event = s3d_pop && s3d_count == 1 && !s3d_push;
     wire cmd_empty_event = cmd_pop && cmd_count == 4'd1 && !cmd_push;
     virge_status status_regs (
         .clk, .reset,
-        .write(status_write), .addr(state == H_IDLE ? host_addr[7:2] : rd_offset[7:2]),
-        .sel(host_sel), .wdata(host_wdata), .rdata(status_rdata),
+        .write(status_write), .addr(status_addr),
+        .sel(host_sel), .wdata(host_wdata), .rdata(biu_rdata),
         .vsync_event, .s3d_done_event, .command_empty_event(cmd_empty_event),
-        .s3d_empty_event, .s3d_free, .command_free(4'd8 - cmd_count),
-        .s3d_idle(s3d_drained && !engine_busy), .int_enable(cfg.cr32[4]), .vga_irq, .irq,
+        .s3d_empty_event, .command_dma_event(dma_done), .s3d_free, .command_free(4'd8 - cmd_count),
+        .s3d_idle(s3d_drained && !engine_busy && !dma_busy), .int_enable(cfg.cr32[4]), .vga_irq, .irq,
         .engine_hold, .enhanced(), .linear_enable(linear_enable_850c)
     );
     assign engine_reset = engine_hold || cfg.cr66[1];
+
+    // ========================================================== command DMA
+    wire dma_req_valid, dma_req_ready, dma_rsp_valid;
+    wire [31:4] dma_req_line;
+    wire [4:0] dma_req_count;
+    virge_cmd_dma command_dma (
+        .clk, .reset,
+        .write(status_write && dma_register), .addr(status_addr[3:2]), .sel(host_sel), .wdata(host_wdata),
+        .rdata(dma_rdata), .master_enable(cfg.pci_master),
+        .ring_base, .ring_large, .sync_req(ring_sync), .sync_ack(ring_synced), .sync_fault(ring_fault),
+        .req_valid(dma_req_valid), .req_ready(dma_req_ready), .req_line(dma_req_line), .req_count(dma_req_count),
+        .rsp_valid(dma_rsp_valid), .rsp_data(miu_rsp_data),
+        .out_valid(dma_out_valid), .out(dma_out), .out_ready(dma_out_ready),
+        .busy(dma_busy), .done_event(dma_done)
+    );
 
     // ============================================================== memory
     wire snoop_valid;
@@ -499,13 +535,15 @@ module virge #(
         .double_clock
     );
 
-    virge_miu #(.OUTSTANDING(OUTSTANDING)) miu (
+    virge_miu #(.OUTSTANDING(OUTSTANDING), .VRAM_PAGE(VRAM_PAGE)) miu (
         .clk, .reset,
         .req_valid(miu_req_valid), .req_ready(miu_req_ready), .req(miu_req),
         .timeout(timeouts),
+        .dma_valid(dma_req_valid), .dma_ready(dma_req_ready), .dma_line(dma_req_line[27:4]), .dma_count(dma_req_count),
+        .dma_rsp_valid,
         .rsp_valid(miu_rsp_valid), .rsp_data(miu_rsp_data), .write_done(miu_write_done),
         .snoop_valid, .snoop_client, .snoop_line,
-        .mem_cyc, .mem_stb, .mem_we, .mem_addr, .mem_sel, .mem_wdata, .mem_stall, .mem_ack, .mem_rdata
+        .mem_cyc, .mem_stb, .mem_we, .mem_page, .mem_addr, .mem_sel, .mem_wdata, .mem_stall, .mem_ack, .mem_rdata
     );
 
     // ================================================================ reads

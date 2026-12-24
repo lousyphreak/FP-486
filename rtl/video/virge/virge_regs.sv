@@ -304,6 +304,7 @@ module virge_regs (
     always_comb begin
         config_out.pci_io = pci_command[0];
         config_out.pci_mem = pci_command[1];
+        config_out.pci_master = pci_command[2];
         config_out.rom_enable = rom_enable;
         config_out.rom_base = rom_base;
         config_out.misc = misc;

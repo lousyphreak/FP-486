@@ -107,6 +107,6 @@ module dma_tb (
         .ddr_cyc(), .ddr_stb, .ddr_offer(), .ddr_we, .ddr_id, .ddr_addr, .ddr_sel, .ddr_wdata,
         .ddr_stall, .ddr_ack, .ddr_ack_id, .ddr_rdata,
         .critical(1'b0), .critical_word('0), .first_half('0), .aligned(ddr_rdata),
-        .perf_hit(), .perf_fill(), .perf_read_drain(), .perf_write_drain()
+        .sync(1'b0), .sync_done(), .perf_hit(), .perf_fill(), .perf_read_drain(), .perf_write_drain()
     );
 endmodule

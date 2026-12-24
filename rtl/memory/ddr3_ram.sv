@@ -8,6 +8,9 @@ module ddr3_ram (
     input  wire [31:0]  wdata,
     output wire         stall, ack,
     output wire [31:0]  rdata,
+    // See ram_cache: the writes before sync are in DDR3 at sync_done.
+    input  wire         sync,
+    output wire         sync_done,
     input  wire         video_cyc, video_stb, video_we,
     input  wire [27:4]  video_addr,
     input  wire [15:0]  video_sel,
@@ -58,7 +61,7 @@ module ddr3_ram (
         .cyc, .stb, .we, .lock, .addr_stable, .addr, .sel, .wdata, .stall, .ack, .rdata,
         .ddr_cyc, .ddr_stb, .ddr_offer, .ddr_we, .ddr_id, .ddr_addr, .ddr_sel, .ddr_wdata,
         .ddr_stall, .ddr_ack, .ddr_ack_id, .ddr_rdata, .first_half, .critical, .critical_word, .aligned,
-        .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain
+        .sync, .sync_done, .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain
     );
 
     wire controller_cyc, controller_stb, controller_we, controller_stall, controller_ack;

@@ -30,7 +30,8 @@ Phases 1 to 5 are built and tested:
 | Primary stream of the Streams Processor (needed for 32 bpp, and used by drivers for 16 and 24 bpp) | Built (phase 2) |
 | VGA (sequencer, graphics controller, attribute controller, CRTC, DAC) | Built (phase 2): a copy of the board's `rtl/video/vga_*` core with the S3 registers, banking and display formats |
 | Clock synthesizer (SR10–SR18), RAMDAC sense, DPMS, memory timing (CR68, MM8204) | Registers only: they store and read back what software writes |
-| Bus-master DMA (MM8580–MM85FF) | Not built: the CPU writes commands and data to the shared DDR3 directly. Registers documented below |
+| Command DMA (MM8590–MM859C): S3d commands from a ring in system memory | Built, see [Command DMA](#command-dma) |
+| Video DMA (MM8580–MM8588) | Not built: the CPU writes video memory in the shared DDR3 directly. Registers documented below |
 | Secondary stream (video overlay: YUV/KRGB, scaling, colour and chroma key, blending) | Documented, not built now |
 | Hardware cursor (64×64, MS-Windows and X11 modes, CR45–CR4F, CR55 bit 4) | Built: in the enhanced modes and over the primary stream, its pattern read once a frame |
 | DDC/I²C serial port (MMFF20), local peripheral bus / Scenic Highway (MMFF00–MMFF5C) | Documented, not built now |
@@ -79,13 +80,14 @@ host port (PCI target semantics: config, I/O, memory, expansion ROM)
   └─ BIU: address decode, PCI config space, read bypass, ordering, interrupt status
        ├─ command FIFO 8×64 ── VGA/extended registers, linear-address writes
        └─ S3d FIFO 4096×48 ─── S3d registers, image transfer data
+            └─ command DMA (MM8590–MM859C) ── the same from a ring in system memory
   MIU / memory port controller (MM8200–MM8224)
-       clients: CPU, S3d engine (and later secondary stream)
+       clients: CPU, S3d engine, command DMA (and later secondary stream)
        backend: 128-bit line port to DDR3 (board) or memory model (standalone)
   VGA: registers, DAC and CRTC timing (copied from rtl/video), graphics controller on the CPU path
   display: registers → the board's display core (rtl/video/display), which reads memory through a port of its own
   S3d engine: register file with autoexecute, 2D unit, 3D unit, status and interrupts (MM8504)
-  register-only blocks: clock synthesizer, DPMS, memory timing, DMA, LPB/DDC
+  register-only blocks: clock synthesizer, DPMS, memory timing, video DMA, LPB/DDC
 ```
 
 There is one core clock: 100 MHz, the board's Wishbone clock, standing in for MCLK. Frequencies and analog outputs are out of scope. The PLL registers only feed a nominal dot rate for the CRTC status bits and the retrace interrupt. The display side is a frame scanout of the programmed mode, not a pixel-exact analog raster.
@@ -120,9 +122,38 @@ The board's VGA core (`vga_registers.sv`, `vga_memory.sv`) already runs a lot of
   - The S3d engine raises interrupts for engine done, 3D done, FIFO empty and FIFO overflow. They are enabled and cleared through MM8504.
   - All sources combine onto INTA#.
 
+### Command DMA
+
+The CPU can write its S3d commands into a ring in system memory instead of the S3d FIFO, and carry on while the core reads them (databook 15.6.2 and 23.2, `virge_cmd_dma.sv`). The core reads the ring straight from DDR3, so the only write to the card is the write pointer.
+
+- **Set-up:** set PCI command bit 2 (bus master), write the ring's base and size (4 or 64 KiB, aligned) to MM8590, clear both pointers (MM8594, MM8598), then set MM859C bit 0.
+- **Blocks:** a header, then its data. Header bits 15–0 count the doublewords that follow, bits 29–16 are bits 15–2 of the first register's MMIO offset, and bit 31 marks image data. Consecutive doublewords go to consecutive registers.
+- **Starting:** write the new write pointer to MM8594 with bit 16 (WPU) set. The bit reads 1 until the core has taken the update. While the DMA is off, pointer writes need no WPU. Keep at least one doubleword free: equal pointers mean an empty ring.
+- **Finishing:** the read pointer (MM8598) reaches the write pointer, and MM8504 bit 5 is set (interrupt enable bit 12). Engine idle (MM8504 bit 13) waits for the DMA too. The free-slot field still counts the S3d FIFO alone.
+- **Partial blocks:** a block may continue past a write pointer update. Writing the base or the read pointer drops a partial block.
+- **Mixing:** the CPU's own S3d writes go first when both arrive, in no fixed order with the ring's. Wait for idle before changing from one to the other.
+- **Rings outside of RAM** are not read, as after a PCI master abort.
+
+**Coherency.** A PC's chipset snoops the CPU's cache on each read of a bus master. Here the board brings memory up to date before the core reads. The core raises `ring_sync` for each write pointer update and waits for `ring_synced`. On the FP-486, [`rtl/bus/ring_guard.sv`](../../bus/ring_guard.sv) answers it:
+- the ring is write-through in the 486's L1 from its first sync on;
+- lines that the L1 held before are snooped out, once per ring: up to 0.4 ms for 4 KiB and 6 ms for 64 KiB in simulation;
+- the RAM cache's write buffer is emptied at every sync, which takes about 20 clocks on average.
+
+**What it brings.** `make dmatest` on the board (2026-12-24, 750 register blocks and 150 pictures without a difference). The ring is a longer queue, not a faster one:
+
+| Triangles of 32 registers | CPU free after, direct | 4 KiB ring | 64 KiB ring |
+| --- | --- | --- | --- |
+| 2000 of 3×3 (the CPU is the limit) | 7.8 ms | 10.7 ms | 11.2 ms |
+| 450 of 120×120 (more than the S3d FIFO holds) | 46.2 ms | 41.8 ms | 3.1 ms |
+| 2000 of 120×120 (more than any queue holds) | 269 ms | 265 ms | 200 ms |
+
+The engine takes the same time either way. A store costs the CPU the same to the ring, to other RAM outside the L1 and to the card: 60 ns, two bus clocks, and 97 ns in a copy loop (Am486DX4 at 100 MHz). The ring's times above are longer because of the test's own work for each triangle: checking for room, writing the header and wrapping, about 1.4 µs. The first use of a 64 KiB ring took about 1.5 ms.
+
+86Box differs from the databook in three ways, and the core follows the databook. 86Box clears both pointers on each MM859C write, forgets a block at a write pointer update and ignores the PCI bus master bit.
+
 ### Memory port controller
 
-Clients and their priority follow databook 7.5. The built clients are the CPU and the S3d engine. The primary stream and the cursor's pattern do not go through the MIU: at 1920×1200 the display needs its share of the DDR3 whatever the card does, so it has its own port on the board's arbiter (`ddr_arbiter.sv`). The other slots (refresh, secondary stream, LPB, DMA) stay in the order, unused. The high/low threshold and timeout fields (MM8200–MM8224) are registers that drive the arbiter, with values the DDR3 backend can honour.
+Clients and their priority follow databook 7.5. The built clients are the CPU, the S3d engine and the command DMA, which comes last and gives way after each run of up to 16 lines. The primary stream and the cursor's pattern do not go through the MIU: at 1920×1200 the display needs its share of the DDR3 whatever the card does, so it has its own port on the board's arbiter (`ddr_arbiter.sv`). The other slots (refresh, secondary stream, LPB, video DMA) stay in the order, unused. The high/low threshold and timeout fields (MM8200–MM8224) are registers that drive the arbiter, with values the DDR3 backend can honour.
 
 ### Memory access and pipelining
 
@@ -278,10 +309,9 @@ Steep lines write one line per pixel, so the memory model's stalls show; a line 
 
 These blocks keep their registers decoded so software sees sensible values. A later phase can add each one without changing the rest.
 
-- **Bus-master DMA, MM8580–MM85FF.**
-  - Video DMA moves a system-memory buffer to or from video memory.
-  - Command DMA reads S3d commands from a 4 KiB or 64 KiB circular buffer in system memory (MM8590–MM859C, databook 15.6).
-  - On the board, the CPU writes the shared DDR3 directly, so the enable bits read back as written and the status shows the DMA idle.
+- **Video DMA, MM8580–MM8588.**
+  - It moves a system-memory buffer to or from video memory.
+  - On the board, the CPU writes the shared DDR3 directly, so the enable bits read back as written and nothing moves.
 - **Secondary stream, MM8180–MM81FF.**
   - YUV 4:2:2 and KRGB16/KRGB32/RGB formats.
   - Horizontal DDA scaling, plus vertical interpolation on the DX.
@@ -330,7 +360,8 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | `virge_pkg.sv` | Shared types: line addresses, host spaces, MIU clients and requests, FIFO entries, the configuration bundle, the S3d register file layout |
 | `virge.sv` | Top level: host port, address decode (Table 15-1), command FIFO (8 entries) and S3d FIFO (`S3D_FIFO` entries), the host read paths, the expansion ROM port |
 | `virge_regs.sv` | SR08–SR1F, CR19–CR9F with the unlock keys, the cursor's position latch and colour stacks, PCI configuration, streams, MPC (MM8200–MM8224) and LPB registers |
-| `virge_status.sv` | MM8504 status and interrupt enables, MM850C, the DMA registers, INTA# |
+| `virge_status.sv` | MM8504 status and interrupt enables, MM850C, the video DMA registers, INTA# |
+| `virge_cmd_dma.sv` | Command DMA: registers MM8590–MM859C, the sync with the system, ring reads, block headers |
 | `virge_s3d_regs.sv` | The S3d register file (A000–B57C) and colour pattern RAM, autoexecute launch, the hand-off to the engine |
 | `virge_s3d.sv` | The 3D unit: edge and line walker, span fetch through the Z and destination caches, front end (pixel stepping, Z test, MUX buffering), back end (alpha blending, destination formats), command slots |
 | `virge_s3d_tex.sv` | The texture unit: perspective divider and multipliers, mip level and border, texel addresses, four texture caches with their fill runs, tap extraction, texel decode, filters, Blend4 generation, lighting, source alpha and fog |
@@ -351,6 +382,7 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | `sim/virge_ref_env.c`, `sim/virge_ref.h` | The stub environment 86Box's ViRGE runs in |
 | `sim/virge_reference_patch.py`, `sim/reference.sha256` | Patches and checksums for the pinned 86Box sources |
 | `sim/virge_queue_tb.cpp` | The deep FIFO on its own against a plain queue (`make test-queue`) |
+| `dos/dmatest.c` | DOS program that compares the command DMA with direct register writes on the board and times both (`make dmatest`) |
 | `sim/virge_mutate.py` | Mutation tests |
 | `sim/virge_capture.py`, `sim/virge_capture_patch.py`, `sim/virge_capture.c`, `sim/virge_capture_mbr.asm` | Real-program capture on a patched 86Box: machine and disks, the patch, the bus capture with its snapshot, the game disk's boot sector |
 | `sim/virge_replay_pictures.py` | Side-by-side pictures from a replay |
@@ -475,6 +507,7 @@ make -C rtl/video/virge lint
 | `regs` | Random traffic on SR/CR through ports and the MMIO VGA alias, including the unlock keys, SR09 bit 7, mono/colour port moves and I/O decode off. Also PCI configuration reads and writes, and streams registers against the databook model. A final sweep reads every register. |
 | `mapping` | 150 random window configurations: CR53, CR58–CR5A, BAR0, MM850C, the ROM BAR and PCI memory decode. Each is probed at window edges and inside, across every MMIO region. Linear reads are compared with 86Box, 64 KiB windows with video memory. |
 | `status` | MM8504 events, clears and enables, INTA# with CR32 bit 4, both engine resets (MPC restored, S3d writes dropped), MM850C, the DMA registers, the PCI mirror, and the CRTC's own vertical retrace rate at each colour depth. |
+| `dma` | 40 random command DMA sessions against a driver model: both ring sizes, blocks of registers and image data that wrap and span updates, pauses, restarts, resets, direct writes in between and rings outside of memory. The CPU's ring writes reach the memory model only at a sync, and reads outside of the published part fail. The registers and pictures are compared with those of direct writes. |
 | `s3d` | Dword writes to the 2D blocks compared with 86Box. Byte-enable writes to every block and the pattern RAM against the shared-register model, with an exact launch count. Commands stay NOP. |
 | `blit` | 400 random 2D commands against 86Box: BitBLTs from the screen (including scrolls that overlap in the driver's scan direction, and rows wrapping at X 2048), mono and colour image transfers with every ITA and FDO and colour keys, rectangles, lines (driver-style and arbitrary DDA values) and chained polygons. Random ROPs, colour and mono patterns, 8/16/24 bpp (and reserved formats), clipping, DE and autoexecute. Up to four commands queue behind each other; then all of video memory, PYSTART and the MM8504 done bit are checked, and when MM8504 reads idle no memory request may still be outstanding. Now and then the engine is reset mid-command and must recover. |
 | `memory` | 30,000 random CPU accesses (bytes, words, dwords, runs, read-modify-write) in a hot region and across all 4 MiB, interleaved with register and S3d traffic. Every read is compared with 86Box, then all of video memory. |

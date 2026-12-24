@@ -45,6 +45,8 @@ Both display cores share the optional [DOS game pacer and recorder](game-timing.
 
 The default build instantiates an S3 ViRGE/DX (86C375) PCI 2D/3D accelerator at `00:02.0` ([`rtl/video/virge/README.md`](../rtl/video/virge/README.md)). SeaBIOS maps BAR0 (the 64 MiB LFB + MMIO window) at `E0000000`, routes `INTA#` to IRQ 10 through PIIX3 `PIRQB` (with a `$PIR` table), and runs the S3 option ROM at `C0000`. All VGA ports, `A0000–BFFFF`, and memory accesses outside RAM route to the core, which decodes its own BARs; the ROM BAR stays empty because the video BIOS comes from flash. The 4 MiB of VRAM occupies DDR3 `F800000–FBFFFFF`, scaled to 1280×720 HDMI. IRQ 10 is also a Sound Blaster option (`FP486 SB /I:10`); do not assign both to IRQ 10.
 
+The ViRGE's command DMA reads its ring straight from DDR3, past the CPU's caches. [`rtl/bus/ring_guard.sv`](../rtl/bus/ring_guard.sv) makes the ring write-through in the 486's L1, snoops out lines the L1 held before and empties the RAM cache's write buffer before the ViRGE reads up to a new write pointer.
+
 Programs see vertical retrace synchronized to HDMI in every mode so page-flipping games do not tear. For DOS games paced to VGA's 70 Hz text/320×200 retrace, `FP486 VIDEO /70` (bit 0 of port `528h`) gives faster modes their native retrace rate until `FP486 VIDEO /60` or reset. Modes at least 1280 pixels wide have square pixels on the HDMI frame, and a mode of its size displays 1:1. All others are shown as 4:3.
 
 ### Legacy VGA/VESA (`VIDEO=vga`)

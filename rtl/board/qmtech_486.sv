@@ -88,6 +88,9 @@ module qmtech_486 #(
     wire cpu_addr_in_video = VIRGE ? !cpu_addr_in_memory : vga_address(cpu_addr) || vesa_linear_address(cpu_addr);
 
     wire dma_snoop_req, dma_snoop_grant;
+    // The ViRGE's command ring: write-through in the L1.
+    wire ring_wt_valid, ring_wt_64k;
+    wire [31:12] ring_wt_base;
     wire dma_we;
     // The DMA controllers and the IDE bus master move whole 16-byte lines.
     wire [31:4] dma_mem_addr;
@@ -96,7 +99,7 @@ module qmtech_486 #(
         .sample_bus, .launch_reply, .complete_reply,
         .cpu_ads_n, .cpu_mem, .cpu_dc,
         .cpu_write, .cpu_blast_n, .cpu_lock_n,
-        .cpu_cache_n, .cpu_addr, .cpu_be_n, .cpu_data_in(cpu_data),
+        .cpu_cache_n, .wt_valid(ring_wt_valid), .wt_64k(ring_wt_64k), .wt_base(ring_wt_base), .cpu_addr, .cpu_be_n, .cpu_data_in(cpu_data),
         .force_read_burst(boot_address(cpu_addr)),
         // The 486 caches the BIOS at F0000 only, not through its reset alias.
         .memory_cacheable(cpu_addr_in_memory && !boot_alias(cpu_addr)),
@@ -208,6 +211,7 @@ module qmtech_486 #(
         .ram_ack(ram_slave_ack), .ram_rdata
     );
 
+    wire ring_drain, ring_drained;
     ddr3_ram ram (
         .wb_clk, .cmd_clk, .ddr_clk, .ref_clk, .clock_ready,
         .probe(sample_bus && !cpu_ads_n && cpu_mem && !cpu_write && !cpu_hlda),
@@ -219,7 +223,7 @@ module qmtech_486 #(
         .video_cyc, .video_stb, .video_we, .video_addr, .video_sel, .video_wdata,
         .video_stall, .video_ack, .video_rdata,
         .sc55_cyc, .sc55_stb, .sc55_we, .sc55_addr, .sc55_sel, .sc55_wdata,
-        .sc55_stall, .sc55_ack, .sc55_rdata,
+        .sync(ring_drain), .sync_done(ring_drained), .sc55_stall, .sc55_ack, .sc55_rdata,
         .display_cyc, .display_stb, .display_urgent, .display_addr, .display_stall, .display_ack, .display_rdata,
         .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_reply_we,
         .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,
@@ -515,6 +519,9 @@ module qmtech_486 #(
         .audio_clk, .audio_samples, .rgb, .cx, .cy, .hdmi_p, .hdmi_n, .hdmi_clk_p, .hdmi_clk_n
     );
 
+    wire [31:12] ring_base;
+    wire ring_64k, ring_sync, ring_synced, ring_fault, ring_mem_req, ring_mem_ack;
+    wire [31:4] ring_mem_addr;
     if (VIRGE) begin : virge
         video_virge #(.WB_HZ(WB_HZ), .VRAM_BASE(VESA_VRAM_BASE[27:22]), .S3D_FIFO(VIRGE_FIFO)) device (
             .clk(wb_clk), .clock_ready, .cpu_reset,
@@ -524,6 +531,7 @@ module qmtech_486 #(
             .mem_stall(device_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
             .cfg_req(video_cfg_req), .cfg_we(video_cfg_we), .cfg_reg(video_cfg_reg), .cfg_sel(video_cfg_sel),
             .cfg_wdata(video_cfg_wdata), .cfg_ack(video_cfg_ack), .cfg_rdata(video_cfg_rdata), .irq(video_irq),
+            .ring_base, .ring_64k, .ring_sync, .ring_synced, .ring_fault,
             .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
             .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
             .ddr_ack(video_ack), .ddr_rdata(video_rdata),
@@ -532,6 +540,13 @@ module qmtech_486 #(
             .cx, .cy, .rgb, .underrun(vga_underrun)
         );
         assign vga_frame_visible = 1'b1;
+        ring_guard ring (
+            .clk(wb_clk), .reset(cpu_reset), .base(ring_base), .size_64k(ring_64k),
+            .sync_req(ring_sync), .sync_ack(ring_synced), .sync_fault(ring_fault),
+            .wt_valid(ring_wt_valid), .wt_base(ring_wt_base), .wt_64k(ring_wt_64k),
+            .mem_req(ring_mem_req), .mem_addr(ring_mem_addr), .mem_ack(ring_mem_ack),
+            .drain_req(ring_drain), .drain_done(ring_drained)
+        );
     end else begin : vga
         vga_display #(.WB_HZ(WB_HZ), .COMBINE_WRITES(1'b1)) device (
             .clk(wb_clk), .clock_ready, .cpu_reset,
@@ -549,6 +564,7 @@ module qmtech_486 #(
             .cx, .cy, .rgb, .underrun(vga_underrun), .frame_visible(vga_frame_visible)
         );
         assign {video_cfg_ack, video_cfg_rdata, video_irq} = '0;
+        assign {ring_wt_valid, ring_wt_base, ring_wt_64k, ring_mem_req, ring_mem_addr, ring_drain} = '0;
     end
 
     ram_counters #(.WB_HZ(WB_HZ), .CPU_DIV(3)) memory_counters (
@@ -634,13 +650,27 @@ module qmtech_486 #(
         .sample_right(cd_sample_right), .sample_phase(cd_sample_phase), .sim_tick_en(1'b0), .sim_tick(1'b0),
         .raw_left(), .raw_right(), .ready(), .events(), .playing(), .dry()
     );
+    // The CD-ROM's bus master shares its line port with ring_guard, which
+    // only snoops.
+    wire aux_mem_req, aux_mem_we, aux_mem_ack;
+    wire [31:4] aux_mem_addr;
+    wire [127:0] aux_mem_wdata;
+    wire [15:0] aux_mem_sel;
+    dma_line_mux aux_lines (
+        .clk(wb_clk), .reset(cpu_reset),
+        .a_req(cd_mem_req), .a_we(cd_mem_we), .a_addr(cd_mem_addr), .a_wdata(cd_mem_wdata),
+        .a_sel(cd_mem_sel), .a_ack(cd_mem_ack),
+        .b_req(ring_mem_req), .b_we(1'b1), .b_addr(ring_mem_addr), .b_wdata('0),
+        .b_sel('0), .b_ack(ring_mem_ack),
+        .req(aux_mem_req), .we(aux_mem_we), .addr(aux_mem_addr), .wdata(aux_mem_wdata), .sel(aux_mem_sel), .ack(aux_mem_ack)
+    );
     // The two IDE channels' bus masters share the ISA DMA's line port.
     dma_line_mux ide_lines (
         .clk(wb_clk), .reset(cpu_reset),
         .a_req(ide_mem_req), .a_we(ide_mem_we), .a_addr(ide_mem_addr), .a_wdata(ide_mem_wdata),
         .a_sel(ide_mem_sel), .a_ack(ide_mem_ack),
-        .b_req(cd_mem_req), .b_we(cd_mem_we), .b_addr(cd_mem_addr), .b_wdata(cd_mem_wdata),
-        .b_sel(cd_mem_sel), .b_ack(cd_mem_ack),
+        .b_req(aux_mem_req), .b_we(aux_mem_we), .b_addr(aux_mem_addr), .b_wdata(aux_mem_wdata),
+        .b_sel(aux_mem_sel), .b_ack(aux_mem_ack),
         .req(bm_mem_req), .we(bm_mem_we), .addr(bm_mem_addr), .wdata(bm_mem_wdata), .sel(bm_mem_sel), .ack(bm_mem_ack)
     );
     dma_line_mux dma_lines (

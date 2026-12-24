@@ -20,6 +20,9 @@ module ram_cache #(parameter int LINES = 16384) (
     input  wire [1:0]   first_half,
     input  wire [1:0]   ddr_ack_id,
     input  wire [127:0] ddr_rdata,
+    // sync_done follows sync once DDR3 has all writes acknowledged before it.
+    input  wire         sync,
+    output wire         sync_done,
     output wire         perf_hit, perf_fill, perf_read_drain, perf_write_drain
 );
     localparam int WAYS = 2;
@@ -112,6 +115,7 @@ module ram_cache #(parameter int LINES = 16384) (
         .sel(request_mask), .wdata(request_line),
         .force_drain(lookup && (request_lock || (!request_write && read_dependency))),
         .drain_start(accepted && drain), .drain_done(ddr_ack && ddr_ack_id == WRITE_DRAIN),
+        .drain(sync), .drained(sync_done),
         .ready(), .next_ready(next_store_ready), .pending(buffer_pending), .submitted(),
         .next_dependency, .drain_ready,
         .drain_addr, .drain_sel(drain_mask), .drain_data

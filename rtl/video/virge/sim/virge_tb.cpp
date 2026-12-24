@@ -14,6 +14,9 @@
 // another master's 16-line turns) and a latency from idle up to 400 clocks.
 // Results must not depend on it.
 //
+// The command DMA's ring sits in a model of system memory: the CPU's writes
+// stay in a buffer until the core asks for them (ring_sync), or a while.
+//
 // Deviations from 86Box. The reference is patched to follow the databook
 // for these (see virge_reference_patch.py):
 //   - SR08 is 8 bits; SR09-SR1C need SR08 = xxxx0110b; nothing above SR1F.
@@ -44,7 +47,11 @@
 //     bits 15-14 read 0.
 //   - MM850C keeps bits 4 and 1-0 only; bits 9-6 show the free command slots.
 //   - MM8200-MM8224 read back (86Box returns FFFFFFFFh) and are reset with the
-//     S3d engine; the DMA registers are plain storage.
+//     S3d engine; the video DMA registers are plain storage.
+//   - Command DMA: 86Box clears both pointers on every write to MM859C,
+//     forgets a block that goes on past a write pointer update, sets the
+//     done bits when its S3d queue drains and ignores the PCI bus master
+//     enable. The dma test gives the reference the same writes directly.
 //   - The PCI configuration mirror at MMIO 8000h-80FFh (86Box sends these
 //     accesses to the VGA ports).
 //   - S3d registers are one physical register per mnemonic, shared between
@@ -162,7 +169,7 @@ int failures;
 struct Ddr3 {
     std::vector<uint8_t> mem = std::vector<uint8_t>(VRAM_BYTES, 0);
     struct Req {
-        bool we;
+        bool we, system;
         uint32_t line;
         uint16_t sel;
         uint8_t data[16];
@@ -179,6 +186,28 @@ struct Ddr3 {
         else if (mode == "typical") { lat_min = 20; lat_max = 60; stall = 0.05; turn = 0.01; }
         else if (mode == "slow") { lat_min = 40; lat_max = 400; long_latency = 0.2; stall = 0.2; turn = 0.03; }
         else { std::fprintf(stderr, "unknown latency mode %s\n", mode.c_str()); std::exit(2); }
+    }
+};
+
+// System memory, where the command DMA's ring is. Reads return what is there
+// when the request is accepted.
+constexpr uint32_t VRAM_PAGE = 0x3e;
+struct SystemMemory {
+    uint8_t *mem = (uint8_t *) std::calloc(1, 224u << 20);
+    std::deque<std::pair<uint32_t, uint32_t>> buffered;     // the CPU's writes on their way
+    double leak = 0.02;                                     // chance per clock that one arrives
+    bool syncing = false, fault = false;
+    size_t sync_left = 0;                                   // writes the core waits for
+    uint64_t sync_due = 0, reads = 0, syncs = 0;
+    // The bytes that the core may read: length from first on, inside the ring.
+    uint32_t ring = 0, size = 4096, first = 0, length = 0;
+    bool any = false;                                       // not checked: a ring is being replaced
+
+    void write(uint32_t addr, uint32_t v) { buffered.push_back({addr, v}); }
+    void arrive() {
+        std::memcpy(mem + buffered.front().first, &buffered.front().second, 4);
+        buffered.pop_front();
+        if (sync_left) sync_left--;
     }
 };
 
@@ -211,6 +240,7 @@ bool slow_memory;
 struct Tb {
     Vvirge *top;
     Ddr3 ddr;
+    SystemMemory sys;
     uint64_t cycle = 0;
     // The pixel clock runs against the 100 MHz core clock only while a test
     // asks for pictures.
@@ -261,7 +291,7 @@ struct Tb {
         top->mem_ack = ack_now;
         if (ack_now) {
             Ddr3::Req &r = ddr.queue.front();
-            uint8_t *line = &ddr.mem[r.line * 16];
+            uint8_t *line = r.system ? r.data : &ddr.mem[r.line * 16];
             if (r.we) {
                 for (int b = 0; b < 16; b++)
                     if (r.sel >> b & 1) line[b] = r.data[b];
@@ -269,6 +299,14 @@ struct Tb {
             for (int w = 0; w < 4; w++)
                 top->mem_rdata[w] = r.we ? 0xdeadbeef : line[w*4] | line[w*4+1] << 8 |
                                                         line[w*4+2] << 16 | (uint32_t) line[w*4+3] << 24;
+        }
+        // A sync: all that the CPU wrote before it arrives, then the answer.
+        if (!sys.buffered.empty() && mem_chance(sys.leak)) sys.arrive();
+        top->ring_synced = top->ring_fault = 0;
+        if (sys.syncing && cycle >= sys.sync_due) {
+            while (sys.sync_left) sys.arrive();
+            top->ring_synced = 1;
+            top->ring_fault = sys.fault;
         }
         top->display_ready = !mem_chance(0.2);
         top->display_reply = !display_queue.empty() && display_queue.front().due <= cycle;
@@ -280,11 +318,20 @@ struct Tb {
             CHECK(top->mem_cyc, "acknowledge outside a cycle");
             ddr.queue.pop_front();
         }
+        if (top->ring_synced) sys.syncing = false;
+        else if (top->ring_sync && !sys.syncing) {
+            sys.syncing = true;
+            sys.syncs++;
+            sys.sync_left = sys.buffered.size();
+            sys.sync_due = cycle + 1 + mem_rnd(mem_chance(0.2) ? 400 : 20);
+        }
+        CHECK(!sys.syncing || top->ring_sync, "sync request dropped before its answer");
         CHECK(ddr.queue.empty() || top->mem_cyc, "cycle dropped with %zu requests outstanding", ddr.queue.size());
         if (top->mem_stb && !top->mem_stall) {
             CHECK(top->mem_cyc, "strobe outside a cycle");
             Ddr3::Req r{};
             r.we = top->mem_we;
+            r.system = top->mem_page != VRAM_PAGE;
             r.line = top->mem_addr;
             r.sel = top->mem_sel;
             for (int w = 0; w < 4; w++)
@@ -293,7 +340,15 @@ struct Tb {
             if (mem_chance(ddr.long_latency)) lat = 200 + (int) mem_rnd(201);
             r.due = std::max(cycle + lat, ddr.last_due + 1);
             ddr.last_due = r.due;
-            if (r.we) {
+            if (r.system) {
+                uint32_t a = (uint32_t) top->mem_page << 22 | r.line << 4;
+                CHECK(!r.we, "write to system memory at %x", a);
+                CHECK(sys.any || (a >= sys.ring && a < sys.ring + sys.size), "read at %x outside the ring at %x", a, sys.ring);
+                uint32_t from = (a - sys.ring - (sys.first & ~15u)) & (sys.size - 1);
+                CHECK(sys.any || from < (sys.first & 15) + sys.length, "read at %x, ring from %x for %x bytes", a, sys.first, sys.length);
+                if (a < 224u << 20) std::memcpy(r.data, sys.mem + a, 16);
+                sys.reads++;
+            } else if (r.we) {
                 static const char *watch = std::getenv("VIRGE_WATCH");
                 if (watch && r.line == std::strtoul(watch, nullptr, 0))
                     std::fprintf(stderr, "write line %x sel %04x at %llu\n", r.line, r.sel, (unsigned long long) cycle);
@@ -1238,7 +1293,7 @@ void test_status() {
     mem_write(s, 4, 0x0080 | 0x40, false);           // HDD enable only, clear 6
     expect_irq(false, "host DMA done never sets");
     mem_write(s, 4, 0x1000 | 0x0400 | 0x0200, false);  // CDD, OVF, 3DD
-    expect_irq(false, "command DMA, overflow and engine done never set in phase 1");
+    expect_irq(false, "command DMA, overflow and engine done pending without a cause");
     mem_write(s, 4, 0x0800 | 0x08, false);           // EMP enable, clear 3
     outb(0x3c4, 0x08);
     expect_irq(true, "command FIFO empty enabled");
@@ -1325,22 +1380,30 @@ void test_status() {
     }
     mem_write(mmio_addr(0x850c), 4, 0, false);
 
-    // DMA registers: storage.
+    // DMA registers. The PCI bus master bit is off, so the command DMA stays
+    // put; the write pointer's update bit waits, once the DMA is enabled.
     uint32_t dma[8];
-    for (int i = 0; i < 8; i++) {
-        dma[i] = rng();
-        mem_write(mmio_addr(0x8580 + 4 * i), 4, dma[i], false);
+    for (int round = 0; round < 40; round++) {
+        for (int i = 0; i < 8; i++) {
+            uint8_t sel = round ? 1 + rnd(15) : 0xf;
+            uint32_t v = rng();
+            tb->access(SPACE_MEMORY, mmio_addr(0x8580 + 4 * i), sel, true, v);
+            dma[i] = round ? merge(dma[i], v, sel) : v;
+        }
+        bool big = dma[4] & 2;
+        uint32_t pointer = big ? 0xfffc : 0xffc;
+        dma[4] &= 0xfffff002;
+        dma[5] &= 0xfffc;
+        dma[6] &= pointer;
+        dma[7] &= 1;
+        for (int i = 0; i < 8; i++) {
+            uint32_t c = mem_read_core(mmio_addr(0x8580 + 4 * i), 4);
+            if (i == 5) c &= 0xfffeffff;
+            CHECK(c == dma[i], "DMA register %x: %08x expected %08x", 0x8580 + 4 * i, c, dma[i]);
+        }
+        CHECK(status() >> 8 == 0x30, "MM8504 with the command DMA held: %08x", status());
     }
-    for (int i = 0; i < 8; i++) {
-        uint8_t sel = 1 << rnd(4);
-        uint32_t v = rng();
-        tb->access(SPACE_MEMORY, mmio_addr(0x8580 + 4 * i), sel, true, v);
-        dma[i] = merge(dma[i], v, sel);
-    }
-    for (int i = 0; i < 8; i++) {
-        uint32_t c = mem_read_core(mmio_addr(0x8580 + 4 * i), 4);
-        CHECK(c == dma[i], "DMA register %x: %08x expected %08x", 0x8580 + 4 * i, c, dma[i]);
-    }
+    mem_write(mmio_addr(0x859c), 4, 0, false);
 
     // MPC registers, then both engine resets restore them.
     for (int round = 0; round < 2; round++) {
@@ -1983,6 +2046,271 @@ void test_queue(int rounds) {
         }
     }
     std::printf("  %d entries, up to %d image writes in a round\n", S3D_ENTRIES, most);
+}
+
+// ------------------------------------------------------------- command DMA
+// A driver's side of the ring: blocks go into system memory, the reference
+// gets the writes they stand for.
+struct Ring {
+    uint32_t base = 0, size = 4096, wp = 0, published = 0, seen = 0;    // seen: the read pointer as last read
+    uint32_t space() const { return size - 4 - ((wp - seen) & (size - 1)); }
+
+    void window() {
+        tb->sys.ring = base;
+        tb->sys.size = size;
+        tb->sys.first = seen;
+        tb->sys.length = (published - seen) & (size - 1);
+    }
+    uint32_t read_pointer() {
+        uint32_t p = mem_read_core(mmio_addr(0x8598), 4);
+        CHECK(((p - seen) & (size - 1)) <= ((published - seen) & (size - 1)) && !(p & ~(size - 4)),
+              "read pointer %x, was %x, write pointer %x", p, seen, published);
+        seen = p;
+        window();
+        return p;
+    }
+    void setup(uint32_t at, bool big, uint32_t pointer) {
+        base = at;
+        size = big ? 0x10000 : 0x1000;
+        wp = published = seen = pointer & (size - 4);
+        window();
+        mem_write(mmio_addr(0x8590), 4, base | (big ? 2 : 0) | (rng() & (big ? 0xfffd : 0xffd)), false);
+        mem_write(mmio_addr(0x8598), 4, wp, false);
+        mem_write(mmio_addr(0x8594), 4, wp | (chance(0.5) ? 0x10000 : 0), false);
+        if (at < 224u << 20) for (uint32_t i = 0; i < size; i += 4) tb->sys.write(base + i, rng());
+    }
+    void enable(bool on) { mem_write(mmio_addr(0x859c), 4, on, false); }
+    void publish() {
+        published = wp;
+        window();
+        mem_write(mmio_addr(0x8594), 4, wp | 0x10000, false);
+    }
+    void put(uint32_t v) {
+        if (space() == 0) {
+            if (published != wp) publish();
+            uint64_t limit = tb->cycle + 2'000'000;
+            for (uint32_t want = 4 * (1 + (uint32_t) rnd(size / 8)); space() < want;) {
+                read_pointer();
+                if (tb->cycle > limit) { std::fprintf(stderr, "read pointer stuck at %x\n", seen); dump_engine(); }
+            }
+        }
+        tb->sys.write(base + wp, v);
+        wp = (wp + 4) & (size - 4);
+        if (chance(0.002)) publish();
+    }
+    // Registers or image data, in blocks cut at random.
+    void block(bool image, uint32_t off, const std::vector<uint32_t> &data, bool reference = true) {
+        for (size_t i = 0; i < data.size();) {
+            size_t n = chance(0.7) ? data.size() - i : 1 + rnd(data.size() - i);
+            if (chance(0.05)) put((uint32_t) rng() << 16);              // an empty block
+            put((image ? 0x8000'0000u | (uint32_t) rnd(0x8000) << 16 : (off >> 2) << 16) |
+                (chance(0.5) ? 0x4000'0000u : 0) | (uint32_t) n);
+            for (size_t k = 0; k < n; k++, i++, off += 4) {
+                put(data[i]);
+                if (!reference) continue;
+                if (image) ref_mem_write(mmio_addr(4 * (uint32_t) (i & 0x1fff)), 4, data[i]);
+                else {
+                    ref_mem_write(mmio_addr(off), 4, data[i]);
+                    s3d.write(off, 0xf, data[i]);
+                }
+            }
+        }
+    }
+    void reg(uint32_t off, uint32_t v) { block(false, off, {v}); }
+    void drain() {
+        if (published != wp) publish();
+        wait_engine();
+        CHECK(read_pointer() == wp, "idle with the read pointer at %x, write pointer %x", seen, wp);
+    }
+};
+
+void test_dma(int rounds) {
+    enable_card();
+    open_locks();
+    preload_vram();
+    uint32_t status = mmio_addr(0x8504);
+    s3d_reg(0xa500, 0x78000000);
+    wait_engine();
+    auto random_base = [&](bool big) {
+        uint32_t at = (uint32_t) rnd((224u << 20) / 0x1000) * 0x1000;
+        if (big) at &= ~0xffffu;
+        return at;
+    };
+    auto pattern = [&] {
+        std::vector<uint32_t> v(48);
+        for (auto &x : v) x = (uint32_t) rng();
+        return v;
+    };
+    auto check_registers = [&](const char *what) {
+        for (int i = 0; i < 48; i++) {
+            uint32_t c = mem_read_core(mmio_addr(0xa100 + 4 * i), 4), want = s3d.read(0xa100 + 4 * i);
+            CHECK(c == want, "%s: pattern %d is %08x, expected %08x", what, i, c, want);
+        }
+    };
+    Ring ring;
+
+    // Without the PCI bus master bit nothing moves, and nothing is busy.
+    ring.setup(random_base(false), false, 0x40);
+    ring.enable(true);
+    ring.block(false, 0xa100, pattern());
+    ring.publish();
+    tb->run(3000);
+    CHECK(tb->sys.reads == 0 && tb->sys.syncs == 0, "memory read without bus mastering");
+    CHECK(ring.read_pointer() == 0x40, "read pointer moved without bus mastering");
+    CHECK((mem_read_core(mmio_addr(0x8594), 4) >> 16 & 1) == 1, "update bit lost");
+    cfg_write(0x04, 0x07);
+    // Now it runs, and the done bit raises the interrupt.
+    set_cr(0x32, 0x10);
+    ring.drain();
+    check_registers("bus mastering enabled");
+    CHECK(mem_read_core(status, 4) & 0x20, "command DMA done not set: %08x", mem_read_core(status, 4));
+    CHECK((mem_read_core(mmio_addr(0x8594), 4) >> 16 & 1) == 0, "update bit still set");
+    CHECK(!tb->top->irq, "interrupt while disabled");
+    mem_write(status, 4, 0x1000, false);
+    tb->run(4);
+    CHECK(tb->top->irq, "no command DMA interrupt");
+    mem_write(status, 4, 0x1000 | 0x20, false);
+    tb->run(4);
+    CHECK(!tb->top->irq && !(mem_read_core(status, 4) & 0x20), "command DMA done not cleared");
+    // It comes with the last doubleword, not before.
+    tb->sys.leak = 0;
+    ring.block(false, 0xa100, pattern());
+    CHECK(!tb->top->irq, "interrupt before the update");
+    ring.publish();
+    for (int i = 0; i < 100000 && !tb->top->irq; i++) tb->tick();
+    CHECK(tb->top->irq && ring.read_pointer() == ring.wp, "interrupt with the read pointer at %x of %x", ring.seen, ring.wp);
+    mem_write(status, 4, 0x7f, false);
+    set_cr(0x32, 0x00);
+    // The write pointer only counts with its update bit.
+    ring.block(false, 0xa100, pattern());
+    uint32_t before = ring.published;
+    mem_write(mmio_addr(0x8594), 4, ring.wp, false);
+    tb->run(2000);
+    CHECK(ring.read_pointer() == before, "write pointer taken without its update bit");
+    ring.drain();
+    check_registers("update bit");
+    // Blocks to other offsets with the same low bits go nowhere.
+    for (uint32_t off : {0x8100u, 0x9100u, 0xc100u, 0xf100u}) ring.block(false, off, pattern(), false);
+    ring.drain();
+    check_registers("offsets outside the S3d windows");
+    // A new read pointer or base ends a block that waits for more.
+    for (int again = 0; again < 4; again++) {
+        ring.put(0xa100u >> 2 << 16 | 200);
+        ring.drain();
+        if (again & 1) mem_write(mmio_addr(0x8598), 4, ring.wp, false);
+        else mem_write(mmio_addr(0x8590), 4, ring.base, false);
+        ring.block(false, 0xa100, pattern());
+        ring.drain();
+        check_registers("partial block dropped");
+    }
+    tb->sys.leak = 0.02;
+
+    // A ring outside of memory: nothing is read and the engine is idle.
+    ring.enable(false);
+    tb->sys.fault = true;
+    ring.setup(0xe0000000, false, 0);
+    ring.enable(true);
+    ring.wp = 0x80;
+    ring.publish();
+    uint64_t reads = tb->sys.reads;
+    tb->run(3000);
+    CHECK(tb->sys.reads == reads && ring.read_pointer() == 0, "read from a ring outside of memory");
+    CHECK((mem_read_core(status, 4) >> 8 & 0x3f) == 0x30, "busy with a ring outside of memory");
+    tb->sys.fault = false;
+
+    // 2D commands and image data, in rings of both sizes that wrap.
+    uint64_t words = 0;
+    for (int round = 0; round < rounds; round++) {
+        ring.enable(false);
+        ring.setup(random_base(round & 1), round & 1, (uint32_t) rnd(0x10000));
+        if (chance(0.3)) ring.enable(false);
+        ring.enable(true);
+        bool transfers = chance(0.7);
+        for (int t = 0, commands = 1 + (int) rnd(12); t < commands; t++) {
+            auto data = pattern();
+            int from = (int) rnd(48);
+            ring.block(false, 0xa100 + 4 * from, {data.begin() + from, data.end()});
+            // Writes to other offsets go nowhere.
+            if (chance(0.2)) ring.block(false, chance(0.5) ? 0x8504 : 0xff20, {0x8000, 0, 0x8000}, false);
+            ring.reg(0xa4d8, 0x40000 + 0x8000 * (uint32_t) rnd(40));
+            ring.reg(0xa4e4, 1024u << 16 | 1024);
+            int w = 1 + (int) rnd(1024), h = 1 + (int) rnd(16);
+            if (transfers && chance(0.7)) {
+                ring.block(false, 0xa504, {(uint32_t) (w - 1) << 16 | (uint32_t) h, 0, 0});
+                ring.reg(0xa500, 0xccu << 17 | 3u << 25 | 0x80 | 0x20 | 2u << 10);
+                std::vector<uint32_t> image(image_dwords(w, h, 1, false, 2, 0));
+                for (auto &x : image) x = (uint32_t) rng();
+                ring.block(true, 0, image);
+                words += image.size();
+            } else {
+                ring.reg(0xa4f4, (uint32_t) rng() & 0xffffff);
+                ring.block(false, 0xa504, {(uint32_t) (w - 1) << 16 | (uint32_t) h, 0, 0});
+                ring.reg(0xa500, 0xf0u << 17 | 2u << 27 | 3u << 25 | 0x100 | 0x20);
+                // The CPU's own writes come between the DMA's.
+                if (!transfers) for (int k = (int) rnd(20); k > 0; k--) s3d_reg(0xad00 + 4 * (uint32_t) (26 + rnd(3)), rng());
+            }
+            if (chance(0.5)) ring.publish();
+            if (chance(0.3)) tb->run((int) rnd(500));
+            // A pause loses nothing.
+            if (chance(0.3)) {
+                ring.enable(false);
+                tb->run(4 + (int) rnd(chance(0.5) ? 4 : 600));
+                uint32_t p = ring.read_pointer();
+                tb->run((int) rnd(600));
+                CHECK(ring.read_pointer() == p, "read pointer moved while disabled");
+                ring.enable(true);
+            }
+            if (chance(0.5) && (mem_read_core(status, 4) & 0x2000))
+                CHECK(ring.read_pointer() == ring.published, "idle with the read pointer at %x of %x", ring.seen, ring.published);
+        }
+        ring.drain();
+        char what[32];
+        std::snprintf(what, sizeof what, "dma round %d", round);
+        int bad = vram_mismatches(what);
+        CHECK(bad == 0, "%s: %d bytes differ", what, bad);
+        check_registers(what);
+        if (bad || failures) break;
+            }
+
+    // Software throws a ring away while it is read, and starts another. Only
+    // registers are in the first one, and the second sets all of them.
+    for (int i = 0; i < 300 && !failures; i++) {
+        ring.enable(false);
+        bool big = chance(0.5);
+        ring.setup(random_base(big), big, (uint32_t) rnd(0x10000));
+        ring.enable(true);
+        for (int k = 1 + (int) rnd(4); k > 0; k--) ring.block(false, 0xa100, pattern(), false);
+        ring.publish();
+        tb->run((int) rnd(chance(0.5) ? 60 : 1000));
+        ring.enable(false);
+        // The old ring's reads may still be on their way to the memory port.
+        tb->sys.any = true;
+        Ring old = ring;
+        big = chance(0.5);
+        ring.setup(chance(0.5) ? random_base(big) : big ? old.base & ~0xffffu : old.base, big, (uint32_t) rnd(0x10000));
+        ring.enable(true);
+        ring.block(false, 0xa100, pattern());
+        ring.drain();
+        tb->sys.any = false;
+        check_registers("restart");
+    }
+
+    // An engine reset drops what arrives meanwhile; the ring runs on.
+    for (int i = 0; i < 40 && !failures; i++) {
+        for (int k = 0; k < 3; k++) ring.block(false, 0xa100, pattern(), false);
+        ring.publish();
+        tb->run((int) rnd(100));
+        mem_write(status, 4, 0x8000, false);
+        for (uint64_t end = tb->cycle + 100000; ring.read_pointer() != ring.wp && tb->cycle < end;) {}
+        CHECK(ring.seen == ring.wp, "the ring stopped in an engine reset");
+        tb->run(20);
+        mem_write(status, 4, 0x4000, false);
+        ring.block(false, 0xa100, pattern());
+        ring.drain();
+        check_registers("engine reset");
+    }
+    std::printf("  %llu image doublewords, %llu lines read, %llu syncs\n", (unsigned long long) words,
+                (unsigned long long) tb->sys.reads, (unsigned long long) tb->sys.syncs);
 }
 
 // The CPU's linear path to video memory under random traffic, with S3d and
@@ -4734,6 +5062,7 @@ int main(int argc, char **argv) {
     else if (test == "s3d") test_s3d(6000);
     else if (test == "blit") test_blit(400);
     else if (test == "queue") test_queue(12);
+    else if (test == "dma") test_dma(40);
     else if (test == "perf") test_perf();
     else if (test == "tri") test_tri(300);
     else if (test == "perf3d") test_perf3d();

@@ -13,7 +13,8 @@
 // core to take them, and reads wait for its response.
 //
 // The core's 4 MiB of video memory sit in DDR3 at VRAM_BASE, the board's
-// device memory. Its video BIOS ROM is not connected: the BIOS is loaded
+// device memory. Its command DMA reads the ring in system memory through the
+// same port instead of the CPU bus; ring_guard keeps the ring up to date. Its video BIOS ROM is not connected: the BIOS is loaded
 // from flash to C0000 like the board's other firmware, so the expansion ROM
 // BAR finds no image.
 //
@@ -49,6 +50,10 @@ module video_virge #(
     output logic cfg_ack,
     output wire [31:0] cfg_rdata,
     output wire irq,
+    // The command DMA's ring in system memory, for ring_guard.
+    output wire [31:12] ring_base,
+    output wire ring_64k, ring_sync,
+    input  wire ring_synced, ring_fault,
     output wire ddr_cyc, ddr_stb, ddr_we,
     output wire [27:4] ddr_addr,
     output wire [15:0] ddr_sel,
@@ -146,7 +151,7 @@ module video_virge #(
     end
 
     // ================================================================= core
-    virge_pkg::line_t line, display_line;
+    virge_pkg::line_t display_line;
     wire display_request, display_ready;
     wire [4:0] display_count;
     display_port display_reads (
@@ -154,15 +159,14 @@ module video_virge #(
         .request_address({VRAM_BASE, display_line}), .request_count(display_count),
         .cyc(display_cyc), .stb(display_stb), .addr(display_addr), .stall(display_stall), .ack(display_ack)
     );
-    assign ddr_addr = {VRAM_BASE, line};
-    virge #(.CLK_HZ(WB_HZ), .S3D_FIFO(S3D_FIFO)) core (
+    virge #(.CLK_HZ(WB_HZ), .S3D_FIFO(S3D_FIFO), .VRAM_PAGE(VRAM_BASE)) core (
         .clk, .reset(cpu_reset),
         .host_valid(state == ISSUE), .host_ready, .host_space(space), .host_we(we), .host_addr(addr),
         .host_sel(sel), .host_wdata(wdata), .host_rvalid, .host_rdata, .host_hit(),
         .rom_read(), .rom_addr(), .rom_data(32'hffff_ffff),
-        .mem_cyc(ddr_cyc), .mem_stb(ddr_stb), .mem_we(ddr_we), .mem_addr(line), .mem_sel(ddr_sel),
+        .mem_cyc(ddr_cyc), .mem_stb(ddr_stb), .mem_we(ddr_we), .mem_page(ddr_addr[27:22]), .mem_addr(ddr_addr[21:4]), .mem_sel(ddr_sel),
         .mem_wdata(ddr_wdata), .mem_stall(ddr_stall), .mem_ack(ddr_ack), .mem_rdata(ddr_rdata),
-        .crtc_start_high, .irq, .config_out(),
+        .ring_base, .ring_large(ring_64k), .ring_sync, .ring_synced, .ring_fault, .crtc_start_high, .irq, .config_out(),
         .display_request, .display_ready, .display_line, .display_count, .display_reply(display_ack),
         .display_data(display_rdata), .display_urgent, .display_restart, .video_mode,
         .filter, .crt, .crt_write, .crt_address, .crt_data,

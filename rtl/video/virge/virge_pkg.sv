@@ -10,7 +10,8 @@ package virge_pkg;
 
     // Memory clients. Databook 7.5 orders them primary stream (high), CPU,
     // S3d engine, primary stream (low); the stream's urgency picks its slot.
-    // The secondary stream, cursor, LPB and DMA slots are not built.
+    // The secondary stream, cursor and LPB slots are not built. The command
+    // DMA only reads system memory, so it has a port of its own on the MIU.
     typedef enum logic {CLIENT_CPU, CLIENT_S3D} client_t;
     localparam int CLIENTS = 2;
 
@@ -60,6 +61,7 @@ package virge_pkg;
     // bytes keep their databook names; aliased fields are combined here.
     typedef struct packed {
         logic        pci_io, pci_mem;       // PCI command bits 0 and 1
+        logic        pci_master;            // PCI command bit 2
         logic        rom_enable;            // expansion ROM BAR bit 0
         logic [15:0] rom_base;              // expansion ROM address bits 31-16
         logic [7:0]  misc;                  // snooped miscellaneous output (3C2)

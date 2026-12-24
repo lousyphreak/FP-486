@@ -30,7 +30,7 @@ OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
 RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
 	board/pico_link_phy.sv board/pico_frame_io.sv board/pico_peripherals.sv \
-	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv bus/dma_line_mux.sv bus/pci_config.sv \
+	bus/wb_mem_decode.sv bus/wb_io_decode.sv bus/wb_ram_arbiter.sv bus/dma_line_mux.sv bus/ring_guard.sv bus/pci_config.sv \
 	cpu/cpu486_wishbone.sv cpu/picorv32.v \
 	memory/flash_loader.sv memory/ddr3_ram.sv memory/ddr_arbiter.sv memory/ddr_write_buffer.sv memory/ram_cache.sv \
 	io/dual_pic.sv io/pic8259.sv io/pit8254.sv io/pit_counter.sv io/pc_rtc.sv io/isa_dma.sv io/media_keys.sv \
@@ -55,7 +55,7 @@ RTL += $(filter-out $(HDMI_PKG) $(DISPLAY_PKG),$(DISPLAY_RTL)) $(filter-out $(HD
        rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_memory.sv \
        rtl/video/vga_display.sv rtl/video/mmcm_settings_pkg.sv rtl/video/video_clock.sv rtl/video/video_output.sv rtl/video/video_virge.sv
 VIRGE_RTL := $(addprefix rtl/video/virge/,virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_queue.sv virge_miu.sv virge_cpu_port.sv \
-	virge_regs.sv virge_status.sv virge_s3d_regs.sv virge_s2d.sv \
+	virge_regs.sv virge_status.sv virge_cmd_dma.sv virge_s3d_regs.sv virge_s2d.sv \
 	$(if $(filter 1,$(VIRGE_3D)),virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d_tex.sv virge_s3d.sv) \
 	virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv)
 RTL += $(VIRGE_RTL)
@@ -70,7 +70,7 @@ FIRMWARE_IMAGE := build/bios/firmware$(if $(filter vga,$(VIDEO)),-vga).bin
 VIRGE_BIOS ?= rtl/video/virge/bios/virgedxdiamond.vbi
 FIRMWARE_OFFSET := 0xc00000
 
-.PHONY: all help clean test bios bitstream pico dos os2 win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate sb-test sb-mutate cache-test loader-test arbiter-test display-bandwidth-test vga-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: all help clean test bios bitstream pico dos os2 win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate ring-test ring-mutate sb-test sb-mutate cache-test loader-test arbiter-test display-bandwidth-test vga-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash flash-firmware FORCE
 
 all: bios
@@ -97,7 +97,7 @@ help:
 clean:
 	rm -rf build
 
-test: loader-test dma-test arbiter-test display-bandwidth-test vga-test cache-test pci-test pic-test net-test midi-test mpu-test sb-test \
+test: loader-test dma-test ring-test arbiter-test display-bandwidth-test vga-test cache-test pci-test pic-test net-test midi-test mpu-test sb-test \
       resampler-test sb-resampler-test mixer-test media-keys-test ide-test sd-host-test fdc-test \
       cd-fw-native-test cd-test fp486-test
 
@@ -290,6 +290,27 @@ build/dma-tb/Vdma_tb: $(DMA_TB_RTL) rtl/io/sim/dma_tb.cpp
 	mkdir -p $(@D)
 	+verilator --cc --exe --build -j $(JOBS) --top-module dma_tb --Mdir $(@D) -CFLAGS "-O2 -std=c++20" \
 	    $(DMA_TB_RTL) $(abspath rtl/io/sim/dma_tb.cpp)
+
+# The ViRGE's command ring between a 486 with a write-back L1 and DDR3: the
+# bus bridge, the RAM arbiter, a 64-line RAM cache and ring_guard, against a
+# model of the CPU's pins. Seeds run in parallel. ring-mutate breaks the RTL on
+# purpose and checks that the testbench notices each change.
+RING_TB_RTL := rtl/board/memory_map_pkg.sv rtl/bus/ring_guard.sv rtl/bus/dma_line_mux.sv rtl/bus/wb_mem_decode.sv \
+	rtl/bus/wb_ram_arbiter.sv rtl/cpu/cpu486_wishbone.sv rtl/memory/ddr_write_buffer.sv rtl/memory/ram_cache.sv \
+	rtl/memory/ddr_arbiter.sv rtl/memory/sim/xpm_memory_sdpram.sv rtl/bus/sim/ring_tb.sv
+RING_SEEDS ?= 1 2 3 4 5 6 7 8
+RING_RUNS ?= 40
+
+ring-test: build/ring-tb/Vring_tb
+	printf '%s\n' $(RING_SEEDS) | xargs -P $(MPU_JOBS) -I{} $< {} $(RING_RUNS)
+
+ring-mutate:
+	python3 rtl/bus/sim/ring_mutate.py --build build/ring-tb
+
+build/ring-tb/Vring_tb: $(RING_TB_RTL) rtl/bus/sim/ring_tb.cpp
+	mkdir -p $(@D)
+	+verilator --cc --exe --build -j $(JOBS) --top-module ring_tb -Wno-CASEINCOMPLETE --Mdir $(@D) -CFLAGS "-O2 -std=c++20" \
+	    $(RING_TB_RTL) $(abspath rtl/bus/sim/ring_tb.cpp)
 
 # The Sound Blaster DSP and mixer against DOSBox Staging's Sound Blaster
 # (GPL-2.0-or-later) at the MPU-401's release, checked, prepared by

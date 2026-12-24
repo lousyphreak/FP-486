@@ -4,6 +4,9 @@ module cpu486_wishbone (
     input  wire         cpu_ads_n, cpu_mem, cpu_dc, cpu_write, cpu_blast_n, cpu_lock_n,
     input  wire         cpu_cache_n,
     input  wire         force_read_burst, memory_cacheable, memory_writeback, post_memory_write,
+    // Memory that the L1 must not hold modified: 4 or 64 KiB, aligned.
+    input  wire         wt_valid, wt_64k,
+    input  wire [31:12] wt_base,
     input  wire [31:2]  cpu_addr,
     input  wire [3:0]   cpu_be_n,
     input  wire [31:0]  cpu_data_in,
@@ -49,6 +52,8 @@ module cpu486_wishbone (
     logic wb_we, wb_io, wb_writeback;
     logic [31:2] wb_addr;
     logic [3:0] wb_sel;
+    wire write_through = wt_valid && wb_addr[31:16] == wt_base[31:16] &&
+                         (wt_64k || wb_addr[15:12] == wt_base[15:12]);
     logic [31:0] wb_wdata;
     logic [31:0] reply_data;
     logic posted_valid = 1'b0, posted_wait_ack = 1'b0;
@@ -366,7 +371,7 @@ module cpu486_wishbone (
                 cpu_rdy_n <= burst;
                 cpu_brdy_n <= !burst;
                 // The CPU samples the cache policy with the first ready of a fill.
-                cpu_wb_wt <= wb_writeback;
+                cpu_wb_wt <= wb_writeback && !write_through;
                 // A launch can share the address sample phase. Complete at
                 // the next CPU sampling boundary, after this reply was driven.
                 state <= post_reply_now ? WAIT_POSTED_EDGE : WAIT_CPU_EDGE;

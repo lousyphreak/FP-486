@@ -16,7 +16,7 @@
 VERILATOR ?= verilator
 VIVADO ?= $(firstword $(wildcard $(HOME)/AMD/*/Vivado/bin/vivado) vivado)
 BUILD := build
-RTL := virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_queue.sv virge_miu.sv virge_cpu_port.sv virge_regs.sv virge_status.sv \
+RTL := virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_queue.sv virge_miu.sv virge_cpu_port.sv virge_regs.sv virge_status.sv virge_cmd_dma.sv \
        virge_s3d_regs.sv virge_s2d.sv virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d_tex.sv virge_s3d.sv virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv
 DISPLAY_PKG := ../hdmi/hdmi_pkg.sv $(addprefix ../display/,display_pkg.sv view_pkg.sv scaler_pkg.sv crt_pkg.sv)
 RTL := $(DISPLAY_PKG) $(filter-out $(DISPLAY_PKG),$(sort $(wildcard ../display/*.sv))) $(RTL)
@@ -42,7 +42,7 @@ TB := $(BUILD)/tb/Vvirge_tb
 TB_JOBS ?= $(shell nproc)
 TB_SEEDS ?= 1 2 3 4
 TB_LATENCIES ?= fast typical slow
-TB_TESTS ?= regs mapping status s3d queue memory rom vga blit perf tri perf3d
+TB_TESTS ?= regs mapping status s3d queue dma memory rom vga blit perf tri perf3d
 # The tests of the picture. Some have less lines than real video modes, see VIDEO_MODES in
 # sim/virge_tb.cpp; test-display-full has all of them, which takes minutes.
 DISPLAY_TB := $(BUILD)/display-tb/Vvirge_tb
@@ -155,3 +155,13 @@ synth:
 
 clean:
 	rm -rf $(BUILD)
+
+# DMATEST.EXE compares the command DMA with direct register writes on the
+# board, from DOS (Open Watcom).
+WATCOM ?= /opt/watcom
+.PHONY: dmatest
+dmatest: build/dos/DMATEST.EXE
+build/dos/DMATEST.EXE: dos/dmatest.c
+	mkdir -p $(@D)
+	WATCOM=$(WATCOM) INCLUDE=$(WATCOM)/h PATH=$(WATCOM)/binl64:$(WATCOM)/binl:$(WATCOM)/binw:$$PATH \
+	    wcl386 -q -bt=dos -mf -4r -fpi87 -fp3 -onatx -w3 -l=dos32a -fo=$(@D)/ -fe=$@ $<

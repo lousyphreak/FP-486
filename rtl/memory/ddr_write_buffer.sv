@@ -5,6 +5,10 @@ module ddr_write_buffer (
     input  wire [15:0]  sel,
     input  wire [127:0] wdata,
     input  wire         force_drain, drain_start, drain_done,
+    // drained follows drain once the stores held at its rising edge are in
+    // memory. Hold drain until then.
+    input  wire         drain,
+    output logic        drained,
     output wire         ready, next_ready, pending, submitted, next_dependency, drain_ready,
     output wire [27:4]  drain_addr,
     output wire [15:0]  drain_sel,
@@ -36,13 +40,25 @@ module ddr_write_buffer (
     wire next_tail_match = tail_valid && addresses[!head] == next_addr;
     assign next_dependency = drain_done ? next_tail_match :
                              (next_head_match && !active && !drain_start) || next_tail_match;
+    logic draining;
+    logic [1:0] drain_left;             // stores to wait for
+    always_ff @(posedge clk) begin
+        draining <= drain && !reset;
+        drained <= drain && draining && drain_left == 0 && !reset;
+        if (reset)
+            drain_left <= '0;
+        else if (drain && !draining)
+            drain_left <= 2'(head_valid) + 2'(tail_valid) - 2'(drain_done);
+        else if (drain_done && drain_left != 0)
+            drain_left <= drain_left - 1'b1;
+    end
     logic drain_ready_q;
     logic [27:4] drain_addr_q;
     logic [15:0] drain_sel_q;
     logic [127:0] drain_data_q;
     // The drain payload copies the head entry. It is offered only when that
     // entry was not changed, started or retired in the previous clock.
-    wire drain_now = head_valid && !active && (tail_valid || (&masks[head]) || (&age) || force_drain);
+    wire drain_now = head_valid && !active && (tail_valid || (&masks[head]) || (&age) || force_drain || drain_left != 0);
     wire head_changes = (store && slot == head) || drain_start || drain_done;
     always_ff @(posedge clk) begin
         drain_ready_q <= !reset && drain_now && !head_changes;

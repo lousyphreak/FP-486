@@ -19,7 +19,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 RTL = ["virge_pkg.sv", "virge_cdc.sv", "virge_fifo.sv", "virge_queue.sv", "virge_miu.sv", "virge_cpu_port.sv", "virge_regs.sv",
-       "virge_status.sv", "virge_s3d_regs.sv", "virge_s2d.sv", "virge_s3d_comb.sv", "virge_s3d_tags.sv", "virge_s3d_tex.sv", "virge_s3d.sv", "virge_vga_regs.sv", "virge_vga_mem.sv", "virge_display.sv", "virge.sv"]
+       "virge_status.sv", "virge_cmd_dma.sv", "virge_s3d_regs.sv", "virge_s2d.sv", "virge_s3d_comb.sv", "virge_s3d_tags.sv", "virge_s3d_tex.sv", "virge_s3d.sv", "virge_vga_regs.sv", "virge_vga_mem.sv", "virge_display.sv", "virge.sv"]
 PACKAGES = ["display_pkg.sv", "view_pkg.sv", "scaler_pkg.sv", "crt_pkg.sv"]
 DISPLAY = PACKAGES + sorted(f.name for f in (ROOT / "../display").glob("*.sv") if f.name not in PACKAGES)
 RUNS = [["blit", "1", "typical"], ["perf", "1", "typical"], ["tri", "1", "typical"], ["blit", "3", "fast"],
@@ -27,6 +27,7 @@ RUNS = [["blit", "1", "typical"], ["perf", "1", "typical"], ["tri", "1", "typica
         ["tri", "6", "fast"]] + \
        [[t, "1", "typical"] for t in ("regs", "mapping", "status", "s3d", "queue", "memory", "rom", "vga")] + \
        [[t, "2", "slow"] for t in ("blit", "regs", "mapping", "memory", "vga")]
+DMA_RUNS = [["dma", "1", "typical"], ["dma", "2", "slow"], ["dma", "3", "fast"], ["dma", "4", "typical"], ["status", "1", "typical"]]
 # With the faster build for the display, see the Makefile.
 DISPLAY_RUNS = [["display", "1", "typical", "480p-short"], ["display", "2", "fast", "1200p-short"],
                 ["pictures", "1", "typical", "720p-short"], ["retrace", "1", "typical"]]
@@ -569,6 +570,71 @@ MUTATIONS = [
      "else hwc_fg[{2'd2 - hwc_ptr, 3'd0} +: 8] <= cr_value;"),
     ("cursor stacks with separate pointers", "virge_regs.sv", "if (cr_index[0]) hwc_bg[hwc_ptr*8 +: 8] <= cr_value;",
      "if (cr_index[0]) hwc_bg[{hwc_ptr + 2'd1, 3'd0} +: 8] <= cr_value;"),
+    # Command DMA (databook 15.6.2, 23.2).
+    ("DMA: runs without the PCI bus master bit", "virge_cmd_dma.sv",
+     "wire allowed = enable && master_enable;",
+     "wire allowed = enable;"),
+    ("DMA: write pointer counts without WPU", "virge_cmd_dma.sv", "((sel[2] && wdata[16]) || !enable)", "1'b1"),
+    ("DMA: write pointer needs WPU when off", "virge_cmd_dma.sv",
+     "((sel[2] && wdata[16]) || !enable)",
+     "(sel[2] && wdata[16])"),
+    ("DMA: reads before the sync", "virge_cmd_dma.sv",
+     "if (publish || (restart && active)) update_pending <= 1'b1;",
+     "if (publish) limit <= wp_merged[15:2] & mask;\n            if (publish || (restart && active)) update_pending <= 1'b1;"),
+    ("DMA: a stale sync counts", "virge_cmd_dma.sv", "if (!sync_stale && !sync_fault)", "if (!sync_fault)"),
+    ("DMA: reads a ring outside memory", "virge_cmd_dma.sv", "if (!sync_stale && !sync_fault)", "if (!sync_stale)"),
+    ("DMA: read pointer runs past the ring", "virge_cmd_dma.sv",
+     "read_ptr <= (read_ptr + 1'b1) & mask;",
+     "read_ptr <= read_ptr + 1'b1;"),
+    ("DMA: 4 KiB ring wraps at 64", "virge_cmd_dma.sv",
+     "fetch_ptr <= in_block ? limit : {fetch_ptr[15:8] + 1'b1, 6'h00} & mask;",
+     "fetch_ptr <= in_block ? limit : {fetch_ptr[15:8] + 1'b1, 6'h00};"),
+    ("DMA: always 4 KiB", "virge_cmd_dma.sv",
+     "big} <= {base_merged[31:12], base_merged[1]};",
+     "big} <= {base_merged[31:12], 1'b0};"),
+    ("DMA: base bits 15-12 used with 64 KiB", "virge_cmd_dma.sv",
+     "(base[15:12] & {4{!big}}) | fetch_ptr[15:12]",
+     "base[15:12] | fetch_ptr[15:12]"),
+    ("DMA: reads a line past the write pointer", "virge_cmd_dma.sv", "fetch_ptr[7:4]} + 5'd1;", "fetch_ptr[7:4]} + 5'd2;"),
+    ("DMA: line FIFO overbooked", "virge_cmd_dma.sv", "reserved <= 6'(ROOM - 16)", "1'b1"),
+    ("DMA: old reads not flushed", "virge_cmd_dma.sv",
+     "end else if (outstanding == 0)\n                flushing",
+     "end else\n                flushing"),
+    ("DMA: partial line kept", "virge_cmd_dma.sv", "(take[1:0] == 2'd3 || run_done)", "(take[1:0] == 2'd3)"),
+    ("DMA: block kept over a new read pointer", "virge_cmd_dma.sv",
+     "if (reset || write_base || write_rp)\n            left",
+     "if (reset || write_base)\n            left"),
+    ("DMA: block kept over a new base", "virge_cmd_dma.sv",
+     "if (reset || write_base || write_rp)\n            left",
+     "if (reset || write_rp)\n            left"),
+    ("DMA: block forgotten at an update", "virge_cmd_dma.sv",
+     "if (reset || write_base || write_rp)\n            left",
+     "if (reset || write_base || write_rp || publish)\n            left"),
+    ("DMA: image bit ignored", "virge_cmd_dma.sv", "wire to_image = image ||", "wire to_image = 1'b0 ||"),
+    ("DMA: register offset stands still", "virge_cmd_dma.sv", "offset <= offset + 1'b1;", "offset <= offset;"),
+    ("DMA: header passed on", "virge_cmd_dma.sv",
+     "word_accept && !header && (to_image || to_s3d)",
+     "word_accept && (to_image || to_s3d)"),
+    ("DMA: other offsets reach the S3d registers", "virge_cmd_dma.sv",
+     "word_accept && !header && (to_image || to_s3d)",
+     "word_accept && !header"),
+    ("DMA: no done interrupt", "virge_cmd_dma.sv",
+     "done_event <= passed && !stopped && read_ptr == limit;",
+     "done_event <= 1'b0;"),
+    ("DMA: done with every doubleword", "virge_cmd_dma.sv",
+     "done_event <= passed && !stopped && read_ptr == limit;",
+     "done_event <= passed;"),
+    ("DMA: idle with data on its way", "virge_cmd_dma.sv", " || read_ptr != limit)) || !out_empty;", ")) || !out_empty;"),
+    ("DMA: idle right after the enable", "virge_cmd_dma.sv", "(!active || stopped ||", "(stopped ||"),
+    ("DMA: WPU reads as 0", "virge_cmd_dma.sv",
+     "{15'h0, update_pending || sync_req, write_ptr, 2'b00}",
+     "{16'h0, write_ptr, 2'b00}"),
+    ("DMA: idle ignores it", "virge.sv",
+     "s3d_drained && !engine_busy && !dma_busy", "s3d_drained && !engine_busy"),
+    ("DMA: collides with the host", "virge.sv",
+     "assign dma_out_ready = !host_valid && !s3d_full;", "assign dma_out_ready = !s3d_full;"),
+    ("DMA: reads video memory", "virge_miu.sv",
+     "grant_in.page = dma_line[27:22];", "grant_in.page = VRAM_PAGE;"),
 ]
 
 
@@ -593,7 +659,8 @@ def run(args, index, mutation):
         finally:
             shutil.rmtree(work, ignore_errors=True)
     # Registers may only show in the display's tests.
-    variants = [True] if file == "virge_display.sv" or file.startswith("display/") else [False, True]
+    variants = [True] if file == "virge_display.sv" or file.startswith("display/") else \
+        [False] if name.startswith("DMA:") else [False, True]
     try:
         for display in variants:
             result = build_and_run(args, name, work, files, lib, display)
@@ -631,7 +698,8 @@ def build_and_run(args, name, work, files, lib, display):
     if build.returncode != 0:
         return f"{name}: build failed\n{build.stderr[-2000:]}", False
     env = dict(os.environ, VIRGE_BIOS_DIR=str(ROOT / "bios"))
-    for case in DISPLAY_RUNS if display else RUNS:
+    runs = DISPLAY_RUNS if display else DMA_RUNS + RUNS if name.startswith("DMA:") else RUNS
+    for case in runs:
         try:
             result = subprocess.run([str(work / f"obj{display:d}" / "Vvirge_tb"), *case], capture_output=True, text=True,
                                     timeout=3600, env=env)
