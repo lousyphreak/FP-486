@@ -25,7 +25,7 @@ module virge_status (
     input  wire command_empty_event,
     input  wire s3d_empty_event,
     // FIFO levels for the status fields.
-    input  wire [4:0] s3d_free,        // 0-16
+    input  wire [4:0] s3d_free,        // 0-16, 16 when empty
     input  wire [3:0] command_free,    // 0-8
     input  wire s3d_idle,
     input  wire int_enable,            // CR32 bit 4

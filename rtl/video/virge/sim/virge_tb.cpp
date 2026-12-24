@@ -129,6 +129,10 @@ namespace {
 enum Space { SPACE_MEMORY = 0, SPACE_IO = 1, SPACE_CONFIG = 2 };
 constexpr uint32_t VRAM_BYTES = 4u << 20;
 constexpr uint32_t NEW_MMIO = 0x0100'0000;
+#ifndef S3D_FIFO
+#define S3D_FIFO 4096
+#endif
+constexpr int S3D_ENTRIES = S3D_FIFO;                 // as built, see the Makefile
 
 std::mt19937_64 rng;
 uint64_t rnd(uint64_t n) { return n ? rng() % n : 0; }
@@ -1862,6 +1866,123 @@ void test_blit(int commands) {
     }
     std::printf("  %d screen BitBLTs, %d mono and %d colour image transfers, %d rectangles, %d lines, %d polygons, "
                 "%d engine resets\n", counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], resets);
+}
+
+// The S3d FIFO: the free slots MM8504 shows at every level, a reset at any
+// level, and thousands of queued writes that must arrive in order.
+void test_queue(int rounds) {
+    enable_card();
+    open_locks();
+    preload_vram();
+    uint32_t status = mmio_addr(0x8504);
+    s3d_reg(0xa500, 0x78000000);
+    wait_engine();
+    auto levels = [&]() { return (mem_read_core(status, 4) >> 8) & 0x3f; };
+    // An image transfer. The writes only go to the core where the queue is
+    // thrown away again.
+    auto start_transfer = [&](bool reference, uint32_t base, int w, int h) {
+        auto reg = [&](uint32_t off, uint32_t v) { if (reference) s3d_reg(off, v); else mem_write(mmio_addr(off), 4, v, false); };
+        reg(0xa4d8, base);
+        reg(0xa4e4, 1024u << 16 | 1024);
+        reg(0xa504, (uint32_t) (w - 1) << 16 | (uint32_t) h);
+        reg(0xa50c, 0);
+        reg(0xa500, 0xccu << 17 | 3u << 25 | 0x80 | 0x20 | 2u << 10);   // 8 bpp, dword aligned
+    };
+    // A transfer without its data holds the register writes behind it, so
+    // the level is known.
+    for (int target : {1, 2, 14, 15, 16, 17, 18, 31, 33, S3D_ENTRIES - 16, S3D_ENTRIES - 15, S3D_ENTRIES - 1, S3D_ENTRIES}) {
+        if (target < 1 || target > S3D_ENTRIES) continue;
+        start_transfer(false, 0x100000, 64, 64);
+        for (int i = 0; i < 2000 && levels() != 0x10; i++) {}
+        CHECK(levels() == 0x10, "waiting for image data, FIFO empty: %02x", levels());
+        for (int n = 1; n <= target; n++) {
+            mem_write(mmio_addr(0xa4f0), 4, n, false);
+            if (n > 40 && n < S3D_ENTRIES - 40 && !chance(0.02)) continue;
+            uint32_t want = (uint32_t) std::min(S3D_ENTRIES - n, 15);
+            CHECK(levels() == want, "%d writes queued: %02x expected %02x", n, levels(), want);
+        }
+        tb->run((int) rnd(4));
+        tb->access(SPACE_MEMORY, status, 0x2, true, 0x8000);
+        tb->access(SPACE_MEMORY, status, 0x2, true, 0x4000);
+        // The first write after the reset is the only one to arrive.
+        s3d_reg(0xa4f0, 0x5a5a00u + (uint32_t) target);
+        s3d_reg(0xa500, 0x78000000);
+        wait_engine();
+        uint32_t c = mem_read_core(mmio_addr(0xa4f0), 4);
+        CHECK(c == 0x5a5a00u + (uint32_t) target, "after a reset with %d queued: %06x", target, c);
+    }
+    std::memcpy(ref_vram(), tb->ddr.mem.data(), VRAM_BYTES);
+    // A reset while entries move from the block RAM to the short FIFO.
+    for (int i = 0; i < 40; i++) {
+        start_transfer(false, 0x100000, 1024, 64);
+        for (int n = 0; n < 64; n++) mem_write(mmio_addr(4 * n), 4, n, false);
+        tb->run((int) rnd(40));
+        tb->access(SPACE_MEMORY, status, 0x2, true, 0x8000);
+        tb->access(SPACE_MEMORY, status, 0x2, true, 0x4000);
+        s3d_reg(0xa500, 0x78000000);
+        wait_engine();
+        CHECK(levels() == 0x30, "idle after a reset: %02x", levels());
+    }
+    std::memcpy(ref_vram(), tb->ddr.mem.data(), VRAM_BYTES);
+    // Writes that end just as the engine catches up with them: once MM8504
+    // says idle, the last one has arrived.
+    for (int i = 0; i < 400; i++) {
+        s3d_reg(0xa4d8, 0x200000);
+        s3d_reg(0xa4e4, 1024u << 16 | 1024);
+        s3d_reg(0xa504, (uint32_t) rnd(256) << 16 | (1 + (uint32_t) rnd(2)));
+        s3d_reg(0xa50c, 0);
+        s3d_reg(0xa500, 0xf0u << 17 | 2u << 27 | 3u << 25 | 0x100 | 0x20);
+        uint32_t v = 0;
+        // One write every one to three clocks; the engine takes one a clock.
+        int gap = (int) rnd(3);
+        for (int n = 1 + (int) rnd(120); n > 0; n--) {
+            s3d_reg(0xa4f0, v = rng() & 0xffffff);
+            tb->run(n > 1 ? gap : 0);
+        }
+        uint32_t level = levels();
+        for (int k = 0; k < 100000 && !(level & 0x20); k++) level = levels();
+        CHECK(level == 0x30, "idle with writes queued: %02x", level);
+        uint32_t c = mem_read_core(mmio_addr(0xa4f0), 4);
+        CHECK(c == v, "idle before the last write arrived: %06x expected %06x", c, v);
+    }
+    // A fill keeps the engine busy while transfers with random data pile up
+    // behind it, past a full queue. Pauses let the queue run low.
+    int most = 0;
+    for (int round = 0; round < rounds; round++) {
+        s3d_reg(0xa4f4, rng() & 0xffffff);
+        s3d_reg(0xa4d8, 0x200000);
+        s3d_reg(0xa4e4, 1024u << 16 | 1024);
+        s3d_reg(0xa504, 1023u << 16 | (1 + (uint32_t) rnd(2000)));
+        s3d_reg(0xa50c, 0);
+        s3d_reg(0xa500, 0xf0u << 17 | 2u << 27 | 3u << 25 | 0x100 | 0x20);
+        int written = 0, pause = 0;
+        for (int t = 0, transfers = 1 + (int) rnd(12); t < transfers; t++) {
+            int w = 1 + (int) rnd(1024), h = 1 + (int) rnd(16);
+            for (int k = (int) rnd(20); k > 0; k--) s3d_reg(0xa100 + 4 * (uint32_t) rnd(48), rng());
+            start_transfer(true, 0x40000 + 0x8000 * (uint32_t) rnd(40), w, h);
+            if (chance(0.3)) pause = chance(0.5) ? 0 : 1 + (int) rnd(12);
+            for (int k = 0, n = image_dwords(w, h, 1, false, 2, 0); k < n; k++, written++) {
+                mem_write(mmio_addr(4 * (uint32_t) (k & 0x1fff)), 4, rng());
+                if (pause) tb->run((int) rnd(pause));
+                if (chance(0.01)) {
+                    tb->run((int) rnd(64));
+                    CHECK(!(levels() & 0x20) || (levels() & 0x10), "idle with writes queued: %02x", levels());
+                }
+            }
+        }
+        most = std::max(most, written);
+        wait_engine();
+        char what[32];
+        std::snprintf(what, sizeof what, "queue round %d", round);
+        int bad = vram_mismatches(what);
+        CHECK(bad == 0, "queue round %d: %d bytes differ", round, bad);
+        if (bad) break;
+        for (int i = 0; i < 48; i++) {
+            uint32_t c = mem_read_core(mmio_addr(0xa100 + 4 * i), 4), want = s3d.read(0xa100 + 4 * i);
+            CHECK(c == want, "pattern %d: %08x expected %08x", i, c, want);
+        }
+    }
+    std::printf("  %d entries, up to %d image writes in a round\n", S3D_ENTRIES, most);
 }
 
 // The CPU's linear path to video memory under random traffic, with S3d and
@@ -4612,6 +4733,7 @@ int main(int argc, char **argv) {
     else if (test == "status") test_status();
     else if (test == "s3d") test_s3d(6000);
     else if (test == "blit") test_blit(400);
+    else if (test == "queue") test_queue(12);
     else if (test == "perf") test_perf();
     else if (test == "tri") test_tri(300);
     else if (test == "perf3d") test_perf3d();

@@ -2,7 +2,9 @@ module qmtech_486 #(
     // The display: the board's VGA with its VESA extension (0), or the S3
     // ViRGE/DX with its 2D and 3D engine (1, rtl/video/virge). The video BIOS
     // in the flash's firmware area must match: SeaVGABIOS or an S3 BIOS.
-    parameter bit VIRGE = 1'b0
+    parameter bit VIRGE = 1'b0,
+    // Entries of the ViRGE's S3d FIFO: 16 on the chip.
+    parameter int VIRGE_FIFO = 4096
 ) (
     input  wire        clk50,
     output wire [2:0]  hdmi_p, hdmi_n,
@@ -514,7 +516,7 @@ module qmtech_486 #(
     );
 
     if (VIRGE) begin : virge
-        video_virge #(.WB_HZ(WB_HZ), .VRAM_BASE(VESA_VRAM_BASE[27:22])) device (
+        video_virge #(.WB_HZ(WB_HZ), .VRAM_BASE(VESA_VRAM_BASE[27:22]), .S3D_FIFO(VIRGE_FIFO)) device (
             .clk(wb_clk), .clock_ready, .cpu_reset,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr, .io_sel, .io_wdata,
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),

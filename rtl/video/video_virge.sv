@@ -22,7 +22,8 @@
 // their own rate (70 Hz in VGA's text and 320x200 modes). A reset clears it.
 module video_virge #(
     parameter int WB_HZ = 100_000_000,
-    parameter logic [27:22] VRAM_BASE = 6'h3e
+    parameter logic [27:22] VRAM_BASE = 6'h3e,
+    parameter int S3D_FIFO = 4096
 ) (
     input  wire clk, clock_ready, cpu_reset,
     output wire [7:0] crtc_start_high,
@@ -154,7 +155,7 @@ module video_virge #(
         .cyc(display_cyc), .stb(display_stb), .addr(display_addr), .stall(display_stall), .ack(display_ack)
     );
     assign ddr_addr = {VRAM_BASE, line};
-    virge #(.CLK_HZ(WB_HZ)) core (
+    virge #(.CLK_HZ(WB_HZ), .S3D_FIFO(S3D_FIFO)) core (
         .clk, .reset(cpu_reset),
         .host_valid(state == ISSUE), .host_ready, .host_space(space), .host_we(we), .host_addr(addr),
         .host_sel(sel), .host_wdata(wdata), .host_rvalid, .host_rdata, .host_hit(),

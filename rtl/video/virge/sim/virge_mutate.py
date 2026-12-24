@@ -18,14 +18,14 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-RTL = ["virge_pkg.sv", "virge_cdc.sv", "virge_fifo.sv", "virge_miu.sv", "virge_cpu_port.sv", "virge_regs.sv",
+RTL = ["virge_pkg.sv", "virge_cdc.sv", "virge_fifo.sv", "virge_queue.sv", "virge_miu.sv", "virge_cpu_port.sv", "virge_regs.sv",
        "virge_status.sv", "virge_s3d_regs.sv", "virge_s2d.sv", "virge_s3d_comb.sv", "virge_s3d_tags.sv", "virge_s3d_tex.sv", "virge_s3d.sv", "virge_vga_regs.sv", "virge_vga_mem.sv", "virge_display.sv", "virge.sv"]
 PACKAGES = ["display_pkg.sv", "view_pkg.sv", "scaler_pkg.sv", "crt_pkg.sv"]
 DISPLAY = PACKAGES + sorted(f.name for f in (ROOT / "../display").glob("*.sv") if f.name not in PACKAGES)
 RUNS = [["blit", "1", "typical"], ["perf", "1", "typical"], ["tri", "1", "typical"], ["blit", "3", "fast"],
         ["tri", "2", "slow"], ["tri", "3", "fast"], ["tri", "4", "slow"], ["tri", "5", "typical"],
         ["tri", "6", "fast"]] + \
-       [[t, "1", "typical"] for t in ("regs", "mapping", "status", "s3d", "memory", "rom", "vga")] + \
+       [[t, "1", "typical"] for t in ("regs", "mapping", "status", "s3d", "queue", "memory", "rom", "vga")] + \
        [[t, "2", "slow"] for t in ("blit", "regs", "mapping", "memory", "vga")]
 # With the faster build for the display, see the Makefile.
 DISPLAY_RUNS = [["display", "1", "typical", "480p-short"], ["display", "2", "fast", "1200p-short"],
@@ -441,7 +441,9 @@ MUTATIONS = [
     ("I/O lanes high first", "virge.sv",
      "for (int i = 3; i >= 0; i--) if (lanes_left[i]) lane = 2'(i);",
      "for (int i = 0; i < 4; i++) if (lanes_left[i]) lane = 2'(i);"),
-    ("S3d free slots off by one", "virge.sv", ".s3d_free(5'd16 - s3d_count)", ".s3d_free(5'd15 - s3d_count)"),
+    ("S3d free slots off by one", "virge.sv", "(S3D_FIFO) - s3d_count;", "(S3D_FIFO - 1) - s3d_count;"),
+    ("S3d FIFO reports 16 free with writes in it", "virge.sv", "s3d_room > 15 ? 5'd15", "s3d_room > 15 ? 5'd16"),
+    ("S3d engine idle before the deep FIFO is", "virge.sv", ".s3d_idle(s3d_drained &&", ".s3d_idle(s3d_empty &&"),
     ("S3d FIFO not reset with the engine", "virge.sv", ".reset(reset || engine_reset)", ".reset(reset)"),
 
     # S3d register file (databook 19).
@@ -474,6 +476,15 @@ MUTATIONS = [
     ("response routed to the wrong tag", "virge_miu.sv", "wire tag_we = tag_head[1];", "wire tag_we = 1'b0;"),
     ("FIFO read pointer wraps early", "virge_fifo.sv", "read_ptr == AW'(DEPTH - 1) ? '0",
      "read_ptr == AW'(DEPTH - 2) ? '0"),
+
+    ("queue: a write overtakes the ones in block RAM", "virge_queue.sv", "do_push && back_empty && !fetch_1",
+     "do_push && !fetch_1"),
+    ("queue: a write overtakes the one being fetched", "virge_queue.sv", "back_empty && !fetch_1 && !fetch_2",
+     "back_empty && !fetch_2"),
+    ("queue: fetches without room", "virge_queue.sv", "!back_empty && front_room;", "!back_empty;"),
+    ("queue: takes one too many", "virge_queue.sv", "assign full = total[AW];",
+     "assign full = total[AW] && total[0];"),
+    ("queue: fetch survives a reset", "virge_queue.sv", "                    {fetch_1, fetch_2} <= '0;\n", ""),
 
     # VGA graphics controller and sequencer on CPU accesses.
     ("chain 4 writes every plane", "virge_vga_mem.sv", "planes &= 4'b0001 << lane;", "planes &= 4'b1111;"),
@@ -576,6 +587,11 @@ def run(args, index, mutation):
             text = text.replace(before, after)
         copy.write_text(text)
     lib = (args.build / "ref" / "libvirgeref.a").resolve()
+    if file == "virge_queue.sv":
+        try:
+            return run_queue(args, name, work)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
     # Registers may only show in the display's tests.
     variants = [True] if file == "virge_display.sv" or file.startswith("display/") else [False, True]
     try:
@@ -586,6 +602,21 @@ def run(args, index, mutation):
         return f"{name}: MISSED", False
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def run_queue(args, name, work):
+    """The deep FIFO on its own (make test-queue)."""
+    build = subprocess.run(
+        [args.verilator, "--cc", "--exe", "--build", "--top-module", "virge_queue", "-Wno-fatal", "-Wno-lint", "-Wno-style",
+         "-GWIDTH=32", "-GDEPTH=64", "--Mdir", str((work / "obj").resolve()), "-CFLAGS", "-O2 -std=c++20 -DDEPTH=64",
+         str(work / "virge_queue.sv"), str(work / "virge_fifo.sv"), str(HERE / "virge_queue_tb.cpp")],
+        capture_output=True, text=True)
+    if build.returncode != 0:
+        return f"{name}: build failed\n{build.stderr[-2000:]}", False
+    result = subprocess.run([str(work / "obj" / "Vvirge_queue")], capture_output=True, text=True, timeout=600)
+    if result.returncode != 0:
+        return f"{name}: caught by {result.stdout.strip()}", True
+    return f"{name}: MISSED", False
 
 
 def build_and_run(args, name, work, files, lib, display):

@@ -16,7 +16,7 @@
 VERILATOR ?= verilator
 VIVADO ?= $(firstword $(wildcard $(HOME)/AMD/*/Vivado/bin/vivado) vivado)
 BUILD := build
-RTL := virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_miu.sv virge_cpu_port.sv virge_regs.sv virge_status.sv \
+RTL := virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_queue.sv virge_miu.sv virge_cpu_port.sv virge_regs.sv virge_status.sv \
        virge_s3d_regs.sv virge_s2d.sv virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d_tex.sv virge_s3d.sv virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv
 DISPLAY_PKG := ../hdmi/hdmi_pkg.sv $(addprefix ../display/,display_pkg.sv view_pkg.sv scaler_pkg.sv crt_pkg.sv)
 RTL := $(DISPLAY_PKG) $(filter-out $(DISPLAY_PKG),$(sort $(wildcard ../display/*.sv))) $(RTL)
@@ -34,23 +34,36 @@ REF_SELFTEST := $(BUILD)/ref/virge_ref_selftest
 REF_CFLAGS := -O2 -std=gnu11 -w -I$(abspath $(REF_DIR))/86box/src/include -I$(abspath $(REF_DIR))/86box/src/cpu \
               -I$(abspath sim)
 
+# Entries of the S3d FIFO. The board can also be built with the chip's 16;
+# test that with S3D_FIFO=16 and a BUILD directory of its own.
+S3D_FIFO ?= 4096
+
 TB := $(BUILD)/tb/Vvirge_tb
 TB_JOBS ?= $(shell nproc)
 TB_SEEDS ?= 1 2 3 4
 TB_LATENCIES ?= fast typical slow
-TB_TESTS ?= regs mapping status s3d memory rom vga blit perf tri perf3d
+TB_TESTS ?= regs mapping status s3d queue memory rom vga blit perf tri perf3d
 # The tests of the picture. Some have less lines than real video modes, see VIDEO_MODES in
 # sim/virge_tb.cpp; test-display-full has all of them, which takes minutes.
 DISPLAY_TB := $(BUILD)/display-tb/Vvirge_tb
 DISPLAY_MODES := 480p-short 720p-short 1080p-short 1200p-short
 DISPLAY_FULL_MODES := 640x480 1280x720 1920x1080 1920x1200
 
-.PHONY: test test-display test-display-full lint mutate synth reference ref-selftest s3d-xcheck capture replay clean
+.PHONY: test test-queue test-display test-display-full lint mutate synth reference ref-selftest s3d-xcheck capture replay clean
 
-test: $(TB) test-display
+test: $(TB) test-queue test-display
 	{ for t in $(TB_TESTS); do for s in $(TB_SEEDS); do for l in $(TB_LATENCIES); do \
 	  echo "$$t $$s $$l"; done; done; done; } | \
 	    VIRGE_BIOS_DIR=bios xargs -P $(TB_JOBS) -L 1 $(TB)
+
+# The deep FIFO on its own, small enough to fill and drain often, and at its size on the board.
+QUEUE_DEPTHS := 16 32 64 4096
+test-queue: $(QUEUE_DEPTHS:%=$(BUILD)/queue-tb/%/Vvirge_queue)
+	set -e; for t in $^; do $$t; done
+$(BUILD)/queue-tb/%/Vvirge_queue: virge_queue.sv virge_fifo.sv sim/virge_queue_tb.cpp
+	mkdir -p $(@D)
+	$(VERILATOR) --cc --exe --build -O3 $(DISPLAY_LINT) --top-module virge_queue -GWIDTH=32 -GDEPTH=$* --Mdir $(@D) \
+	    -CFLAGS "-O2 -std=c++20 -DDEPTH=$*" virge_queue.sv virge_fifo.sv $(abspath sim/virge_queue_tb.cpp)
 
 display_tests = for t in display pictures; do for m in $1; do echo "$$t 1 typical $$m"; done; done
 test-display: $(DISPLAY_TB)
@@ -123,8 +136,8 @@ $(S3D_XCHECK): sim/virge_s3d_xcheck.c sim/virge_ref.h sim/virge_s3d_model.h $(BU
 
 $(TB): $(RTL) sim/virge_tb.cpp sim/virge_ref.h $(BUILD)/ref/libvirgeref.a
 	mkdir -p $(@D)
-	$(VERILATOR) --cc --exe --build -j $(TB_JOBS) -O3 $(DISPLAY_LINT) --top-module virge --public-flat-rw --Mdir $(@D)/obj \
-	    -CFLAGS "-O2 -std=c++20 -I$(abspath sim)" -LDFLAGS "$(abspath $(BUILD)/ref/libvirgeref.a)" \
+	$(VERILATOR) --cc --exe --build -j $(TB_JOBS) -O3 $(DISPLAY_LINT) --top-module virge -GS3D_FIFO=$(S3D_FIFO) --public-flat-rw --Mdir $(@D)/obj \
+	    -CFLAGS "-O2 -std=c++20 -DS3D_FIFO=$(S3D_FIFO) -I$(abspath sim)" -LDFLAGS "$(abspath $(BUILD)/ref/libvirgeref.a)" \
 	    -o Vvirge_tb $(RTL) $(abspath sim/virge_tb.cpp)
 	cp $(@D)/obj/Vvirge_tb $@
 

@@ -85,6 +85,9 @@ All three default to enabled. Each combination has its own build directory.
 For example, `make -j24 program SC55=0 MT32=0 VIRGE_3D=0` builds and loads
 a board with Sound Blaster audio, OPL3 and ViRGE 2D. It uses the regular
 ViRGE BIOS. The PCI ID stays the same, so use software rendering for 3D.
+`VIRGE_FIFO=16` gives the ViRGE the original chip's 16-entry S3d FIFO instead
+of 4096, for software that depends on its pacing. It has its own build
+directory too.
 With both synths omitted, ports `530h–53Fh` report no synth host.
 With one omitted, FP486 rejects images for that family before uploading.
 

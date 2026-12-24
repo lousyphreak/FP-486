@@ -11,7 +11,8 @@
 // The BIU follows databook Figure 15-1:
 //   - command FIFO (8): VGA and extended register writes, streams, MPC and
 //     LPB register writes, and linear-address writes to video memory;
-//   - S3d FIFO (16): S3d register writes and image transfer data;
+//   - S3d FIFO (S3D_FIFO, 16 on the chip): S3d register writes and image
+//     transfer data;
 //   - status registers (MM8504, MM850C, DMA) and PCI configuration in the BIU,
 //     reached at once.
 // Reads bypass the FIFOs. VGA, extended, MMIO-register and memory reads wait
@@ -31,7 +32,9 @@
 module virge #(
     parameter int CLK_HZ = 100_000_000,
     parameter int IDLE_FLUSH = 16,
-    parameter int OUTSTANDING = 64
+    parameter int OUTSTANDING = 64,
+    // Entries of the S3d FIFO, a power of two from 16.
+    parameter int S3D_FIFO = 4096
 ) (
     input  wire clk, reset,
     // Host.
@@ -188,12 +191,19 @@ module virge #(
     s3d_write_t s3d_in, s3d_head;
     logic s3d_push;
     wire s3d_pop, s3d_full, s3d_empty;
-    wire [4:0] s3d_count;
+    localparam int S3D_CW = $clog2(S3D_FIFO+1);
+    wire [S3D_CW-1:0] s3d_count;
     wire engine_reset;
-    virge_fifo #(.WIDTH($bits(s3d_write_t)), .DEPTH(16)) s3d_fifo (
+    virge_queue #(.WIDTH($bits(s3d_write_t)), .DEPTH(S3D_FIFO)) s3d_fifo (
         .clk, .reset(reset || engine_reset), .push(s3d_push), .push_data(s3d_in), .full(s3d_full),
         .pop(s3d_pop), .pop_data(s3d_head), .empty(s3d_empty), .count(s3d_count)
     );
+
+    // MM8504 can report 0-16 free slots. Drivers take 16 to mean that the FIFO
+    // is empty, so a deeper one reports 15 at most while anything is in it.
+    wire s3d_drained = s3d_count == 0;
+    wire [S3D_CW-1:0] s3d_room = S3D_CW'(S3D_FIFO) - s3d_count;
+    wire [4:0] s3d_free = s3d_drained ? 5'd16 : s3d_room > 15 ? 5'd15 : s3d_room[4:0];
 
     // Register writes queued in the command FIFO or being executed. Every
     // decode waits for them.
@@ -420,15 +430,15 @@ module virge #(
 
     // ---------------------------------------------------------------- status
     wire engine_hold;
-    wire s3d_empty_event = s3d_pop && s3d_count == 5'd1 && !s3d_push;
+    wire s3d_empty_event = s3d_pop && s3d_count == 1 && !s3d_push;
     wire cmd_empty_event = cmd_pop && cmd_count == 4'd1 && !cmd_push;
     virge_status status_regs (
         .clk, .reset,
         .write(status_write), .addr(state == H_IDLE ? host_addr[7:2] : rd_offset[7:2]),
         .sel(host_sel), .wdata(host_wdata), .rdata(status_rdata),
         .vsync_event, .s3d_done_event, .command_empty_event(cmd_empty_event),
-        .s3d_empty_event, .s3d_free(5'd16 - s3d_count), .command_free(4'd8 - cmd_count),
-        .s3d_idle(s3d_empty && !engine_busy), .int_enable(cfg.cr32[4]), .vga_irq, .irq,
+        .s3d_empty_event, .s3d_free, .command_free(4'd8 - cmd_count),
+        .s3d_idle(s3d_drained && !engine_busy), .int_enable(cfg.cr32[4]), .vga_irq, .irq,
         .engine_hold, .enhanced(), .linear_enable(linear_enable_850c)
     );
     assign engine_reset = engine_hold || cfg.cr66[1];

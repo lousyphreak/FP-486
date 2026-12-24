@@ -78,7 +78,7 @@ The core runs the original S3 86C375/86C385 BIOS, versions 1.01.03 and 2.01.16, 
 host port (PCI target semantics: config, I/O, memory, expansion ROM)
   └─ BIU: address decode, PCI config space, read bypass, ordering, interrupt status
        ├─ command FIFO 8×64 ── VGA/extended registers, linear-address writes
-       └─ S3d FIFO 16×40 ───── S3d registers, image transfer data
+       └─ S3d FIFO 4096×48 ─── S3d registers, image transfer data
   MIU / memory port controller (MM8200–MM8224)
        clients: CPU, S3d engine (and later secondary stream)
        backend: 128-bit line port to DDR3 (board) or memory model (standalone)
@@ -113,7 +113,8 @@ The board's VGA core (`vga_registers.sv`, `vga_memory.sv`) already runs a lot of
   - linear addressing through CR58–CR5A, and 64 KiB banking through CR6A;
   - VGA ports 3B0h–3DFh and their MMIO aliases at +8000h.
 - **Ordering:** reads bypass the FIFOs but wait until the relevant FIFO is empty, as the databook describes (15.3). Writes on different paths complete in no guaranteed order, like the chip.
-- **Status:** MM8504 reports the free S3d FIFO slots (bits 12–8) and engine idle (bit 13), so drivers that poll it see the same pacing as on the card.
+- **Deep S3d FIFO:** the chip's has 16 entries, about half a triangle's registers, so the CPU soon waits for the engine and the engine then waits for the CPU. The core's has 4096 by default (`S3D_FIFO`; `VIRGE_FIFO=16` in the board's Makefile gives the chip's depth). The first 16 sit in distributed RAM and the rest in block RAM behind them (`virge_queue.sv`), so a short queue is as quick as before. More work can be waiting when a program flips pages, so programs must wait for engine idle first, as on the chip.
+- **Status:** MM8504 reports the free S3d FIFO slots (bits 12–8) and engine idle (bit 13). The field can only show 0–16, and drivers take 16 to mean empty. The deep FIFO reports 16 only when it is empty, 15 while it holds something and has at least 15 free, and the real number below that.
 - **Interrupts:**
   - The vertical retrace interrupt follows CR11 and CR32.
   - The S3d engine raises interrupts for engine done, 3D done, FIFO empty and FIFO overflow. They are enabled and cleared through MM8504.
@@ -327,7 +328,7 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | File | Contents |
 |---|---|
 | `virge_pkg.sv` | Shared types: line addresses, host spaces, MIU clients and requests, FIFO entries, the configuration bundle, the S3d register file layout |
-| `virge.sv` | Top level: host port, address decode (Table 15-1), command FIFO (8 entries) and S3d FIFO (16 entries), the host read paths, the expansion ROM port |
+| `virge.sv` | Top level: host port, address decode (Table 15-1), command FIFO (8 entries) and S3d FIFO (`S3D_FIFO` entries), the host read paths, the expansion ROM port |
 | `virge_regs.sv` | SR08–SR1F, CR19–CR9F with the unlock keys, the cursor's position latch and colour stacks, PCI configuration, streams, MPC (MM8200–MM8224) and LPB registers |
 | `virge_status.sv` | MM8504 status and interrupt enables, MM850C, the DMA registers, INTA# |
 | `virge_s3d_regs.sv` | The S3d register file (A000–B57C) and colour pattern RAM, autoexecute launch, the hand-off to the engine |
@@ -337,6 +338,7 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | `virge_s3d_comb.sv` | One 3D line combiner (Z or colour): two lines being collected, a queue of finished lines for the MIU and the cache |
 | `virge_s2d.sv` | The 2D unit: span walker, span fetch with read-after-write check, line buffers, image data unpacker, pixel pipeline (ROP, clip, transparency, line masks), line write combining |
 | `virge_fifo.sv` | First-word-fall-through FIFO |
+| `virge_queue.sv` | The deep S3d FIFO: block RAM behind a short `virge_fifo.sv` |
 | `virge_cpu_port.sv` | The CPU's linear path: write-combining line, a one-line read buffer kept coherent with the CPU's writes and invalidated by other clients' writes |
 | `virge_miu.sv` | Memory interface unit: priority grant with per-client timeouts (MM8208, MM820C), line runs, up to 64 lines outstanding, in-order tagged replies |
 | `virge_vga_regs.sv` | VGA ports (attribute, sequencer, graphics, CRTC, DAC, status), the S3 locks, CRTC timing at the programmed dot clock, the retrace interrupt and start address latch (from `rtl/video/vga_registers.sv`) |
@@ -348,6 +350,7 @@ Each block gets its own Verilator testbench, and the whole core runs against ref
 | `sim/virge_s3d_xcheck.c` | Cross-check of the 3D model against 86Box's renderer on what both should draw alike (`make s3d-xcheck`) |
 | `sim/virge_ref_env.c`, `sim/virge_ref.h` | The stub environment 86Box's ViRGE runs in |
 | `sim/virge_reference_patch.py`, `sim/reference.sha256` | Patches and checksums for the pinned 86Box sources |
+| `sim/virge_queue_tb.cpp` | The deep FIFO on its own against a plain queue (`make test-queue`) |
 | `sim/virge_mutate.py` | Mutation tests |
 | `sim/virge_capture.py`, `sim/virge_capture_patch.py`, `sim/virge_capture.c`, `sim/virge_capture_mbr.asm` | Real-program capture on a patched 86Box: machine and disks, the patch, the bus capture with its snapshot, the game disk's boot sector |
 | `sim/virge_replay_pictures.py` | Side-by-side pictures from a replay |

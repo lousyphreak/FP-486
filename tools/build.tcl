@@ -1,5 +1,5 @@
 set project_dir [file normalize [file join [file dirname [info script]] ..]]
-set rtl [lassign $argv video sc55 mt32 virge_3d]
+set rtl [lassign $argv video sc55 mt32 virge_3d virge_fifo]
 
 foreach file $rtl {
     if {[file extension $file] eq ".v"} {
@@ -25,7 +25,7 @@ if {!$sc55} { lappend core_options -verilog_define NO_SC55 }
 if {!$mt32} { lappend core_options -verilog_define NO_MT32 }
 if {!$sc55 && !$mt32} { lappend core_options -verilog_define NO_SYNTH }
 if {!$virge_3d} { lappend core_options -verilog_define NO_VIRGE_3D }
-synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic VIRGE=[expr {$video eq "virge"}] {*}$core_options
+synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic VIRGE=[expr {$video eq "virge"}] -generic VIRGE_FIFO=$virge_fifo {*}$core_options
 reset_param general.maxThreads
 set_false_path -from [get_ports {pico_data[*]}]
 set_false_path -to [get_ports {pico_sck pico_cs_n pico_data[*]}]

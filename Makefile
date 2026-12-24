@@ -17,6 +17,14 @@ OMITTED := $(if $(filter 0,$(SC55)),-no-sc55)$(if $(filter 0,$(MT32)),-no-mt32)
 ifeq ($(VIDEO)-$(VIRGE_3D),virge-0)
 OMITTED := $(OMITTED)-no-3d
 endif
+# Entries of the ViRGE's S3d FIFO: 4096, or 16 as on the original chip.
+VIRGE_FIFO ?= 4096
+ifeq ($(filter 16 4096,$(VIRGE_FIFO)),)
+$(error VIRGE_FIFO must be 16 or 4096)
+endif
+ifeq ($(VIDEO)-$(VIRGE_FIFO),virge-16)
+OMITTED := $(OMITTED)-fifo16
+endif
 BITSTREAM := build/qmtech_486$(if $(filter vga,$(VIDEO)),-vga)$(OMITTED)/qmtech_486.bit
 OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
@@ -46,7 +54,7 @@ RTL := $(HDMI_PKG) $(DISPLAY_PKG) $(RTL)
 RTL += $(filter-out $(HDMI_PKG) $(DISPLAY_PKG),$(DISPLAY_RTL)) $(filter-out $(HDMI_PKG),$(sort $(wildcard rtl/video/hdmi/*.sv))) rtl/video/vga_types.sv \
        rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_memory.sv \
        rtl/video/vga_display.sv rtl/video/mmcm_settings_pkg.sv rtl/video/video_clock.sv rtl/video/video_output.sv rtl/video/video_virge.sv
-VIRGE_RTL := $(addprefix rtl/video/virge/,virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_miu.sv virge_cpu_port.sv \
+VIRGE_RTL := $(addprefix rtl/video/virge/,virge_pkg.sv virge_cdc.sv virge_fifo.sv virge_queue.sv virge_miu.sv virge_cpu_port.sv \
 	virge_regs.sv virge_status.sv virge_s3d_regs.sv virge_s2d.sv \
 	$(if $(filter 1,$(VIRGE_3D)),virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d_tex.sv virge_s3d.sv) \
 	virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv)
@@ -72,7 +80,8 @@ help:
 		'Targets:' \
 		'  bios            Build SeaBIOS + video BIOS firmware image (VIDEO=virge|vga)' \
 		'  bitstream       Build CD-ROM firmware + Kintex-7 FPGA bitstream (Vivado)' \
-		'                   Set SC55=0, MT32=0 or VIRGE_3D=0 to omit individual cores' \
+		'                   Set SC55=0, MT32=0 or VIRGE_3D=0 to omit individual cores,' \
+		'                   VIRGE_FIFO=16 for the original ViRGE FIFO depth' \
 		'  pico            Build Raspberry Pi Pico 2 W firmware (build/pico/fp486.uf2)' \
 		'  dos             Build FP486.EXE DOS utility (Open Watcom)' \
 		'  rambench        Build RAMBENCH.EXE memory benchmark (Open Watcom + NASM)' \
@@ -811,5 +820,5 @@ $(ROUTED): $(RTL) $(DDR3_RTL) rtl/memory/uberddr3-100.patch constraints/pins.xdc
 	cp $(DDR3_RTL) "$(@D)/ddr3/"
 	patch -d "$(@D)/ddr3" -p1 --batch --fuzz=0 < rtl/memory/uberddr3-100.patch
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs \
-	    "$(VIDEO)" "$(SC55)" "$(MT32)" "$(VIRGE_3D)" $(foreach file,$(RTL),"$(abspath $(file))") \
+	    "$(VIDEO)" "$(SC55)" "$(MT32)" "$(VIRGE_3D)" "$(VIRGE_FIFO)" $(foreach file,$(RTL),"$(abspath $(file))") \
 	    $(addprefix ddr3/,$(notdir $(DDR3_RTL)))
