@@ -13,6 +13,7 @@ int detail = 256, show_stats = 1;
 float stat_fps = 60;
 int ring_ready;
 static const char *now_detail;          /* replaces the caption's second line */
+static int milestone;                   /* the counter alone, once it is past a million: 1 + the frame that began */
 
 #define MAX_VERTS 4096
 static vtx sv[MAX_VERTS];
@@ -333,15 +334,29 @@ static void title_draw(float t)
 #define RINGS 21
 static void tunnel_start(void)
 {
-    static const int list[] = {TX_TUNNEL, TX_GLOW, -1};
+    static const int list[] = {TX_TUNNEL, TX_GLOW, TX_HOOP, TX_CORE, -1};
     load_textures(list);
+}
+/* The way travelled: faster in the second half */
+static float way(float t)
+{
+    float s = t - 4 * BAR;
+    return t * .20f + (s > 0 ? s * s * .00022f : 0);
+}
+/* Neon hoops, so placed that one leaves the screen on every beat. The
+ * tunnel's cross-section is a circle on the screen, so each is one rectangle. */
+#define HOOPS 9
+static u32 hoop_color(int beat)
+{
+    static const u32 pair[4][2] = {{0xff8830, 0x3098ff}, {0xff8830, 0x30b8d8}, {0xff5838, 0x3098ff}, {0xffa040, 0x6080ff}};
+    return beat & 3 ? pair[(beat >> 3) & 3][beat & 1] : 0xffe0b0;
 }
 static float path_x(float z) { return 2.1f * fsin1(z * .0131f) + 1.1f * fsin1(z * .0243f + .3f); }
 static float path_y(float z) { return 1.7f * fsin1(z * .0157f + .15f) + .8f * fsin1(z * .0291f); }
 static void tunnel_draw(float t)
 {
-    static const u32 mood[4] = {0x281058, 0x003a58, 0x58200c, 0x50104a};
-    float speed = .20f, kick = beat_pulse(t), cz = t * speed - .12f * kick, wave = since_hit(t) * 1.5f, roll = .12f * fsin1(t * .0021f) + t * .0004f;
+    static const u32 mood[4] = {0x201048, 0x002c48, 0x481c10, 0x300c44};
+    float kick = beat_pulse(t), cz = way(t) - .12f * kick, wave = since_hit(t) * 1.5f, roll = .12f * fsin1(t * .0021f) + t * .0004f;
     float x0, y0, sx, sy, cr = fcos1(roll), sr = fsin1(roll);
     int i, j, ring, first, part = (int)(t / (2 * BAR)) & 3;
     u32 fog = mix_rgb(mood[part], mood[(part + 1) & 3], smooth(.8f, 1, (float)fmod(t / (2 * BAR), 1)));
@@ -352,6 +367,9 @@ static void tunnel_draw(float t)
     static s32 circle[SEGMENTS + 1][2];
     static float fade[RINGS];
     int shifts[RINGS];
+    int beat = (int)(t / BEAT), hoop;
+    float hoop_at[HOOPS];                   /* distances */
+    u32 hoops[HOOPS];
     if (!circle[0][0]) {
         for (j = 0; j <= SEGMENTS; j++) {
             circle[j][0] = F2I(4096 * fcos1((float)j / SEGMENTS)); circle[j][1] = F2I(4096 * fsin1((float)j / SEGMENTS));
@@ -363,8 +381,11 @@ static void tunnel_draw(float t)
     clear_color(fog);
     x0 = path_x(cz); y0 = path_y(cz);
     sx = (path_x(cz + 2) - x0) * .5f; sy = (path_y(cz + 2) - y0) * .5f;
-    bits = use(TX_TUNNEL);
-    first = 0;
+    for (i = 0; i < HOOPS; i++) {
+        hoop_at[i] = way((beat + i) * BEAT) + 1.2f - cz;
+        hoops[i] = hoop_color(beat + i);
+    }
+    first = hoop = 0;
     for (i = 0; i < RINGS; i++) {
         float d = ahead[i], z = cz + d, w = 1 / d, px = path_x(z) - x0 - sx * d, py = path_y(z) - y0 - sy * d;
         float k = 16 * 360 * w, tw = z * .012f, f, light, r, g, b, wt, v = z * .25f - (float)floor(cz * .25f);
@@ -373,9 +394,15 @@ static void tunnel_draw(float t)
         wt = ww * .125f;
         /* A wave of light runs ahead from every hit. */
         f = (float)fabs(d - wave);
-        light = .46f + .85f * clampf(1 - f * .26f, 0, 1);
-        r = light * 205; g = light * 215; b = light * 262;
-        if (((int)floor(z * .125f) & 3) == 0) { r *= 1.3f; g *= .55f; b *= .38f; }
+        light = 50 + 110 * clampf(1 - f * .26f, 0, 1);
+        r = light * .8f; g = light; b = light * 1.5f;
+        /* The next hoops shine on the wall, further where the corners are far apart. */
+        while (hoop < HOOPS - 1 && hoop_at[hoop + 1] < d) hoop++;
+        for (j = hoop; j < hoop + 2 && j < HOOPS; j++) {
+            f = (hoop_at[j] - d) * (d < 5 ? 1.1f : 5.5f / d);
+            f = (300 + 120 * kick) / (255 * (1 + f * f));
+            r += f * (hoops[j] >> 16 & 255); g += f * (hoops[j] >> 8 & 255); b += f * (hoops[j] & 255);
+        }
         fog_here = F2I(fade[i] * 32640);
         middle_x = 5120 + F2I((px * cr - py * sr) * k); middle_y = 3848 - F2I((px * sr + py * cr) * k);
         cx = F2I(1.5f * k * fcos1(tw + roll)); cs = F2I(1.5f * k * fsin1(tw + roll));
@@ -399,13 +426,38 @@ static void tunnel_draw(float t)
         }
         first += SEGMENTS + 1;
     }
-    state(C_LIT_P | C_MODULATE | C_WRAP | C_NOZ | C_FOG | C_TRILINEAR | bits);
+    for (hoop = HOOPS - 1; hoop >= 0 && hoop_at[hoop] > ahead[RINGS - 1]; hoop--) ;
+    bits = 0;
     for (ring = RINGS - 2; ring >= 0; ring--) {
         vtx *n = &sv[ring * (SEGMENTS + 1)], *f = n + SEGMENTS + 1;
+        if (!bits) {
+            bits = use(TX_TUNNEL);
+            state(C_LIT_P | C_MODULATE | C_WRAP | C_NOZ | C_FOG | C_TRILINEAR | bits);
+        }
         TRI(T_DS, F2I(clampf((float)log(ahead[ring] * .55f) * 1.4427f, 0, 5) * 134217728));
         for (j = 0; j < SEGMENTS; j++) {
             tri_world_fast(&f[j], &f[j + 1], &n[j], shifts[ring], 0);
             tri_world_fast(&n[j], &f[j + 1], &n[j + 1], shifts[ring], 0);
+        }
+        /* The hoops in this stretch, before nearer walls hide them */
+        for (; hoop >= 0 && hoop_at[hoop] > ahead[ring]; hoop--) {
+            float d = hoop_at[hoop], w = 360 / d, x = path_x(cz + d) - x0 - sx * d, y = path_y(cz + d) - y0 - sy * d;
+            float size = 2 * 1.5f * w, k = (float)exp(-d * .055f);
+            u32 c = mix_rgb(fog, hoops[hoop], k);
+            if (d < 1) continue;
+            bits = use(TX_HOOP);
+            state(C_LIT | C_MODULATE | C_NOZ | C_ATEX | C_MIP | bits);
+            TRI(T_DS, F2I(clampf((float)log(128 / size) * 1.4427f, 0, 5) * 134217728));
+            flat_color(c >> 16 & 255, c >> 8 & 255, c & 255, 0);
+            sprite(CX + (x * cr - y * sr) * w, CY - (x * sr + y * cr) * w, size);
+            if (d < 16) {
+                j = (int)(255 * (1 - d * (1 / 16.0f)));
+                c = mix_rgb(c, 0xffffff, j * (1 / 255.0f));
+                use(TX_CORE);
+                flat_color(c >> 16 & 255, c >> 8 & 255, c & 255, 0);
+                sprite(CX + (x * cr - y * sr) * w, CY - (x * sr + y * cr) * w, size);
+            }
+            bits = 0;
         }
     }
     TRI(T_DS, 0);
@@ -418,7 +470,7 @@ static void tunnel_draw(float t)
     state(C_LIT | C_MODULATE | C_NOZ | C_ATEX | C_BILINEAR | bits);
     flat_color(255, 220, 160, 0);
     for (i = 0; i < 150; i++) {
-        float d = star[i].z * 24 - t * .42f, x, y, w, q = star[i].x * .5f;
+        float d = star[i].z * 24 - way(t) * 2.1f, x, y, w, q = star[i].x * .5f;
         d = d - (float)floor(d / 24) * 24 + .3f;
         w = 1 / d;
         j = F2I(d * .5f - .5f);
@@ -790,6 +842,10 @@ static void land_strip(const land_row *n, const land_row *f, int zi, int seam)
 #define WATER_ROWS 9
 #define WATER_COLUMNS 7
 static vtx water[WATER_ROWS][WATER_COLUMNS];
+/* A second, thinner surface goes over the first one and a little way up the
+ * shore. Other ripples move the other way there. */
+#define SHALLOWS 5
+static vtx shallows[SHALLOWS][WATER_COLUMNS];
 static void water_corners(float sun)
 {
     static const float at[WATER_ROWS] = {.7f, 1.6f, 2.6f, 4, 6.2f, 10, 17, 32, 63};
@@ -810,13 +866,21 @@ static void water_corners(float sun)
             o->r = far_off[step].r + path * 100; o->g = far_off[step].g + path * 66; o->b = far_off[step].b + path * 20;
             if (o->r > 32640) o->r = 32640;
             if (o->g > 32640) o->g = 32640;
+            if (i < SHALLOWS) {
+                vtx *q = &shallows[i][j];
+                d = DEPTH(x, y + .07f, z);
+                if (d < .3f) d = .3f;
+                ground_point(q, x, y + .07f, z, d, (z + cam[2] - land_v) * .25f, (x + cam[0] - land_u) * .25f);
+                q->r = o->r; q->g = o->g + 1500; q->b = o->b;
+                q->a = F2I(clampf(.62f - z * .1f, 0, .5f) * 32640);
+            }
         }
     }
 }
-static void water_strip(int i)
+static void water_strip(const vtx (*rows)[WATER_COLUMNS], int i)
 {
     int j, shift;
-    const vtx *n = water[i], *f = water[i + 1];
+    const vtx *n = rows[i], *f = rows[i + 1];
     float w = 0;
     for (j = 0; j < WATER_COLUMNS; j++) if (n[j].w > w) w = (float)n[j].w;
     shift = short_enough(w, i < 4 ? 5 : 63);
@@ -957,7 +1021,7 @@ static void terrain_draw(float t)
     bits = use(TX_WATER);
     state(C_LIT_P | C_MODULATE | C_WRAP | C_ZLESS | C_FOG | C_TRILINEAR | bits);
     TRI(T_BU, (int)(t * 320) & 0xffff); TRI(T_BV, (int)(t * 130) & 0xffff);
-    for (i = 0; i < WATER_ROWS - 1; i++) water_strip(i);
+    for (i = 0; i < WATER_ROWS - 1; i++) water_strip(water, i);
     TRI(T_BU, 0); TRI(T_BV, 0);
     bits = use(TX_ROCK);
     state(C_LIT_P | C_MODULATE | C_WRAP | C_ZLESS | C_FOG | C_TRILINEAR | bits);
@@ -966,7 +1030,11 @@ static void terrain_draw(float t)
         TRI(T_DS, F2I(clampf((float)log((d < 1 ? 1 : d) * .22f) * 1.4427f, 0, 5) * 134217728));
         land_strip(&land_rows[i], &land_rows[i + 1], row_z[i] / row_cell[i], row_cell[i] != row_cell[i + 1]);
     }
-    TRI(T_BU, 0); TRI(T_DS, 0);
+    bits = use(TX_WATER);
+    state(C_LIT_P | C_MODULATE | C_WRAP | C_ZTEST | C_ASRC | C_TRILINEAR | bits);
+    TRI(T_BU, -(int)(t * 260) & 0xffff); TRI(T_BV, (int)(t * 90) & 0xffff);
+    for (i = 0; i < SHALLOWS - 1; i++) water_strip(shallows, i);
+    TRI(T_BU, 0); TRI(T_BV, 0); TRI(T_DS, 0);
     /* The lens */
     bits = use(TX_GLOW);
     if (h > -50 && h < SW + 50) {
@@ -1015,7 +1083,7 @@ static void make_land(void)
             float h = height[z][x], dx = height[z][(x + 1) & 63] - height[z][(x + 63) & 63];
             float dz = height[(z + 1) & 63][x] - height[(z + 63) & 63][x], l = 1 / (float)sqrt(dx * dx + dz * dz + 4), light;
             u32 made = 0;
-            u32 low = h < .35f ? 0xe0b080 : 0x60804c, top = 0x8a6a58;
+            u32 low = mix_rgb(0x6a5a50, h < .35f ? 0xc89c74 : 0x60804c, smooth(-.15f, .3f, h)), top = 0x8a6a58;
             /* the low sun ahead lights slopes that face it, the sky the rest */
             light = clampf((-dz * .85f + -dx * .1f + 1.1f) * l, 0, 1);
             low = mix_rgb(low, top, smooth(1.2f, 3.0f, h + (float)fabs(dx) * .3f));
@@ -1038,10 +1106,11 @@ static float on_screen(float x, float y, float r)
     return clampf((SW / 2 + r - (float)fabs(x)) / (2 * r), 0, 1) * clampf((SH / 2 + r - (float)fabs(y)) / (2 * r), 0, 1);
 }
 /* The end of the scene: knots rain in four layers, then they wind
- * themselves into a tube of eight strands. The card reads each layer's knot from memory
- * as often as it is seen (ring.c). While it draws, the
- * CPU turns the knots for the next frame. */
-#define RAIN (5 * BAR)
+ * themselves into two ropes that go round each other. The card reads each
+ * layer's knot from memory as often as it is seen (ring.c). While it draws,
+ * the CPU turns the knots for the next frame. */
+#define RAIN (4 * BAR)                  /* with the cymbal */
+#define EVEN .25f                       /* the knots' size in the braid */
 #define DROPS 32                        /* two in each of 16 columns, 48 pixels wide */
 static packet poses[RING_OBJECTS][RING_TRIANGLES];
 static int pose_count[RING_OBJECTS], pose_shift[RING_OBJECTS];
@@ -1051,7 +1120,7 @@ static int drops, dropped;
 static const struct { float zoom; int speed, depth, map; } layer[RING_OBJECTS] = {     /* speed: pixels in 256 frames */
     {.16f, 380, 2600, TX_NEON}, {.21f, 610, 600, TX_GOLD}, {.28f, 950, -1800, TX_CHROME}, {.40f, 1430, -4600, TX_GOLD},
 };
-static float wound(float t) { return smooth(RAIN + 1.3f * BAR, RAIN + 2 * BAR, t); }
+static float wound(float t) { return smooth(RAIN + 1.2f * BAR, RAIN + 1.95f * BAR, t); }
 static void let_fall(void)
 {
     while (dropped < drops && ring_room()) {
@@ -1072,7 +1141,7 @@ static void turn_knots(float t)
         rest = wind - pose_shift[k] * 8;
         let_fall();
         rotation(r, (k & 1 ? -1 : 1) * t * .0062f, t * .0039f + k * .3f, t * .0021f);
-        mesh_transform(&small_knot, 0, r, rest * (9 / FOCAL), 0, 9.0f, swell * MIX(layer[k].zoom, .25f, even), TWIN_NONE, 0);
+        mesh_transform(&small_knot, 0, r, rest * (9 / FOCAL), 0, 9.0f, swell * MIX(layer[k].zoom, EVEN, even), TWIN_NONE, 0);
         let_fall();
         pose_count[k] = mesh_pack(&small_knot, mesh_point, poses[k], RING_TRIANGLES, &pose_area[k]);
         depth = F2I(layer[k].depth * (1 - even)) << 15;
@@ -1082,11 +1151,11 @@ static void turn_knots(float t)
 static void rain(float t)
 {
     static const int each[3] = {16, 24, DROPS};
-    int tube = F2I(256 * wound(t)), swing = F2I(158 + 22 * beat_pulse(t)), turn = F2I(t * 5), fallen = F2I(t * 16);
+    int tube = F2I(256 * wound(t)), swing = F2I(140 + 14 * beat_pulse(t)), turn = F2I(t * 5), fallen = F2I(t * 16);
     int k, i, n = each[t < RAIN + BAR ? 0 : t < RAIN + 2 * BAR ? 1 : 2] * detail / 256 * RING_OBJECTS, size[RING_OBJECTS];
     float half_wide[RING_OBJECTS];
     for (k = 0; k < RING_OBJECTS; k++) {
-        float zoom = MIX(layer[k].zoom, .25f, tube * (1 / 256.0f));
+        float zoom = MIX(layer[k].zoom, EVEN, tube * (1 / 256.0f));
         const tex *m = &textures[layer[k].map];
         ring_object(k, poses[k], pose_count[k], C_TEX | C_ZLESS | C_BILINEAR | m->bits, m->base, m->row);
         size[k] = (int)(200 * zoom) + 8; half_wide[k] = 95 * zoom;
@@ -1099,7 +1168,7 @@ static void rain(float t)
         high = SH + size[k];
         y = (fallen * (layer[k].speed + (column * 7 & 15) * 24) >> 12) + ((column * 158 + strand * 128 + k * 77 & 255) * high >> 8);
         y = y % high - (size[k] + SH) / 2;
-        y += (F2I(swing * SIN(column * 64 + (k & 1) * 32 + (strand * 4 + k) * 128 + turn)) - 18 - y) * tube >> 8;
+        y += (F2I(swing * SIN(column * 64 + (k & 1) * 32 + strand * 512 + k * 38 + turn)) - 46 - y) * tube >> 8;
         drop[i].y = (s16)y;
         drop[i].x = (s16)((column * 6 + (k & 1) * 3 + pose_shift[k]) % 96 - 48);
         stat_tris += pose_count[k];
@@ -1117,7 +1186,7 @@ static void storm_start(void)
 {
     static const int list[] = {TX_CLOUD, TX_CHROME, TX_GOLD, TX_NEON, TX_GLOW, -1};
     load_textures(list);
-    drops = dropped = 0;
+    drops = dropped = milestone = 0;
     if (ring_ready) turn_knots(RAIN);
 }
 static void storm_draw(float t)
@@ -1126,13 +1195,13 @@ static void storm_draw(float t)
      * then draws it for all the copies, each moved by five additions. They
      * start as one cloud, then part into three rings, one of each metal. */
     static const int maps[3] = {TX_CHROME, TX_GOLD, TX_NEON};
-    static const u8 steps[9] = {1, 7, 19, 45, 72, 72, 72, 72, 72};
-    static const float zooms[9] = {1.25f, 1.1f, .95f, .52f, .40f, .37f, .37f, .37f, .37f};
+    static const u8 steps[9] = {1, 7, 24, 72, 72, 72, 72, 72, 72};
+    static const float zooms[9] = {1.25f, 1.1f, .55f, .40f, .37f, .37f, .37f, .37f, .37f};
     u32 area[2];
     static copy place[2][COPIES];
     int count[2], i, k, n, bar = (int)(t / BAR), left;
     static float root[COPIES];
-    float rings = smooth(3 * BAR, 3.7f * BAR, t), swell = 1 + .05f * beat_pulse(t);
+    float rings = smooth(1.9f * BAR, 2.5f * BAR, t), swell = 1 + .05f * beat_pulse(t);
     mat3 ring;
     float in = (float)fmod(t, BAR), zoom, burst = 112 * (float)(1 - smooth(0, 20, in));
     u32 bits;
@@ -1240,11 +1309,11 @@ static void echo_cube(mat3 r, float at_x, float at_y, float at_z, float big, flo
         vtx p[4];
         static const u8 axis[6] = {2, 2, 0, 0, 1, 1};
         int light, n = axis[i];
-        float facing = -.42f * r[0][n] + .62f * r[1][n] - .66f * r[2][n];
+        float facing = -.30f * r[0][n] + .62f * r[1][n] - .72f * r[2][n];
         for (j = 0; j < 4; j++) p[j] = c[face[i][j]];
         if ((p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y) <= 0) continue;
         if (i == 0 || i == 2 || i == 5) facing = -facing;
-        light = (int)clampf(105 + 175 * facing, 70, 255) * 128;
+        light = (int)clampf(95 + 185 * facing, 95, 255) * 128;
         for (j = 0; j < 4; j++) seen[face[i][j]] = 1;
         for (j = 0; j < 4; j++) {
             float wt = p[j].w * .125f;
@@ -1268,7 +1337,7 @@ static void echo_cube(mat3 r, float at_x, float at_y, float at_z, float big, flo
             for (k = 0; k < 4; k++) {
                 const vtx *e = k & 2 ? a1 : a0;
                 p[k].x = e->x + (k & 1 ? ox : -ox); p[k].y = e->y + (k & 1 ? oy : -oy);
-                p[k].r = F2I((150 + 105 * kick) * 128); p[k].g = F2I((190 + 65 * kick) * 128); p[k].b = 32640; p[k].a = 32640;
+                p[k].r = F2I((110 + 145 * kick) * 128); p[k].g = F2I((145 + 110 * kick) * 128); p[k].b = F2I((200 + 55 * kick) * 128); p[k].a = 32640;
             }
             tri_rgba(&p[0], &p[1], &p[2]);
             tri_rgba(&p[1], &p[2], &p[3]);
@@ -1299,7 +1368,7 @@ static void echo_draw(float t)
                 float ang = q + (j == 2 ? .022f : j == 0 ? .1f : 0), rad = j == 0 ? 16 : 118;
                 p[j].x = F2I((128 + rad * fcos1(ang)) * 16); p[j].y = F2I((128 + rad * fsin1(ang)) * 16);
                 p[j].r = F2I((140 + 115 * fsin1(h)) * 128);
-                p[j].g = F2I((90 + 80 * fsin1(h + .333f)) * 128);
+                p[j].g = F2I((85 + 50 * fsin1(h + .333f)) * 128);
                 p[j].b = F2I((140 + 115 * fsin1(h + .667f)) * 128);
                 p[j].a = F2I((j == 0 ? 0 : 20 + 190 * kick) * 128);
             }
@@ -1309,7 +1378,7 @@ static void echo_draw(float t)
         state(C_LIT | C_MODULATE | C_NOZ | C_ATEX | C_BILINEAR | bits | C_DEST16);
         for (j = 0; j < 4; j++) {
             float h = t * .0024f + j * .23f, rad = 62 + 44 * fsin1(t * (.0051f + j * .0013f) + j * .3f), ang = a * (j & 1 ? -2 : 2) + j * .1f;
-            flat_color((int)(150 + 105 * fsin1(h)), (int)(110 + 90 * fsin1(h + .4f)), (int)(165 + 90 * fsin1(h + .7f)), 0);
+            flat_color((int)(150 + 105 * fsin1(h)), (int)(105 + 55 * fsin1(h + .4f)), (int)(165 + 90 * fsin1(h + .7f)), 0);
             for (i = 0; i < 6; i++) {
                 sprite(128 + rad * fcos1(ang + i / 6.0f), 128 + rad * fsin1(ang + i / 6.0f), 15 + 14 * kick + 3 * j);
                 sprite(128 + rad * fcos1(-ang + i / 6.0f), 128 + rad * fsin1(-ang + i / 6.0f), 15 + 14 * kick + 3 * j);
@@ -1323,7 +1392,7 @@ static void echo_draw(float t)
     {
         struct { float x, y, z, big; } at[SATELLITES + 1];
         int sorted[SATELLITES + 1], n = 1;
-        rotation(r, t * .0043f, t * .0031f, t * .0017f);
+        rotation(r, .07f + t * .0043f, -.065f - .025f * fsin1(t * .0021f), .03f * fsin1(t * .0017f));     /* always seen from a corner */
         at[0].x = at[0].y = 0; at[0].z = 4.3f; at[0].big = 1 + .07f * kick;
         for (i = 0; i < SATELLITES; i++) {
             /* One comes in on every second beat. */
@@ -1447,7 +1516,7 @@ const scene scenes[] = {
     {72, echo_start, echo_draw, "TEXTURE FEEDBACK", "TWO 256 X 256 BUFFERS TAKE TURNS", 1},
     {80, finale_start, finale_draw, 0, 0, 1},
 };
-const int scene_count = sizeof scenes / sizeof *scenes, demo_bars = 96;
+const int scene_count = sizeof scenes / sizeof *scenes, demo_bars = 97;      /* the last one is black, for the echo */
 
 int build_scenes(void)
 {
@@ -1466,44 +1535,60 @@ int build_scenes(void)
 
 static void caption(const scene *s, float t)
 {
+    /* Steadied, so that the digits can be read */
+    static float tris, pixels;
+    static const scene *of;
     char line[40];
-    float a = smooth(4, 24, t);
-    {
-        /* Shade under the lettering */
-        vtx p[4];
-        int i;
-        for (i = 0; i < 4; i++) {
-            p[i].x = i & 1 ? SW * 16 : 0; p[i].y = (i & 2 ? SH : 415) * 16;
-            p[i].r = p[i].b = 6 << 7; p[i].g = 0; p[i].a = i & 2 ? 215 << 7 : 0;
-        }
-        state(C_GOURAUD | C_NOZ | C_ASRC);
-        tri_rgba(&p[0], &p[1], &p[2]);
-        tri_rgba(&p[1], &p[2], &p[3]);
+    float a = smooth(4, 24, t), k = .06f;
+    int i, large = s->draw == storm_draw && milestone && t >= milestone - 1, shade = large ? 385 : 415;
+    vtx p[4];
+    if (of != s) { of = s; k = 1; stat_fps = 60.0f / s->step; }     /* not the last scene's rate */
+    tris += (stat_tris * stat_fps - tris) * k;
+    pixels += ((stat_pixels + stat_clipped) * stat_fps / 1000000 - pixels) * k;
+    /* Shade under the lettering */
+    for (i = 0; i < 4; i++) {
+        p[i].x = i & 1 ? SW * 16 : 0; p[i].y = (i & 2 ? SH : shade) * 16;
+        p[i].r = p[i].b = 6 << 7; p[i].g = 0; p[i].a = i & 2 ? 215 << 7 : 0;
     }
+    state(C_GOURAUD | C_NOZ | C_ASRC);
+    tri_rgba(&p[0], &p[1], &p[2]);
+    tri_rgba(&p[1], &p[2], &p[3]);
     text_begin();
+    i = (int)tris;
+    if (i >= 1000000) sprintf(line, "%d,%03d,%03d", i / 1000000, i / 1000 % 1000, i % 1000);
+    else sprintf(line, "%d,%03d", i / 1000, i % 1000);
+    if (large) {
+        /* It changes five times a second. Every digit is as wide as a 0, so that nothing moves. */
+        static char held[40];
+        static int tick;
+        float x = CX - text_width(0, "0,000,000 TRIANGLES/S", .92f, 2) * .5f;
+        char one[2] = {0, 0};
+        i = (int)(t / 12);
+        if (i != tick || !*held) { tick = i; strcpy(held, line); }
+        text_colors(0xffffff, 0x080410);
+        for (i = 0; held[i]; i++) {
+            float wide = text_width(0, held[i] == ',' ? "," : "0", .92f, 2);
+            *one = held[i];
+            text(0, x + (wide - text_width(0, one, .92f, 2)) * .5f, 425, one, .92f, 2);
+            x += wide + 4 * .92f + 2;
+        }
+        text(0, x, 425, " TRIANGLES/S", .92f, 2);
+        return;
+    }
     text_colors(mix_rgb(0x302040, 0xffffff, a), 0x080410);
     text(1, 18 - 30 * (1 - a), 438, s->title, 1, 1);
     text_colors(mix_rgb(0x302040, 0x80d8ff, a), 0x080410);
     text(1, 18 - 60 * (1 - a), 455, now_detail ? now_detail : s->detail, 1, 1);
     if (!show_stats) return;
-    {
-        /* Steadied, so that the digits can be read */
-        static float tris, pixels;
-        static const scene *of;
-        float k = .06f;
-        int n;
-        if (of != s) { of = s; k = 1; stat_fps = 60.0f / s->step; }     /* not the last scene's rate */
-        tris += (stat_tris * stat_fps - tris) * k;
-        pixels += ((stat_pixels + stat_clipped) * stat_fps / 1000000 - pixels) * k;
-        n = (int)tris;
-        if (n >= 1000000) sprintf(line, "%d,%03d,%03d TRIANGLES/S", n / 1000000, n / 1000 % 1000, n % 1000);
-        else sprintf(line, "%d,%03d TRIANGLES/S", n / 1000, n % 1000);
-        text_colors(0xffffff, 0x080410);
-        text(1, SW - 18 - text_width(1, line, 1, 1), 438, line, 1, 1);
-        sprintf(line, "%d.%d MPIXELS/S   %d FPS", (int)pixels, (int)(pixels * 10) % 10, (int)(stat_fps + .5f));
-        text_colors(0x80d8ff, 0x080410);
-        text(1, SW - 18 - text_width(1, line, 1, 1), 455, line, 1, 1);
-    }
+    strcat(line, " TRIANGLES/S");
+    text_colors(0xffffff, 0x080410);
+    text(1, SW - 18 - text_width(1, line, 1, 1), 438, line, 1, 1);
+    sprintf(line, "%d.%d MPIXELS/S   %d FPS", (int)pixels, (int)(pixels * 10) % 10, (int)(stat_fps + .5f));
+    text_colors(0x80d8ff, 0x080410);
+    text(1, SW - 18 - text_width(1, line, 1, 1), 455, line, 1, 1);
+    /* From the next beat on, the braid stands over its own number. */
+    if (s->draw == storm_draw && !milestone && t > RAIN + 1.9f * BAR && tris >= 1000000)
+        milestone = 1 + ((int)(t / BEAT) + 1) * BEAT;
 }
 
 static int current = -1;

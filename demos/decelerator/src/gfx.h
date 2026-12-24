@@ -38,7 +38,7 @@ float frnd(void);                       /* -1 to 1 */
 
 /* Textures live in memory and go to the card when a scene starts. */
 enum { TX_CLOUD, TX_GLOW, TX_CHROME, TX_GOLD, TX_NEON, TX_TUNNEL, TX_FLOOR, TX_ROCK, TX_WATER, TX_BLUE, TX_AMBER,
-       TX_STREET, TX_OFFICE, TX_GLASS, TX_HOMES, TX_ROOF, TX_SIGN, TX_COUNT };
+       TX_STREET, TX_OFFICE, TX_GLASS, TX_HOMES, TX_ROOF, TX_SIGN, TX_HOOP, TX_CORE, TX_COUNT };
 typedef struct {
     u8 *data;
     u32 bytes, base;                    /* base: where it is on the card */

@@ -78,10 +78,10 @@ float fbm(float u, float v, int period, int octaves)
 
 static const struct { u8 size, mip; u32 format; } kinds[TX_COUNT] = {
     /* cloud, glow, chrome, gold, neon, tunnel, floor, rock, water, blue, amber,
-     * street, office, glass, homes, roof, sign */
+     * street, office, glass, homes, roof, sign, hoop, core */
     {8, 0, F_8888}, {5, 0, F_8888}, {7, 0, F_8888}, {7, 0, F_8888}, {7, 0, F_8888}, {8, 1, F_1555},
     {7, 1, F_8888}, {8, 1, F_1555}, {7, 1, F_8888}, {5, 0, F_8888}, {5, 0, F_8888},
-    {8, 1, F_1555}, {7, 1, F_1555}, {7, 1, F_1555}, {7, 1, F_1555}, {7, 1, F_1555}, {5, 1, F_8888}
+    {8, 1, F_1555}, {7, 1, F_1555}, {7, 1, F_1555}, {7, 1, F_1555}, {7, 1, F_1555}, {5, 1, F_8888}, {7, 1, F_8888}, {7, 1, F_8888}
 };
 #ifndef HOST
 extern u8 texture_data[];               /* what make_texture() made, one after the other */

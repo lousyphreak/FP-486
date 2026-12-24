@@ -82,6 +82,16 @@ static color4 t_neon(float u, float v)
                              {.7f, 0x800880}, {.88f, 0xff30a0}, {1, 0xffc0f0}};
     return reflect_map(u, v, s, -.3f, .5f, 2.4f);
 }
+/* A neon tube bent to a circle, to be coloured by the light on it, and its white core */
+static color4 tube(float u, float v, float glow, float wide)
+{
+    float x = u * 2 - 1, y = v * 2 - 1, d = (float)fabs((float)sqrt(x * x + y * y) - .84f), g = clampf(1 - d / .15f, 0, 1);
+    color4 c = {1, 1, 1, 0};
+    c.a = clampf(g * g * glow + clampf(wide - d * 32, 0, 1), 0, 1);
+    return c;
+}
+static color4 t_hoop(float u, float v) { return tube(u, v, .75f, 1.5f); }
+static color4 t_core(float u, float v) { return tube(u, v, 0, 1); }
 static color4 t_tunnel(float u, float v)
 {
     /* Plates with seams and rivets, light strips between */
@@ -101,9 +111,10 @@ static color4 t_tunnel(float u, float v)
         float ru = (float)fabs(fu - .5f) - .38f, rv = (float)fabs(fv - .5f) - .38f, d = ru * ru + rv * rv;
         if (d < .0016f) shade *= d < .0006f ? 1.9f : .5f;
     }
-    c.r = shade * .90f; c.g = shade * .92f; c.b = shade; c.a = 1;
+    shade *= shade * .78f;
+    c.r = shade * .94f; c.g = shade * .95f; c.b = shade; c.a = 1;
     if ((iu + iv * 2) % 4 == 1 && fv > .4f && fv < .6f && fu > .15f && fu < .85f) {
-        c.r = .35f; c.g = 1; c.b = 1;
+        c.r = .55f; c.g = 1; c.b = 1;
     }
     return c;
 }
@@ -137,7 +148,7 @@ static color4 t_water(float u, float v)
     b2 = (float)fabs(fsin1(v * 3 + u * 2 + w * 1.3f));
     r = (1 - a) * .65f + (1 - b2) * .5f;
     r = clampf(r * r * 1.1f, 0, 1);
-    c.r = .42f + .58f * r; c.g = .50f + .50f * r; c.b = .62f + .38f * r; c.a = 1;
+    c.r = .48f + .42f * r; c.g = .55f + .37f * r; c.b = .66f + .28f * r; c.a = 1;
     return c;
 }
 
@@ -222,7 +233,7 @@ static color4 t_street(float u, float v)
 }
 
 static color4 (*const recipes[TX_COUNT])(float, float) = {t_cloud, t_glow, t_chrome, t_gold, t_neon, t_tunnel, t_floor, t_rock, t_water, t_blue, t_amber,
-    t_street, t_office, t_glass, t_homes, t_roof, t_sign};
+    t_street, t_office, t_glass, t_homes, t_roof, t_sign, t_hoop, t_core};
 
 int make_texture(int index)
 {

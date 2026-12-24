@@ -21,6 +21,7 @@ typedef struct {
     u8 at[4][4];                        /* x, z, height: bottom left and right, top right and left from outside */
     s32 u[4], v[4];                     /* 27-bit fractions of the texture */
     u32 gb[4], ar[4];                   /* light, packed as the card wants it */
+    u32 other_gb[4], other_ar[4];       /* and in the block's second set of colours */
     s16 climb[3], lit, square;                  /* how r, g, b change with height, if they do */
     u32 right_gb, right_r, left_gb, left_r;     /* and, in this frame, with a pixel to the right and left */
 } face;
@@ -36,13 +37,14 @@ static int directions;
 typedef struct { int first, count; u8 paint, direction; } run;
 typedef struct { run *runs; int run_count, tall; } block;
 static block blocks[KINDS];
-static u8 map[MAP][MAP];
+static u8 map[MAP][MAP], other[MAP][MAP], sunk[MAP][MAP];      /* kind, colours, how much of it is under the street */
 
 #define FACES 3000
 static face *faces;
 static int face_count;
 static struct { u16 kind; u8 paint, direction; } *tags;
 static int building;                    /* the block being built */
+static u8 ledge[KINDS][256];            /* the heights of its level faces */
 
 static int find_direction(float nx, float ny, float nz)
 {
@@ -69,13 +71,25 @@ static void light(float *c, u32 rgb, float h, float nx, float ny, float nz, int 
         c[i] = clampf(glows ? base : base * (high * moon[i] + street * lamp[i]), 0, .996f) * 32640;
     }
 }
+/* The second set of colours. It is nowhere lighter, because both share the change with height. */
+static u32 repaint(int kind, int paint, u32 rgb)
+{
+    static const u32 tint[KINDS] = {0x9cb4ff, 0xffb890, 0xffc49c, 0xb8b4c0, 0xffffff, 0x98d8e0, 0xd8d8ff, 0xffb088};
+    static const u32 sign[KINDS] = {0xa8d8ff, 0xc08850, 0x3080ff, 0, 0xc0e0ff, 0xd07040, 0, 0};
+    u32 c = 0;
+    int i;
+    if (paint == T_SIGN) return sign[kind] ? sign[kind] : rgb;
+    if (paint == T_ROOF && kind != 5) return rgb;
+    for (i = 0; i < 24; i += 8) c |= (rgb >> i & 255) * (tint[kind] >> i & 255) / 255 << i;
+    return c;
+}
 static int corner_h[4], corner_x[4], corner_z[4];
 static void add_face(int paint, u32 rgb)
 {
     face *f = &faces[face_count];
     float ax = corner_x[1] - corner_x[0], ay = corner_h[1] - corner_h[0], az = corner_z[1] - corner_z[0];
     float bx = corner_x[3] - corner_x[0], by = corner_h[3] - corner_h[0], bz = corner_z[3] - corner_z[0];
-    float nx = by * az - bz * ay, ny = bz * ax - bx * az, nz = bx * ay - by * ax, l = 1 / (float)sqrt(nx * nx + ny * ny + nz * nz), c[4][3];
+    float nx = by * az - bz * ay, ny = bz * ax - bx * az, nz = bx * ay - by * ax, l = 1 / (float)sqrt(nx * nx + ny * ny + nz * nz), c[4][3], o[4][3];
     int i, k, d;
     if (face_count == FACES) return;
     nx *= l; ny *= l; nz *= l;
@@ -85,12 +99,15 @@ static void add_face(int paint, u32 rgb)
         f->at[i][0] = (u8)corner_x[i]; f->at[i][1] = (u8)corner_z[i]; f->at[i][2] = (u8)corner_h[i]; f->at[i][3] = 0;
         f->u[i] = F2I(u * (134217728 / span[paint])); f->v[i] = F2I(v * (134217728 / span[paint]));
         light(c[i], rgb, (float)corner_h[i], nx, ny, nz, paint == T_SIGN);
+        light(o[i], repaint(building, paint, rgb), (float)corner_h[i], nx, ny, nz, paint == T_SIGN);
     }
     for (k = 0; k < 3; k++) f->climb[k] = (s16)(by ? F2I(clampf((c[3][k] - c[0][k]) / by, -32000, 32000)) : 0);
+    if (direction[d].flat) ledge[building][corner_h[0]] = 1;
     f->square = 1;
     for (k = 0; k < 4; k++) f->square &= f->at[0][k] + f->at[2][k] == f->at[1][k] + f->at[3][k];
     f->lit = (s16)(f->climb[0] | f->climb[1] | f->climb[2]);
     for (i = 0; i < 4; i++) { f->gb[i] = PACK(F2I(c[i][1]), F2I(c[i][2])); f->ar[i] = PACK(32640, F2I(c[i][0])); }
+    for (i = 0; i < 4; i++) { f->other_gb[i] = PACK(F2I(o[i][1]), F2I(o[i][2])); f->other_ar[i] = PACK(32640, F2I(o[i][0])); }
     tags[face_count].kind = (u16)building; tags[face_count].paint = (u8)paint; tags[face_count++].direction = (u8)d;
     for (i = 0; i < 4; i++) if (corner_h[i] > blocks[building].tall) blocks[building].tall = corner_h[i];
 }
@@ -188,17 +205,17 @@ static void build(int kind)
         house(LOW + 1, LOW + 1, HIGH - 1, HIGH - 1, 1, 12, T_GLASS, 0xc0e0ff, 4);
         octagon(23, 23, 11, 12, 160, T_GLASS, 0xb0e8ff, 0xa0a8c0);
         octagon(23, 23, 8, 160, 176, T_GLASS, 0xb0e8ff, 0xa0a8c0);
-        octagon(42, 42, 10, 12, 122, T_GLASS, 0xb0ffe8, 0xa0a8c0);
-        octagon(42, 42, 7, 122, 134, T_GLASS, 0xb0ffe8, 0xa0a8c0);
+        octagon(42, 42, 10, 12, 98, T_GLASS, 0xb0e8ff, 0xa0a8c0);
+        octagon(42, 42, 7, 98, 110, T_GLASS, 0xb0e8ff, 0xa0a8c0);
         for (i = 0; i < 4; i++) { octagon(23, 23, 12, 40 + i * 32, 42 + i * 32, T_SIGN, 0x40c0ff, 0x80a0c0); }
-        for (i = 0; i < 3; i++) { octagon(42, 42, 11, 34 + i * 32, 36 + i * 32, T_SIGN, 0x40ffb0, 0x80c0a0); }
+        for (i = 0; i < 2; i++) { octagon(42, 42, 11, 48 + i * 40, 50 + i * 40, T_SIGN, 0xc69862, 0x907050); }
         box(30, 30, 35, 35, 70, 78, T_GLASS, 0xffffff, 0xc0c0d0);
         box(22, 22, 24, 24, 176, 206, T_ROOF, 0xc0c8e0, 0xffffff);
         break;
     case 2:                             /* Offices around a yard */
         house(LOW + 2, LOW + 2, HIGH - 2, 24, 1, 58, T_OFFICE, 0xd0e0ff, 5);
         house(LOW + 2, 40, HIGH - 2, HIGH - 2, 1, 44, T_OFFICE, 0xd0e0ff, 5);
-        house(LOW + 2, 24, 22, 40, 1, 34, T_OFFICE, 0xd0e0ff, 3);
+        house(LOW + 2, 23, 22, 41, 1, 34, T_OFFICE, 0xd0e0ff, 3);     /* its ends inside the other two */
         for (i = 0; i < 3; i++) tree(30 + i * 8, 32, 3);
         box(30, 14, 44, 20, 58, 66, T_ROOF, 0xb0b8d0, 0xd0d8e8);
         box(28, LOW + 1, 42, LOW + 2, 40, 54, T_SIGN, 0xff3060, 0xff3060);
@@ -280,16 +297,28 @@ int make_city(void)
     }
     free(faces); free(tags);
     faces = sorted;
-    /* The tall ones stand in the middle. */
+    /* The tall ones stand in the middle. The glass pairs keep to one side of it, the
+     * finned ones to the other. Each stands as high above the street as its place
+     * allows, the rest of it below. */
     for (i = 0; i < MAP; i++)
         for (k = 0; k < MAP; k++) {
             /* Tall blocks have low ones for neighbours, which keeps the streets in sight. */
-            static const u8 tower[8] = {0, 1, 5, 0, 1, 5, 2, 7}, low[8] = {4, 6, 3, 4, 2, 6, 3, 4}, edge[8] = {3, 6, 4, 2, 3, 7, 6, 3};
+            static const u8 glass[8] = {0, 1, 2, 7, 1, 0, 5, 7}, fins[8] = {5, 0, 7, 2, 0, 7, 2, 0}, low[8] = {4, 6, 3, 4, 2, 6, 3, 4}, edge[8] = {3, 6, 4, 2, 3, 7, 6, 3};
+            static const u8 reach[KINDS] = {130, 84, 26, 0, 0, 66, 0, 44};     /* how far each kind can sink */
             int x = i - MAP / 2, z = k - MAP / 2, off = x * x + z * z, dice = rnd() >> 4 & 7, tall = (i + k & 1) && off < 90;
-            const u8 *from = tall ? tower : off < 90 ? low : edge;
+            const u8 *from = tall ? x + z > 1 ? glass : fins : off < 90 ? low : edge;
+            u32 h = (u32)i * 374761393u + (u32)k * 668265263u;
             for (p = 0; p < 7 && ((i && map[i - 1][k] == from[dice]) || (tall && i && k && map[i - 1][k - 1] == from[dice])
                 || (tall && i && map[i - 1][k + 1 & MAP - 1] == from[dice])); p++) dice = dice + 1 & 7;
             map[i][k] = from[dice];
+            h = (h ^ h >> 13) * 1274126177u; h ^= h >> 16;
+            other[i][k] = (u8)(h >> 9 & 1);
+            /* No ledge may lie in the street itself, where the two would flicker. */
+            for (p = reach[from[dice]] * (h & 255) >> 8; p; p--) {
+                const u8 *at = &ledge[from[dice]][p];
+                if (!(at[-1] | at[0] | at[1] | at[2])) break;
+            }
+            sunk[i][k] = (u8)p;
         }
     return 0;
 }
@@ -327,6 +356,18 @@ static void launch(const s32 *base, const copy *c, const copy *last)
 #else
     launch_asm(base, c, last, mm3d);
 #endif
+}
+
+/* The copies in each set of colours; the second starts from other ones. */
+static const copy *first[2], *last[2];
+static void launch_both(const s32 *base, const face *f, int a)
+{
+    launch(base, first[0], last[0]);
+    if (first[1] < last[1]) {
+        TRI(T_GBS, f->other_gb[a]); TRI(T_ARS, f->other_ar[a]);
+        launch(base, first[1], last[1]);
+    }
+    stat_tris += (last[0] - first[0]) + (last[1] - first[1]);
 }
 
 /* A face's corners on the screen, relative to its block: x in 1/65536 pixel */
@@ -381,7 +422,7 @@ static s32 set_along(const face *f, int a, s32 steep)
 }
 
 /* Set a shape up and draw the copies. Both return its area in half pixels. */
-static u32 city_triangle(int a, int b, int c, const face *f, const copy *first, const copy *last)
+static u32 city_triangle(int a, int b, int c, const face *f)
 {
     int t, h02, h01, h12;
     s32 s02, d, x, base[6];
@@ -405,8 +446,7 @@ static u32 city_triangle(int a, int b, int c, const face *f, const copy *first, 
     TRI(T_X02, s02); base[2] = (px[a] << 4) + s02;
     base[4] = row[a] - 1;
     base[5] = h01 << 16 | h12 | (d > 0 ? 0x80000000 : 0);
-    launch(base, first, last);
-    stat_tris += last - first;
+    launch_both(base, f, a);
     return (u32)((d < 0 ? -d : d) >> 8) * h02 >> 8;
 }
 /* A parallelogram as two shapes that share no scan line, because a line costs
@@ -414,7 +454,7 @@ static u32 city_triangle(int a, int b, int c, const face *f, const copy *first, 
  * and c the higher one next to it, d the top. The first shape has its long
  * edge from a to c and changes from edge a-b to b-d on the other side. The
  * second is what remains between c and d. */
-static u32 city_square(int a, const face *f, const copy *first, const copy *last)
+static u32 city_square(int a, const face *f)
 {
     int b = a + 1 & 3, c = a + 3 & 3, d = a + 2 & 3, t, h_ab, h_ac, h_bd, h_cd;
     s32 ab, ac, bd, cd, width, base[6];
@@ -434,8 +474,7 @@ static u32 city_square(int a, const face *f, const copy *first, const copy *last
     base[4] = row[a] - 1;
     t = width > 0 ? 0x80000000 : 0;
     base[5] = h_ab << 16 | h_ac - h_ab | t;
-    launch(base, first, last);
-    stat_tris += last - first;
+    launch_both(base, f, a);
     if (h_cd > 0) {
         cd = h_cd == h_ab ? ab : edge(c, d, h_cd);
         base[3] = set_along(f, c, cd);
@@ -443,8 +482,7 @@ static u32 city_square(int a, const face *f, const copy *first, const copy *last
         base[0] = base[1] = (px[b] << 4) + bd * (row[b] - row[c] + 1);
         base[4] = row[c] - 1;
         base[5] = h_cd | t;
-        launch(base, first, last);
-        stat_tris += last - first;
+        launch_both(base, f, c);
     }
     return (u32)((width < 0 ? -width : width) >> 8) * h_ac >> 7;
 }
@@ -458,8 +496,8 @@ void city_start(void)
 }
 
 #define PLACES 200
-static copy place[KINDS][PLACES], street[2][4][PLACES];
-static int places[KINDS], streets[2][4];
+static copy place[KINDS][2][PLACES], street[2][4][PLACES];
+static int places[KINDS][2], streets[2][4];
 static float shown[KINDS];              /* how many of them, counting parts, for the statistics */
 static float unit, yaw_c, yaw_s, tilt_c, tilt_s, depth, middle_x, middle_z;
 
@@ -539,22 +577,24 @@ static void find_places(void)
             /* its middle on the screen */
             float mx = sx + (ax + bx) * .5f, my = sy + (ay + by) * .5f, r = 46 * unit;
             copy *c;
+            int set = other[i & MAP - 1][j & MAP - 1], down = sunk[i & MAP - 1][j & MAP - 1];
             if (mx < -SW / 2 - r || mx > SW / 2 + r || my < -SH / 2 - r) continue;
             k = map[i & MAP - 1][j & MAP - 1];
-            if (my - (blocks[k].tall * tilt_c) * unit > SH / 2 + r) continue;
-            if (places[k] == PLACES) continue;
-            c = &place[k][places[k]++];
+            if (my - ((blocks[k].tall - down) * tilt_c) * unit > SH / 2 + r) continue;
+            if (places[k][set] == PLACES) continue;
+            c = &place[k][set][places[k][set]++];
             {
-                float high = blocks[k].tall * tilt_c * unit * .5f, half = r * tilt_s + high;    /* half its height on the screen */
+                float high = (blocks[k].tall - down) * tilt_c * unit * .5f, half = r * tilt_s + high;    /* half its height on the screen */
                 shown[k] += clampf((SW / 2 + r - (float)fabs(mx)) / (2 * r), 0, 1) * clampf((SH / 2 + half - (float)fabs(my - high)) / (2 * half), 0, 1);
             }
             c->x = F2I(sx * 1048576) + (SW / 2 << 20); c->y = F2I(sy) + SH / 2; c->z = F2I(sz * 32768) + (30000 << 15);
-            if (my > SH / 2 + r) continue;
-            {
+            if (my <= SH / 2 + r) {
                 int p = (i * 5 ^ i >> 2) & 3, q = (j * 3 ^ j >> 1) & 3;
                 if (streets[0][p] < PLACES) street[0][p][streets[0][p]++] = *c;
                 if (streets[1][q] < PLACES) street[1][q][streets[1][q]++] = *c;
             }
+            /* What is below the street, the street hides. */
+            c->y += F2I(down * tilt_c * unit); c->z += F2I(down * tilt_s * depth * 32768);
         }
     }
 }
@@ -638,8 +678,10 @@ static void city_lights(float t, int beat)
     k = F2I(clampf((4 + 12 * beat / 255.0f) * unit, 3, 60));
     light_size(k);
     flat_color(255, 50, 40, 0);
-    light_at(32, 32, 250, k, place[0], places[0]);
-    light_at(23, 23, 206, k, place[1], places[1]);
+    for (i = 0; i < 2; i++) {
+        light_at(32, 32, 250, k, place[0][i], places[0][i]);
+        light_at(23, 23, 206, k, place[1][i], places[1][i]);
+    }
 }
 
 /* unit_pixels: pixels per unit; the angles in turns; x and z: what is in the middle */
@@ -657,7 +699,7 @@ void city_draw(float x, float z, float unit_pixels, float yaw, float tilt, float
     clear_z();
     /* The streets: one rectangle, its texture turned and squeezed */
     bits = use(TX_STREET);
-    state(C_TEX | C_WRAP | C_NOZ | C_TRILINEAR | bits);
+    state(C_TEX | C_WRAP | C_ZLESS | C_TRILINEAR | bits);
     {
         float s = 134217728 / (SIDE * unit), ux = yaw_c * s, vx = -yaw_s * s, uy = -yaw_s / tilt_s * s, vy = -yaw_c / tilt_s * s;
         float u = x / SIDE, v = z / SIDE;
@@ -665,6 +707,11 @@ void city_draw(float x, float z, float unit_pixels, float yaw, float tilt, float
         {
             float n = 1 / 524288.0f;         /* 256 texels */
             TRI(T_DS, level(ux * n, vx * n, uy * n, vy * n));
+        }
+        {
+            /* The depth, so that it hides what is below: a line up, and at the lowest line */
+            s32 up_z = F2I(tilt_c / (tilt_s * unit) * depth * 32768);
+            TRI(T_ZX, 0); TRI(T_ZY, up_z); TRI(T_ZS, (30002 << 15) - up_z * (SH / 2 - 1));
         }
         quad(0, 0, SW, SH, F2I(u * 134217728 - 320 * ux - 240 * uy), F2I(v * 134217728 - 320 * vx - 240 * vy), F2I(ux), F2I(vx), F2I(uy), F2I(vy));
     }
@@ -674,7 +721,7 @@ void city_draw(float x, float z, float unit_pixels, float yaw, float tilt, float
     for (i = 0; i < directions; i++) look_at(i);
     /* Close up, few copies are drawn and much of them is outside: every eighth
      * frame counts exactly and corrects the guess for the others. */
-    for (k = i = 0; k < KINDS; k++) i += places[k];
+    for (k = i = 0; k < KINDS; k++) i += places[k][0] + places[k][1];
     exact = stat_exact && i < 60;
     if (i >= 60 || !correct) correct = correct_lights = 1;
     lights_guessed = lights_counted = 0;
@@ -684,17 +731,18 @@ void city_draw(float x, float z, float unit_pixels, float yaw, float tilt, float
         state(C_LIT | C_MODULATE | C_WRAP | C_ZLESS | C_TRILINEAR | bits);
         for (k = 0; k < KINDS; k++) {
             const run *r = blocks[k].runs, *end = r + blocks[k].run_count;
-            const copy *first = place[k], *last = first + places[k];
             u32 area = 0;
-            s32 left, right;
-            if (first == last) continue;
+            s32 left = 0x7fffffff, right = -0x7fffffff;
+            if (!(places[k][0] + places[k][1])) continue;
             /* From top to bottom, and how far they reach to the sides */
-            if (!sorted) sort_places(place[k], places[k]);
-            left = right = first->x >> 4;
-            for (; first < last; first++) {
-                s32 q = first->x >> 4;
-                if (q < left) left = q;
-                if (q > right) right = q;
+            for (i = 0; i < 2; i++) {
+                const copy *c = place[k][i], *stop = c + places[k][i];
+                if (!sorted) sort_places(place[k][i], places[k][i]);
+                for (; c < stop; c++) {
+                    s32 q = c->x >> 4;
+                    if (q < left) left = q;
+                    if (q > right) right = q;
+                }
             }
             left = (SW << 16) - left; right = -right;
             for (; r < end; r++) {
@@ -717,9 +765,13 @@ void city_draw(float x, float z, float unit_pixels, float yaw, float tilt, float
                     }
                     if (out_left == 4 || out_right == 4) continue;
                     /* Only the copies that have it on the screen */
-                    for (first = place[k], last = first + places[k]; first < last && first->y + lowest <= 0; first++) ;
-                    for (; first < last && last[-1].y + highest >= SH; last--) ;
-                    if (first == last) continue;
+                    for (i = 0; i < 2; i++) {
+                        const copy *c = place[k][i], *stop = c + places[k][i];
+                        while (c < stop && c->y + lowest <= 0) c++;
+                        while (c < stop && stop[-1].y + highest >= SH) stop--;
+                        first[i] = c; last[i] = stop;
+                    }
+                    if (first[0] == last[0] && first[1] == last[1]) continue;
                     if (f->lit) {
                         s32 g = MUL16(bent.hx, f->climb[1]), b = MUL16(bent.hx, f->climb[2]), q = MUL16(bent.hx, f->climb[0]);
                         f->right_gb = PACK(g, b); f->left_gb = PACK(-g, -b); f->right_r = q & 0xffff; f->left_r = -q & 0xffff;
@@ -729,13 +781,13 @@ void city_draw(float x, float z, float unit_pixels, float yaw, float tilt, float
                         flat = 1;
                     }
                     {
-                        u32 size = f->square ? city_square(a, f, first, last)
-                            : city_triangle(0, 1, 2, f, first, last) + city_triangle(0, 2, 3, f, first, last);
+                        u32 size = f->square ? city_square(a, f)
+                            : city_triangle(0, 1, 2, f) + city_triangle(0, 2, 3, f);
                         area += size;
                         if (exact && size) {
                             int l = px[0], r = px[0];
                             for (j = 1; j < 4; j++) { if (px[j] < l) l = px[j]; if (px[j] > r) r = px[j]; }
-                            counted += (size >> 1) * on_screen(l >> 16, r >> 16, highest, lowest, first, last);
+                            for (i = 0; i < 2; i++) counted += (size >> 1) * on_screen(l >> 16, r >> 16, highest, lowest, first[i], last[i]);
                         }
                     }
                 }

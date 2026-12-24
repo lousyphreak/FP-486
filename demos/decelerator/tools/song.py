@@ -627,6 +627,7 @@ def city(b=60):
                 d6:3 a#5:3 g5:2 d6:4 f6:4 | g6:6 f6:2 d#6:4 a#5:4 | c6:3 a5:3 c6:2 f6:4 c6:4 | e6:8 c#6:4 a5:4 |'''
     under = '''a#4:3 d5:3 d5:2 g5:6 f5:2 | d#5:3 g5:3 a#5:2 a#5:4 g5:4 | d#5:3 d#5:3 d#5:2 c5:4 d#5:4 | f#5:6 d5:2 a4:4 d5:4 |
                a#5:3 g5:3 d5:2 a#5:4 d6:4 | d#6:6 d6:2 a#5:4 g5:4 | a5:3 f5:3 a5:2 c6:4 a5:4 | c#6:8 a5:4 e5:4 |'''
+    program(LEAD, b + 4, 'Sax', 100, 60)
     tune(LEAD, b, melody, 116, gate=.95); scoop(LEAD, b, (8, 22, 48, 72, 80, 104, 112)); vibrato(LEAD, b, [(8, 14), (80, 86), (112, 120)], 55)
     tune(ECHO, b + 4, under.split('|', 4)[4], 104, gate=.92)
     pads(PAD, b, names, 60, 88); pump(PAD, b, b + 8, 70)
@@ -666,7 +667,9 @@ def feedback(b=72):
 def finale(b=80):
     """The title theme a tone higher with everybody, then the way out"""
     names = 'Em C G D Em C Am B'
-    program(LEAD, b, 'Trumpet', 118, 72); program(ECHO, b, 'FrHorn', 98, 44); program(PAD, b, 'Strings', 98)
+    # The flute has the tune first, so that the trumpet is something to come back to.
+    program(LEAD, b, 'Flute', 122, 72); program(LEAD, b + 4, 'Trumpet', 102, 72); program(LEAD, b + 8, 'Trumpet', 118, 72)
+    program(ECHO, b, 'FrHorn', 98, 44); program(PAD, b, 'Strings', 98)
     program(HIT, b, 'Chorale', 96); program(FX, b, 'Hit', 118); program(BASS, b, 'PickBass', 118)
     program(ARP, b, 'Strings3', 94, 22); pumping(ARP2, b, names + ' C D Em G C')
     boom(b); note(FX, b * 16, 5, 52, 127); note(FX, (b + 4) * 16, 5, 52, 122); note(DRUM, (b + 4) * 16, 1, CRASH, 120)
