@@ -75,6 +75,11 @@ place_design
 # The default directive left the CPU's cache hit path just short of 10 ns.
 phys_opt_design -directive AggressiveExplore
 route_design
+# Routing can leave a path or two of the same kind short again. This moves and
+# reroutes only those.
+if {[llength [get_timing_paths -quiet -delay_type max -slack_lesser_than 0 -max_paths 1]]} {
+    phys_opt_design -directive AggressiveExplore
+}
 report_timing_summary -file timing.rpt
 report_utilization -file utilization.rpt
 foreach check {max min} {
