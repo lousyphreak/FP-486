@@ -22,7 +22,7 @@ module g3d_prim (
     output wire state_ready,
     input  wire tri_valid,
     input  wire [4*g3d_pkg::SLOTW-1:0] tri_slots,
-    input  wire tri_grad, tri_rect,        // it has gradients (g3d_grad): not clipped
+    input  wire tri_grad, tri_rect,        // it is one of g3d_grad's (see sjob_t): not clipped
     input  wire [g3d_pkg::VERW-1:0] tri_version,       // of the constants, for the clipper
     output wire tri_left,                  // a triangle will not be clipped any more
     output wire [g3d_pkg::VERW-1:0] tri_left_version,
@@ -55,7 +55,7 @@ module g3d_prim (
     // Contexts
     output logic ctx_we,
     output logic [g3d_pkg::CTXW-1:0] ctx_id,
-    output g3d_pkg::ctx_t ctx,
+    output wire g3d_pkg::ctx_t ctx,
     output g3d_pkg::sctx_t sctx,
     input  wire ctx_free,
     // Work for the setup unit
@@ -106,22 +106,17 @@ module g3d_prim (
     wire [SLOTW-1:0] qa = q[0 +: SLOTW], qb = q[SLOTW +: SLOTW], qc = q[2*SLOTW +: SLOTW];
 
     // ===================================================== vertex buffer
+    // Of a vertex that is done the position is looked at once.
     logic [(1 << SLOTW)-1:0] ready;
-    (* ram_style = "distributed" *) logic [31:0] clip_x [1 << SLOTW], clip_y [1 << SLOTW], clip_z [1 << SLOTW], clip_w [1 << SLOTW];
-    always_ff @(posedge clk) begin
-        if (vs_valid && vs_reg == 3'd0) begin
-            if (vs_mask[0]) clip_x[vs_slot] <= vs_data[0];
-            if (vs_mask[1]) clip_y[vs_slot] <= vs_data[1];
-            if (vs_mask[2]) clip_z[vs_slot] <= vs_data[2];
-            if (vs_mask[3]) clip_w[vs_slot] <= vs_data[3];
-        end
-    end
+    logic coded;
+    logic [SLOTW-1:0] coded_slot;
     logic clip_alloc;
     logic [SLOTW-1:0] clip_alloc_slot;
     always_ff @(posedge clk)
-        if (reset) ready <= '0;
+        if (reset) {ready, coded} <= '0;
         else begin
-            if (vs_done) ready[vs_done_slot] <= 1'b1;
+            coded <= vs_done;
+            if (coded) ready[coded_slot] <= 1'b1;
             if (alloc_valid) ready[alloc_slot] <= 1'b0;
             if (clip_alloc) ready[clip_alloc_slot] <= 1'b0;
         end
@@ -141,6 +136,20 @@ module g3d_prim (
                 y2 && !y[31], y2 && y[31], x2 && !x[31], x2 && x[31], near};
     endfunction
 
+    wire [3:0][31:0] position;
+    for (genvar l = 0; l < 4; l++) begin : coordinate
+        g3d_table #(.W(32), .DEPTH(1 << SLOTW)) clip (
+            .clk, .we(vs_valid && vs_reg == 3'd0 && vs_mask[l]), .wa(vs_slot), .d(vs_data[l]), .ra(vs_done_slot), .q(position[l])
+        );
+    end
+    logic [9:0] code;
+    (* ram_style = "distributed" *) logic [9:0] codes [1 << SLOTW];
+    always_ff @(posedge clk) begin
+        code <= outcode(position[0], position[1], position[2], position[3]);
+        coded_slot <= vs_done_slot;
+        if (coded) codes[coded_slot] <= code;
+    end
+
     typedef enum logic [3:0] {RUN, DRAIN, FLUSH, CLEAR, C_WAIT, C_PLANE, C_READ, C_EDGE, C_JOB, C_DATA, C_NEXT, C_EMIT} state_t;
     state_t state;
     logic [SLOTW-1:0] poly [10], fresh [10];     // the polygon, and the one being made
@@ -152,9 +161,9 @@ module g3d_prim (
     wire t0_take;
     always_ff @(posedge clk)
         if (t0_take || clipping) begin
-            oa <= outcode(clip_x[ra], clip_y[ra], clip_z[ra], clip_w[ra]);
-            ob <= outcode(clip_x[rb], clip_y[rb], clip_z[rb], clip_w[rb]);
-            oc <= outcode(clip_x[qc], clip_y[qc], clip_z[qc], clip_w[qc]);
+            oa <= codes[ra];
+            ob <= codes[rb];
+            oc <= codes[qc];
         end
 
     // ============================================================== state
@@ -244,10 +253,11 @@ module g3d_prim (
         next_sctx.x1 = 11'(r[R_SCISSOR1[5:0]][11:0] - 12'd1);
         next_sctx.y1 = 11'(r[R_SCISSOR1[5:0]][27:16] - 12'd1);
     end
-    // The registers settle a clock before a triangle can use them.
+    // The registers settle a clock before a triangle can use them. They stay
+    // for two clocks from ctx_we on at least.
+    assign ctx = next_ctx;
     logic settled;
     always_ff @(posedge clk) begin
-        ctx <= next_ctx;
         sctx <= next_sctx;
         settled <= !(q_pop && !q_tri);
     end
@@ -263,7 +273,7 @@ module g3d_prim (
     wire t0_ready = q_tri && ready[qa] && ready[qb] && ready[qc] && state == RUN;
     wire t1_done;
     assign t0_take = t0_ready && (!t1_valid || t1_done);
-    wire whole = no_clip || grad1;
+    wire whole = no_clip || grad1 || rect1;
     wire reject = !whole && (oa[9:5] & ob[9:5] & oc[9:5]) != 0;
     wire [4:0] planes1 = oa[4:0] | ob[4:0] | oc[4:0];
     wire clip = !whole && !reject && planes1 != 0;
@@ -329,7 +339,7 @@ module g3d_prim (
     end
     localparam logic [SLOTW-1:0] FIRST = SLOTW'(SLOTS);
     wire [SLOTW-1:0] free_slot = FIRST + SLOTW'(free_clip);
-    // Vectors 0 (from distributed RAM), 2, 3, 4 and 5, first of the vertex
+    // Vectors 0, 2, 3, 4 and 5, first of the vertex
     // inside, then of the one outside
     logic data_phase;                      // address, then two clocks of latency
     logic [1:0] lat;
@@ -338,13 +348,23 @@ module g3d_prim (
     assign vb_take = state == C_JOB || state == C_DATA;
     assign vb_slot = beat_slot;
     assign vb_reg = vec == 0 ? 3'd0 : vec + 3'd1;
-    assign clip_data = vec == 0 ? {clip_w[beat_slot], clip_z[beat_slot], clip_y[beat_slot], clip_x[beat_slot]} : vb_data;
+    assign clip_data = vb_data;
     assign clip_data_valid = state == C_DATA && lat == 2'd3;
     assign clip_data_second = beat[0];
     assign clip_data_reg = vec;
     assign clip_data_last = beat == 4'd9;
     assign clip_plane = plane;
 
+    // Registers are written as they leave the queue, those from 34h on are commands.
+    logic [63:0] r_we;
+    always_comb begin
+        r_we = '0;
+        r_we[qr[5:0]] = q_pop && q_state && !is_table;
+    end
+    always_ff @(posedge clk)
+        for (int k = 0; k < 6'h34; k++)
+            if (reset) r[k] <= '0;
+            else if (r_we[k]) r[k] <= q[31:0];
     logic [31:0] fence_next;
     logic [4:0] planes1_q;
     always_ff @(posedge clk) begin
@@ -367,10 +387,7 @@ module g3d_prim (
             ctx_id <= current + 1'b1;
         end
         live <= live + (CTXW+1)'(open_ctx) - (CTXW+1)'(ctx_free);
-        if (q_pop && q_state && !special) begin
-            r[qr[5:0]] <= q[31:0];
-            dirty <= 1'b1;
-        end
+        if (q_pop && q_state && !special) dirty <= 1'b1;
         waiting <= waiting + 7'((issue || emit) && out_job.release_slots) - 7'(slots_released);
 
         case (state)
@@ -391,7 +408,6 @@ module g3d_prim (
                     palette_data <= q[31:0];
                     texture_invalidate <= qr[SAW-1:8] != K_FOG;
                 end else if (moves) begin
-                    r[qr[5:0]] <= q[31:0];
                     flush_start <= !clean;
                     clear_what <= '0;
                     state <= clean ? RUN : FLUSH;
@@ -500,10 +516,9 @@ module g3d_prim (
             state <= RUN;
             {t1_valid, open, live, current, waiting, clip_valid, fence, ctx_we} <= '0;
             {dirty, clean} <= 2'b11;
-            for (int k = 0; k < 64; k++) r[k] <= '0;
         end
     end
-    assign tri_left = (issue && !grad1) || (emit && (n < 4'd3 || i + 4'd2 == n));
+    assign tri_left = (issue && !grad1 && !rect1) || (emit && (n < 4'd3 || i + 4'd2 == n));
     assign clear_from = r[6'h32];
     assign clear_to = r[6'h33];
     assign clear_color = r[R_CLEAR_COLOR[5:0]];

@@ -54,110 +54,97 @@ module g3d_tmu #(
 );
     import g3d_pkg::*;
     typedef logic signed [31:0] coord_t;   // texels, 24.8
+    // What the addresses need of one: textures have up to 2048 texels. Beyond
+    // that it repeats, or is limited where the texture ends at its edge.
+    localparam int UW = 21;
 
     wire tstate_t s0;
     g3d_table #(.W($bits(tstate_t)), .DEPTH(CTX)) contexts_a (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(in_ctx), .q(s0));
 
     // ======================================================== coordinates
-    //   1 inputs      2 magnitudes    3 divisor chosen   4 its top bit    5 normalized
-    //   6-7 table     8 product       9 reciprocal       10-13 products   14-15 shifted    16 cube centre
-    //   17 pairs      18 differences  19 magnitudes      20 sorted        21 lengths       22 longest
-    //   23 top bit    24 lod          25 biased          26 limited           27 level        28-29 detail factor
-    localparam int CP = 29;
+    //   1 inputs      2 compared      3 divisor chosen   4 its top bit    5 normalized
+    //   6-7 table     8 product       9 reciprocal       10-13 products   14-15 shifted
+    //   16 cube centre, limited
+    //   16 differences   17 sorted    18 lengths         19 longest       20 top bit
+    //   21 lod        22 biased       23 limited         24 level         25-26 detail factor
+    localparam int CP = 26;
     logic [CP:1] cv;
     tstate_t s1;
-    logic [3:0] cov1;
     logic [3:0][3:0][25:0] a1;
     logic [3:0][25:0] w1;
     logic signed [9:0] de1, deq1;
     always_ff @(posedge clk) begin
         cv <= reset ? '0 : {cv[CP-1:1], in_valid};
         s1 <= s0;
-        cov1 <= in_cov;
         a1 <= in_coord;
         w1 <= in_w;
         de1 <= $signed({2'b0, in_exp}) - $signed({2'b0, in_exp_w});
         deq1 <= $signed({2'b0, in_exp}) - $signed({2'b0, in_exp_q});
     end
-    wire tstate_t s2, s5, s12, s15, s24;
-    tstate_t s2x, s25, s26, s27, s28;
-    always_comb begin
-        s2x = s2;
-        if (s2.voodoo) {s2x.logw, s2x.logh} = '0;          // its coordinates are in texels already
-    end
+    wire tstate_t s2, s5, s15, s21;
+    tstate_t s22, s23, s24, s25;
     g3d_delay #(.W($bits(tstate_t)), .N(1)) sd2 (.clk, .d(s1), .q(s2));
-    g3d_delay #(.W($bits(tstate_t)), .N(3)) sd5 (.clk, .d(s2x), .q(s5));
-    g3d_delay #(.W($bits(tstate_t)), .N(7)) sd12 (.clk, .d(s5), .q(s12));
-    g3d_delay #(.W($bits(tstate_t)), .N(3)) sd15 (.clk, .d(s12), .q(s15));
-    g3d_delay #(.W($bits(tstate_t)), .N(9)) sd24 (.clk, .d(s15), .q(s24));
-    always_ff @(posedge clk) {s25, s26, s27, s28} <= {s24, s25, s26, s27};
+    g3d_delay #(.W($bits(tstate_t)), .N(3)) sd5 (.clk, .d(s2), .q(s5));
+    g3d_delay #(.W($bits(tstate_t)), .N(10)) sd15 (.clk, .d(s5), .q(s15));
+    g3d_delay #(.W($bits(tstate_t)), .N(6)) sd21 (.clk, .d(s15), .q(s21));
+    always_ff @(posedge clk) {s22, s23, s24, s25} <= {s21, s22, s23, s24};
     wire [CTXW-1:0] ctx_end;
     g3d_delay #(.W(CTXW), .N(CP)) xd (.clk, .d(in_ctx), .q(ctx_end));
     wire [3:0] cov_end;
     g3d_delay #(.W(4), .N(CP)) vd (.clk, .d(in_cov), .q(cov_end));
 
-    coord_t u16 [4], v16 [4];
-    logic [3:0][2:0] face3;
-    wire [3:0][2:0] face16;
-    g3d_delay #(.W(12), .N(13)) fd (.clk, .d(face3), .q(face16));
+    logic [3:0][31:0] u15, v15;
+    logic [3:0][UW-1:0] u16, v16;
+    logic [3:0][2:0] face3, face16;
+    wire [3:0][2:0] face15;
+    g3d_delay #(.W(12), .N(12)) fd (.clk, .d(face3), .q(face15));
     wire [3:0][9:0] m5_index;
     wire [3:0][31:0] reciprocal7;
     for (genvar i = 0; i < 4; i += 2) begin : reciprocals
         g3d_reciprocals rom (.clk, .a0(m5_index[i]), .a1(m5_index[i + 1]), .q0(reciprocal7[i]), .q1(reciprocal7[i + 1]));
     end
     for (genvar i = 0; i < 4; i++) begin : pixel
-        // 2, 3: the divisor and the cube's face
-        logic [25:0] as, at, ar;
-        logic signed [25:0] s_2, t_2, r_2, w_2;
-        logic signed [9:0] de2, de3, de4, de5;
-        logic signed [26:0] sc3, tc3;
+        // 2, 3: the divisor and the cube's face. A negative number's magnitude
+        // is its complement, one less than it should be: that needs no adder.
+        logic signed [25:0] s_2, t_2, r_2;
+        logic [24:0] w_2;
+        logic negative2, r_most2, t_most2;
+        logic signed [9:0] de2, de3, de4;
+        logic signed [25:0] sc3, tc3;
         logic [24:0] den3, den4, m5;
-        logic [4:0] top4, top5;
+        logic [4:0] top3, top4;
         wire signed [25:0] q_or_w = s1.proj || s1.own_q ? $signed(a1[i][3]) : $signed(w1[i]);
-        function automatic logic [25:0] magnitude(input logic signed [25:0] x);
-            return x[25] ? -x : x;
+        function automatic logic [24:0] magnitude(input logic signed [25:0] x);
+            return x[24:0] ^ {25{x[25]}};
         endfunction
-        function automatic logic [24:0] limited(input logic [25:0] x);       // unsigned
-            return x[25] ? 25'h1ffffff : x == 0 ? 25'd1 : x[24:0];
-        endfunction
-        logic [4:0] top3;
         always_comb begin
             top3 = '0;
             for (int k = 0; k < 25; k++) if (den3[k]) top3 = 5'(k);
         end
+        wire on_s = s2.cube && !r_most2 && !t_most2, on_t = s2.cube && !r_most2 && t_most2, on_r = s2.cube && r_most2;
+        wire den_minus = on_s ? s_2[25] : on_t ? t_2[25] : on_r && r_2[25];
         always_ff @(posedge clk) begin
-            as <= magnitude(a1[i][0]);
-            at <= magnitude(a1[i][1]);
-            ar <= magnitude(a1[i][2]);
+            r_most2 <= magnitude(a1[i][2]) >= magnitude(a1[i][0]) && magnitude(a1[i][2]) >= magnitude(a1[i][1]);
+            t_most2 <= magnitude(a1[i][1]) >= magnitude(a1[i][0]);
             {s_2, t_2, r_2} <= {a1[i][0], a1[i][1], a1[i][2]};
-            w_2 <= q_or_w;
+            negative2 <= q_or_w[25];
+            w_2 <= q_or_w[25] ? '0 : q_or_w[24:0];         // 0 is like 1 to what follows
             de2 <= s1.own_q ? deq1 : s1.cube || s1.proj ? '0 : de1;
             // 3
             de3 <= de2;
-            if (!s2.cube) begin
-                den3 <= w_2[25] ? 25'd1 : limited(w_2);
-                {sc3, tc3} <= s2.positive && w_2[25] ? '0 : {27'(s_2), 27'(t_2)};
-                face3[i] <= '0;
-            end else if (ar >= as && ar >= at) begin
-                den3 <= limited(ar);
-                face3[i] <= r_2[25] ? 3'd5 : 3'd4;
-                sc3 <= r_2[25] ? -27'(s_2) : 27'(s_2);
-                tc3 <= -27'(t_2);
-            end else if (at >= as) begin
-                den3 <= limited(at);
-                face3[i] <= t_2[25] ? 3'd3 : 3'd2;
-                sc3 <= 27'(s_2);
-                tc3 <= t_2[25] ? -27'(r_2) : 27'(r_2);
-            end else begin
-                den3 <= limited(as);
-                face3[i] <= s_2[25] ? 3'd1 : 3'd0;
-                sc3 <= s_2[25] ? 27'(r_2) : -27'(r_2);
-                tc3 <= -27'(t_2);
-            end
+            case ({on_s || on_t, on_s || on_r})
+                2'b00: den3 <= w_2;
+                2'b01: den3 <= r_2[24:0] ^ {25{den_minus}};
+                2'b10: den3 <= t_2[24:0] ^ {25{den_minus}};
+                default: den3 <= s_2[24:0] ^ {25{den_minus}};
+            endcase
+            face3[i] <= on_s ? {2'd0, s_2[25]} : on_t ? {2'd1, t_2[25]} : on_r ? {2'd2, r_2[25]} : 3'd0;
+            sc3 <= (on_s ? r_2 : s_2) ^ {26{on_s ? !s_2[25] : on_r && r_2[25]}};
+            tc3 <= (on_t ? r_2 : t_2) ^ {26{on_t ? t_2[25] : s2.cube}};
+            if (s2.positive && negative2 && !s2.cube) {sc3, tc3} <= '0;
             // 4, 5
             {den4, top4, de4} <= {den3, top3, de3};
             m5 <= den4 << (5'd24 - top4);
-            {top5, de5} <= {top4, de4};
         end
         // 6, 7: 1 / m
         wire [31:0] t7 = reciprocal7[i];
@@ -172,110 +159,112 @@ module g3d_tmu #(
             r9 <= r8 - 21'(p8[20:10]);
         end
         // 10-13: times the coordinate
-        wire signed [26:0] sc9, tc9;
-        g3d_delay #(.W(54), .N(6)) cd9 (.clk, .d({sc3, tc3}), .q({sc9, tc9}));
+        wire signed [25:0] sc9, tc9;
+        g3d_delay #(.W(52), .N(6)) cd9 (.clk, .d({sc3, tc3}), .q({sc9, tc9}));
         wire signed [47:0] ps13, pt13;
-        g3d_mul27x21 ms (.clk, .a(sc9), .b(r9), .q(ps13));
-        g3d_mul27x21 mt (.clk, .a(tc9), .b(r9), .q(pt13));
-        // 14, 15: shifted to texels
-        wire [4:0] top12;
-        wire signed [9:0] de12;
-        g3d_delay #(.W(15), .N(7)) td12 (.clk, .d({top5, de5}), .q({top12, de12}));
-        logic signed [10:0] shu13, shv13;
-        logic [5:0] nu14, nv14;
-        coord_t u15, v15;
+        g3d_mul27x21 ms (.clk, .a(27'(sc9)), .b(r9), .q(ps13));
+        g3d_mul27x21 mt (.clk, .a(27'(tc9)), .b(r9), .q(pt13));
+        // 14, 15: shifted to texels. By how much is worked out along the way.
+        logic signed [10:0] sh5, shu6, shv6;
+        logic [5:0] nu7, nv7;
+        wire [5:0] nu13, nv13;
+        logic [2:0] nu14, nv14;
         logic signed [47:0] u14, v14;
-        logic [1:0] ru14, rv14;
-        logic [1:0] su14, sv14;
         function automatic logic [5:0] shift_of(input logic signed [10:0] x);
             return x < 0 ? 6'd0 : x > 47 ? 6'd47 : x[5:0];
         endfunction
-        wire [5:0] nu13 = shift_of(shu13), nv13 = shift_of(shv13);
         always_ff @(posedge clk) begin
-            shu13 <= 11'sd12 + 11'($signed({1'b0, top12})) - 11'(de12) - 11'($signed({1'b0, s12.logw})) + 11'($signed({1'b0, s12.cube}));
-            shv13 <= 11'sd12 + 11'($signed({1'b0, top12})) - 11'(de12) - 11'($signed({1'b0, s12.logh})) + 11'($signed({1'b0, s12.cube}));
+            sh5 <= 11'sd12 + 11'($signed({1'b0, top4})) - 11'(de4);
+            shu6 <= sh5 - 11'($signed({1'b0, s5.voodoo ? 4'd0 : s5.logw})) + 11'($signed({1'b0, s5.cube}));    // (a Voodoo's are in texels already)
+            shv6 <= sh5 - 11'($signed({1'b0, s5.voodoo ? 4'd0 : s5.logh})) + 11'($signed({1'b0, s5.cube}));
+            {nu7, nv7} <= {shift_of(shu6), shift_of(shv6)};
+        end
+        g3d_delay #(.W(12), .N(6)) nd13 (.clk, .d({nu7, nv7}), .q({nu13, nv13}));
+        // A cube's faces go from -1 to 1: no more than the texture's size
+        function automatic logic [UW-1:0] limited(input logic signed [31:0] x, input logic clamps, input logic cube, input logic [3:0] lg);
+            logic over;
+            over = clamps && x[31:UW-2] != {(34-UW){x[31]}};
+            return (over ? {x[31], 1'b1, {(UW-2){!x[31]}}} : x[UW-1:0]) + (cube ? UW'(128) << lg : '0);
+        endfunction
+        always_ff @(posedge clk) begin
             u14 <= ps13 >>> {nu13[5:3], 3'b0};
             v14 <= pt13 >>> {nv13[5:3], 3'b0};
-            {nu14, nv14} <= {nu13, nv13};
-            u15 <= 32'(u14 >>> nu14[2:0]);
-            v15 <= 32'(v14 >>> nv14[2:0]);
-            u16[i] <= u15 + (s15.cube ? 32'd128 << s15.logw : 32'd0);
-            v16[i] <= v15 + (s15.cube ? 32'd128 << s15.logh : 32'd0);
+            {nu14, nv14} <= {nu13[2:0], nv13[2:0]};
+            u15[i] <= 32'(u14 >>> nu14);
+            v15[i] <= 32'(v14 >>> nv14);
+            u16[i] <= limited(u15[i], s15.wraps == 2'd1, s15.cube, s15.logw);
+            v16[i] <= limited(v15[i], s15.wrapt == 2'd1, s15.cube, s15.logh);
         end
     end
+    always_ff @(posedge clk) face16 <= face15;
 
     // Level of detail. Differences count only within one face of a cube.
-    logic [3:0][31:0] from17, to17, d19;   // u along x, v along x, u along y, v along y
-    logic signed [31:0] d18 [4];
-    logic [3:0] on17, on18;
-    logic [1:0][31:0] hi20, lo20;
-    logic [1:0][30:0] len21;
-    logic [30:0] rho22, rho23;
-    logic [4:0] top22, top23;
-    logic signed [14:0] lod24, lod25;
-    logic none23;
+    // Magnitudes are complements here, too.
+    logic [1:0][1:0][31:0] d16;            // along x, y; of u, v
+    logic [1:0] on16;
+    logic [1:0][30:0] hi17, lo17, len18;
+    logic [30:0] rho19, rho20;
+    logic [4:0] top19, top20;
+    logic signed [14:0] lod21, lod22;
+    logic none20;
     always_comb begin
-        top22 = '0;
-        for (int k = 0; k < 31; k++) if (rho22[k]) top22 = 5'(k);
+        top19 = '0;
+        for (int k = 0; k < 31; k++) if (rho19[k]) top19 = 5'(k);
     end
-    wire [30:0] mantissa23 = rho23 << (5'd30 - top23);
-    logic [11:0] low25, high25, lod26;
-    wire below25 = lod25 < $signed({3'b0, low25}), above25 = lod25 > $signed({3'b0, high25});
-    logic linear26, linear27, two27, turn27;
-    logic [3:0] level27;
-    logic [7:0] frac27;
-    wire [3:0] nearest26 = 4'((12'(lod26[11:7]) + 12'd1) >> 1);
-    wire missing26 = s26.split && lod26[8] != s26.odd;
-    logic signed [14:0] near27;            // how much nearer than the detail's limit
-    logic [12:0] near28;
-    logic turn28;
-    logic [7:0] frac28, frac29;
-    logic [5:0] side28, side29;
+    wire [30:0] mantissa20 = rho20 << (5'd30 - top20);
+    logic [11:0] low22, high22, lod23;
+    wire below22 = lod22 < $signed({3'b0, low22}), above22 = lod22 > $signed({3'b0, high22});
+    logic linear23, linear24, two24, turn24;
+    logic [3:0] level24;
+    logic [7:0] frac24;
+    wire [3:0] nearest23 = 4'((12'(lod23[11:7]) + 12'd1) >> 1);
+    wire missing23 = s23.split && lod23[8] != s23.odd;
+    logic signed [14:0] near24;            // how much nearer than the detail's limit
+    logic [12:0] near25;
+    logic turn25;
+    logic [7:0] frac25, frac26;
+    logic [5:0] side25, side26;
     function automatic logic [11:0] limit(input logic [5:0] l);            // 4.2, at most 8
         return l > 6'd32 ? 12'h800 : {l, 6'b0};
     endfunction
+    wire same_x = face15[0] == face15[1], same_y = face15[0] == face15[2];
     always_ff @(posedge clk) begin
-        automatic logic px, py;
-        px = face16[0] == face16[1];
-        py = face16[0] == face16[2];
-        from17 <= {py ? v16[0] : v16[1], py ? u16[0] : u16[1], px ? v16[0] : v16[2], px ? u16[0] : u16[2]};
-        to17 <= {py ? v16[2] : v16[3], py ? u16[2] : u16[3], px ? v16[1] : v16[3], px ? u16[1] : u16[3]};
-        on17 <= {{2{py || face16[1] == face16[3]}}, {2{px || face16[2] == face16[3]}}};
-        on18 <= on17;
-        for (int k = 0; k < 4; k++) begin
-            d18[k] <= to17[k] - from17[k];
-            d19[k] <= !on18[k] ? '0 : d18[k][31] ? -d18[k] : d18[k];
-        end
+        d16[0][0] <= (same_x ? u15[1] : u15[3]) - (same_x ? u15[0] : u15[2]);
+        d16[0][1] <= (same_x ? v15[1] : v15[3]) - (same_x ? v15[0] : v15[2]);
+        d16[1][0] <= (same_y ? u15[2] : u15[3]) - (same_y ? u15[0] : u15[1]);
+        d16[1][1] <= (same_y ? v15[2] : v15[3]) - (same_y ? v15[0] : v15[1]);
+        on16 <= {same_y || face15[1] == face15[3], same_x || face15[2] == face15[3]};
         for (int k = 0; k < 2; k++) begin
-            automatic logic more;
-            automatic logic [32:0] sum;
-            more = d19[2*k] > d19[2*k + 1];
-            hi20[k] <= more ? d19[2*k] : d19[2*k + 1];
-            lo20[k] <= more ? d19[2*k + 1] : d19[2*k];
-            sum = 33'(hi20[k]) + 33'((34'(lo20[k]) + {1'b0, lo20[k], 1'b0}) >> 3);
-            len21[k] <= sum[32:31] != 0 ? '1 : sum[30:0];
+            automatic logic [30:0] a, b;
+            automatic logic [34:0] sum;
+            a = d16[k][0][30:0] ^ {31{d16[k][0][31]}};
+            b = d16[k][1][30:0] ^ {31{d16[k][1][31]}};
+            {hi17[k], lo17[k]} <= a > b ? {a, b} : {b, a};
+            if (!on16[k]) {hi17[k], lo17[k]} <= '0;
+            sum = 35'({hi17[k], 3'b0}) + 35'({lo17[k], 1'b0}) + 35'(lo17[k]);  // the longer one and 3/8 of the other
+            len18[k] <= sum[34] ? '1 : sum[33:3];
         end
-        rho22 <= len21[0] > len21[1] ? len21[0] : len21[1];
-        {rho23, top23, none23} <= {rho22, top22, rho22 == 0};
-        lod24 <= none23 ? -15'sd2048 : $signed({2'b0, top23, mantissa23[29:22]}) - 15'sd2048;
-        lod25 <= lod24 + 15'($signed({s24.bias, 4'b0}));
-        low25 <= s24.voodoo ? limit(s24.lodmin) : '0;
-        high25 <= s24.voodoo ? limit(s24.lodmax) : {s24.maxlevel, 8'b0};
-        // 26
-        lod26 <= below25 ? low25 : above25 ? high25 : lod25[11:0];
-        linear26 <= (s25.voodoo ? below25 : lod25 <= 0) ? s25.maglin : s25.minlin;
-        // 27
-        linear27 <= linear26;
-        level27 <= s26.voodoo ? lod26[11:8] + 4'(missing26) : s26.mip == 2'd0 ? '0 : s26.mip == 2'd1 ? nearest26 : lod26[11:8];
-        two27 <= !s26.voodoo && s26.mip == 2'd2 && lod26[7:0] != 0;
-        turn27 <= s26.flip && lod26[8];
-        frac27 <= s26.voodoo || s26.mip == 2'd2 ? lod26[7:0] : '0;
-        near27 <= $signed({s26.tdetail[13], s26.tdetail[13:8], 8'b0}) - $signed({3'b0, lod26});
-        // 28, 29
-        near28 <= near27 < 0 ? '0 : 13'((20'(near27[12:0]) << s27.tdetail[16:14]) >> 8);
-        {frac28, turn28} <= {frac27, turn27};
-        frac29 <= (!s28.voodoo || !s28.detail ? frac28 : near28 > 13'(s28.tdetail[7:0]) ? s28.tdetail[7:0] : near28[7:0]) ^ {8{s28.voodoo && turn28}};
-        {side29, side28} <= {side28, level27, linear27, two27};
+        rho19 <= len18[0] > len18[1] ? len18[0] : len18[1];
+        {rho20, top20, none20} <= {rho19, top19, rho19 == 0};
+        lod21 <= none20 ? -15'sd2048 : $signed({2'b0, top20, mantissa20[29:22]}) - 15'sd2048;
+        lod22 <= lod21 + 15'($signed({s21.bias, 4'b0}));
+        low22 <= s21.voodoo ? limit(s21.lodmin) : '0;
+        high22 <= s21.voodoo ? limit(s21.lodmax) : {s21.maxlevel, 8'b0};
+        // 23
+        lod23 <= below22 ? low22 : above22 ? high22 : lod22[11:0];
+        linear23 <= (s22.voodoo ? below22 : lod22 <= 0) ? s22.maglin : s22.minlin;
+        // 24
+        linear24 <= linear23;
+        level24 <= s23.voodoo ? lod23[11:8] + 4'(missing23) : s23.mip == 2'd0 ? '0 : s23.mip == 2'd1 ? nearest23 : lod23[11:8];
+        two24 <= !s23.voodoo && s23.mip == 2'd2 && lod23[7:0] != 0;
+        turn24 <= s23.flip && lod23[8];
+        frac24 <= s23.voodoo || s23.mip == 2'd2 ? lod23[7:0] : '0;
+        near24 <= $signed({s23.tdetail[13], s23.tdetail[13:8], 8'b0}) - $signed({3'b0, lod23});
+        // 25, 26
+        near25 <= near24 < 0 ? '0 : 13'((20'(near24[12:0]) << s24.tdetail[16:14]) >> 8);
+        {frac25, turn25} <= {frac24, turn24};
+        frac26 <= (!s25.voodoo || !s25.detail ? frac25 : near25 > 13'(s25.tdetail[7:0]) ? s25.tdetail[7:0] : near25[7:0]) ^ {8{s25.voodoo && turn25}};
+        {side26, side25} <= {side25, level24, linear24, two24};
     end
 
     // The queue between the coordinates and the addresses holds all quads
@@ -283,7 +272,7 @@ module g3d_tmu #(
     typedef struct packed {
         logic [CTXW-1:0] ctx;
         logic [3:0] cov;
-        logic [3:0][31:0] u, v;
+        logic [3:0][UW-1:0] u, v;
         logic [3:0][2:0] face;
         logic [3:0] level;
         logic [7:0] frac;                  // to the next level, or the factor for the combiners
@@ -297,10 +286,8 @@ module g3d_tmu #(
     logic sample_pop;
     logic [6:0] promised;
     assign in_room = promised < 7'(QD - 1);
-    logic [3:0][31:0] u16p, v16p;
-    always_comb for (int i = 0; i < 4; i++) {u16p[i], v16p[i]} = {u16[i], v16[i]};
-    g3d_delay #(.W(268), .N(CP - 16)) uvd (.clk, .d({u16p, v16p, face16}), .q({sample_in.u, sample_in.v, sample_in.face}));
-    assign {sample_in.ctx, sample_in.cov, sample_in.level, sample_in.linear, sample_in.two, sample_in.frac} = {ctx_end, cov_end, side29, frac29};
+    g3d_delay #(.W(8 * UW + 12), .N(CP - 16)) uvd (.clk, .d({u16, v16, face16}), .q({sample_in.u, sample_in.v, sample_in.face}));
+    assign {sample_in.ctx, sample_in.cov, sample_in.level, sample_in.linear, sample_in.two, sample_in.frac} = {ctx_end, cov_end, side26, frac26};
     g3d_fifo #(.W($bits(sample_t)), .DEPTH(QD)) samples (
         .clk, .reset, .push(cv[CP]), .din(sample_in), .pop(sample_pop), .dout(sample), .valid(sample_valid), .full(), .count()
     );
@@ -337,10 +324,11 @@ module g3d_tmu #(
     side_t b1, b2, b3, b4, b5, b6;
     tstate_t t1, t2, t3, t4;
     logic [3:0] level1, lw1, lh1, lw2, lh2, lw3, lh3, su1, sv1;
-    logic [3:0][31:0] u1, v1;
-    logic signed [31:0] u2 [4], v2 [4], u3 [4], v3 [4];
-    logic [3:0][14:0] uu0, uu1, vv0, vv1;  // wrapped texel coordinates
-    logic [3:0][7:0] fu4, fv4, fu5, fv5, fu6, fv6;
+    logic [3:0][UW-1:0] u1, v1;
+    logic signed [UW-1:0] u2 [4], v2 [4], u3 [4], v3 [4];
+    logic [3:0][10:0] uu0, uu1, vv0, vv1;  // wrapped texel coordinates
+    logic [3:0][7:0] fu4, fv4, fu5, fv5;
+    logic [3:0][8:0] fu6, fv6;             // the odd texel's part, 0 to 256
     logic [7:0] before2;                   // larger levels that are there
     logic [1:0] aspect2;
     logic [16:0] start3, start_of2;        // of the level, in texels
@@ -357,20 +345,22 @@ module g3d_tmu #(
     function automatic logic [3:0] less(input logic [3:0] a, input logic [4:0] b);
         return 5'(a) > b ? 4'(5'(a) - b) : 4'd0;
     endfunction
-    function automatic logic [14:0] wrap(input logic signed [24:0] c, input logic [3:0] lg, input logic [1:0] how);
-        logic [14:0] mask;
-        logic [24:0] top;
-        mask = 15'((16'd1 << lg) - 16'd1);
-        top = 25'(c) >> lg;                // what lies above the size
-        if (how == 2'd1) return c < 0 ? 15'd0 : top != 0 ? mask : c[14:0];
-        if (how == 2'd2 && top[0]) return ~c[14:0] & mask;
-        return c[14:0] & mask;
+    function automatic logic [10:0] wrap(input logic signed [UW-8:0] c, input logic [3:0] lg, input logic [1:0] how);
+        logic [10:0] mask;
+        logic [UW-8:0] top;
+        mask = 11'((12'd1 << lg) - 12'd1);
+        top = c >>> lg;                    // what lies above the size
+        if (how == 2'd1) return c < 0 ? 11'd0 : top != 0 ? mask : c[10:0];
+        return (c[10:0] ^ {11{how == 2'd2 && top[0]}}) & mask;
+    endfunction
+    function automatic logic [8:0] odd_part(input logic [7:0] f, input logic [1:0] parity);     // of the first and the second texel
+        return 9'((parity[0] != parity[1] ? f : 8'd0) ^ {8{parity[0]}}) + 9'(parity[0]);
     endfunction
     // 5: per pixel, the texels in the even and odd columns and rows
-    logic [3:0][1:0][14:0] col5, row5, col6, row6;
-    logic [3:0][1:0] sx5, sy5, sx6, sy6;   // parity of the two columns and rows that are filtered
+    logic [3:0][1:0][10:0] col5, row5, col6, row6;
+    logic [3:0][1:0] sx5, sy5;             // parity of the two columns and rows that are filtered
     logic [3:0][1:0] bxu5, byu5;           // the even or odd block column (row) is in use
-    logic [3:0][1:0][12:0] bx5, by5, bx6, by6;
+    logic [3:0][1:0][8:0] bx5, by5, bx6, by6;
     logic [3:0][3:0] use6;
     logic [3:0][3:0][3:0] same6;           // pixels i and j want the same block of a bank
     wire tstate_t sample_ctx;
@@ -401,8 +391,8 @@ module g3d_tmu #(
         aspect2 <= -(t1.logw[3] ? t1.logh[1:0] : t1.logw[1:0]);            // one of them is 8
         // 3
         for (int i = 0; i < 4; i++) begin
-            u3[i] <= u2[i] - (b2.linear ? 32'sd128 : 32'sd0);
-            v3[i] <= v2[i] - (b2.linear ? 32'sd128 : 32'sd0);
+            u3[i] <= u2[i] - (b2.linear ? UW'(128) : UW'(0));
+            v3[i] <= v2[i] - (b2.linear ? UW'(128) : UW'(0));
         end
         {b3, t3, lw3, lh3} <= {b2, t2, lw2, lh2};
         start3 <= start_of2;
@@ -414,10 +404,10 @@ module g3d_tmu #(
         for (int i = 0; i < 4; i++) begin
             automatic logic [1:0] ws, wt;
             {ws, wt} = t3.cube ? 4'b0101 : {t3.wraps, t3.wrapt};
-            uu0[i] <= wrap(25'(u3[i] >>> 8), lw3, ws);
-            uu1[i] <= wrap(25'(u3[i] >>> 8) + 25'(b3.linear), lw3, ws);
-            vv0[i] <= wrap(25'(v3[i] >>> 8), lh3, wt);
-            vv1[i] <= wrap(25'(v3[i] >>> 8) + 25'(b3.linear), lh3, wt);
+            uu0[i] <= wrap((UW-7)'(u3[i] >>> 8), lw3, ws);
+            uu1[i] <= wrap((UW-7)'(u3[i] >>> 8) + (UW-7)'({1'b0, b3.linear}), lw3, ws);
+            vv0[i] <= wrap((UW-7)'(v3[i] >>> 8), lh3, wt);
+            vv1[i] <= wrap((UW-7)'(v3[i] >>> 8) + (UW-7)'({1'b0, b3.linear}), lh3, wt);
             fu4[i] <= b3.linear ? u3[i][7:0] : 8'd0;
             fv4[i] <= b3.linear ? v3[i][7:0] : 8'd0;
         end
@@ -432,8 +422,8 @@ module g3d_tmu #(
             for (int k = 0; k < 2; k++) begin
                 col5[i][k] <= uu0[i][0] == 1'(k) ? uu0[i] : uu1[i];
                 row5[i][k] <= vv0[i][0] == 1'(k) ? vv0[i] : vv1[i];
-                bx5[i][k] <= uu0[i][2] == 1'(k) ? uu0[i][14:2] : uu1[i][14:2];
-                by5[i][k] <= vv0[i][2] == 1'(k) ? vv0[i][14:2] : vv1[i][14:2];
+                bx5[i][k] <= uu0[i][2] == 1'(k) ? uu0[i][10:2] : uu1[i][10:2];
+                by5[i][k] <= vv0[i][2] == 1'(k) ? vv0[i][10:2] : vv1[i][10:2];
                 bxu5[i][k] <= uu0[i][2] == 1'(k) || uu1[i][2] == 1'(k);
                 byu5[i][k] <= vv0[i][2] == 1'(k) || vv1[i][2] == 1'(k);
             end
@@ -447,7 +437,8 @@ module g3d_tmu #(
                 for (int j = 0; j < 4; j++)
                     same6[i][j][b] <= bx5[i][b & 1] == bx5[j][b & 1] && by5[i][b >> 1] == by5[j][b >> 1] && b5.face[i] == b5.face[j];
             end
-        {col6, row6, sx6, sy6, bx6, by6, fu6, fv6, b6} <= {col5, row5, sx5, sy5, bx5, by5, fu5, fv5, b5};
+        {col6, row6, bx6, by6, b6} <= {col5, row5, bx5, by5, b5};
+        for (int i = 0; i < 4; i++) {fu6[i], fv6[i]} <= {odd_part(fu5[i], sx5[i]), odd_part(fv5[i], sy5[i])};
         vl6 <= vl5;
         b6.first <= vl5.on ? 25'(vl5.first) : 25'd1 << (5'(b5.ba) + 5'(b5.bb));
     end
@@ -488,13 +479,12 @@ module g3d_tmu #(
         logic last, two, second;
         logic [7:0] frac;
         logic [3:0][1:0][1:0] col, row;    // {block's parity, the block's first or second texel of the parity}
-        logic [3:0][1:0] sx, sy;
-        logic [3:0][7:0] fu, fv;
+        logic [3:0][8:0] fu, fv;           // the odd column's and row's part
     } part_t;
     part_t part8, part9, part10;
     logic a8_valid, a9_valid, a10_valid;
     logic [3:0] on8, on9, on10;
-    logic [3:0][12:0] x8, y8;
+    logic [3:0][8:0] x8, y8;
     logic [3:0][2:0] f8;
     side_t b8;
     tstate_t t8, t9;
@@ -532,7 +522,7 @@ module g3d_tmu #(
                 part8.col[i][k] <= col6[i][k][2:1];
                 part8.row[i][k] <= row6[i][k][2:1];
             end
-            {part8.sx, part8.sy, part8.fu, part8.fv} <= {sx6, sy6, fu6, fv6};
+            {part8.fu, part8.fv} <= {fu6, fv6};
             on8 <= bank_on;
             for (int b = 0; b < 4; b++) begin
                 x8[b] <= bx6[lead[b]][b & 1];
@@ -543,11 +533,12 @@ module g3d_tmu #(
             b8 <= b6;
             t8 <= t7;
             vl8 <= vl6;
-            // 9: the block's number
+            // 9: the block's number. Nothing carries: a level begins at a multiple
+            // of its size, and so do the faces.
             a9_valid <= a8_valid;
             {part9, on9, t9, set9} <= {part8, on8, t8, set8};
             for (int b = 0; b < 4; b++)
-                block9[b] <= (25'(y8[b]) << b8.ba) + 25'(x8[b]) + b8.first + (25'(f8[b]) << (b8.top + 5'd1));
+                block9[b] <= (25'(y8[b]) << b8.ba) | 25'(x8[b]) | b8.first | (25'(f8[b]) << (b8.top + 5'd1));
             fmt9 <= fmt_of(t8);
             size9 <= vl8.on ? vl8.size : {t8.fmt4, t8.fmt} == 5'd0 ? 2'd3 : {t8.fmt4, t8.fmt} == 5'd8 ? 2'd0 : two_bytes(t8) ? 2'd2 : 2'd1;
             {narrow9, half9} <= {vl8.narrow, vl8.half};
@@ -602,8 +593,8 @@ module g3d_tmu #(
         assign hit[b] = hit0 || hit1;
         assign way[b] = hit[b] ? hit1 : !recent[s];
         wire uses = a10_go && on10[b];
-        wire [SEQ-1:0] after = way[b] ? use1[s] : use0[s];
-        wire [SEQ-1:0] age = part_seq - after;
+        wire [SEQ-1:0] used = way[b] ? use1[s] : use0[s];
+        wire [SEQ-1:0] age = part_seq - used;
         always_ff @(posedge clk) begin
             if (uses) begin
                 recent[s] <= way[b];
@@ -622,7 +613,7 @@ module g3d_tmu #(
         wire full;
         assign miss_room[b] = !full;
         g3d_fifo #(.W($bits(miss_t)), .DEPTH(8)) misses (
-            .clk, .reset, .push(uses && !hit[b]), .din(miss_t'{tag: tag10[b], lines: block_lines(tag10[b]), set: s, way: way[b], unused: age >= SEQ'(PARTS + 64), after: after}),
+            .clk, .reset, .push(uses && !hit[b]), .din(miss_t'{tag: tag10[b], lines: block_lines(tag10[b]), set: s, way: way[b], unused: age >= SEQ'(PARTS + 64), after: used}),
             .pop(mq_pop[b]), .dout(mq[b]), .valid(mq_valid[b]), .full, .count()
         );
     end
@@ -683,7 +674,8 @@ module g3d_tmu #(
     wire [2:0] m_lines = m.lines;
     localparam int LINES = 64;             // on their way from memory
     logic [6:0] line_room;
-    wire fills_full, line_pop;
+    wire fills_full;
+    logic [2:0] lines_popped;
     assign ask = order_valid && (!rd_valid || rd_ready) && !fills_full && line_room >= 7'(m_lines);
     always_comb begin
         mq_pop = '0;
@@ -697,7 +689,7 @@ module g3d_tmu #(
             rd_count <= 5'(m_lines);
             asked <= order_rest == 0 ? '0 : asked | (4'd1 << pick);
         end
-        line_room <= line_room - (ask ? 7'(m_lines) : 7'd0) + 7'(line_pop);
+        line_room <= line_room - (ask ? 7'(m_lines) : 7'd0) + 7'(lines_popped);
         if (reset) begin
             {rd_valid, asked} <= '0;
             line_room <= 7'(LINES);
@@ -710,48 +702,43 @@ module g3d_tmu #(
         .clk, .reset, .push(ask), .din(fill_t'{bank: pick, fmt: m.tag.fmt, narrow: m.tag.narrow, half: m.tag.half, upper: m.tag.at[3] && m.tag.fmt != 0, lines: m.lines, set: m.set, way: m.way, unused: m.unused, after: m.after}),
         .pop(fill_pop), .dout(fill), .valid(fill_valid), .full(fills_full), .count()
     );
-    wire [127:0] line;
-    wire line_valid;
-    g3d_fifo #(.W(128), .DEPTH(LINES)) lines (
-        .clk, .reset, .push(rsp_valid), .din(rsp_data), .pop(line_pop), .dout(line), .valid(line_valid), .full(), .count()
-    );
-    // A block's lines, then its texels: 2x2 of the same parity class a clock
-    logic l_full;                          // the block is complete
-    logic [1:0] l_count;
-    logic [3:0][127:0] l_data;
-    fill_t l;
+    // The lines, the lower and upper halves in memories of their own. A block
+    // begins with either one. Its halves are taken from there as they are
+    // needed: 2x2 texels of the same parity class a clock. With 32 bits a texel
+    // these are in two lines; the odd rows start with the other half, so that
+    // one is always a lower and one an upper half.
+    logic [$clog2(LINES)-1:0] line_in, line_out;
+    logic [$clog2(LINES):0] lines_there;
+    logic [1:0] f_step;
+    wire [SEQ-1:0] f_distance = fill.after - part_done;
+    wire f_through = fill.unused || f_distance == 0 || f_distance[SEQ-1];
+    wire f_go = f_step != 0 || (fill_valid && lines_there >= 7'(fill.lines) && f_through);
+    assign fill_pop = f_go && f_step == 2'd3;
+    assign lines_popped = fill_pop ? fill.lines : 3'd0;
+    wire f_wide = fill.fmt == 0, f_rows = two_byte_format(fill.fmt) && !fill.narrow;           // two halves for all, or for every two rows
+    wire [5:0] lower_at = line_out + (f_wide ? 6'({f_step[1], f_step[0]}) : 6'(f_rows && f_step[1]) + 6'(fill.upper));
+    wire [5:0] upper_at = line_out + (f_wide ? 6'({f_step[1], !f_step[0]}) : 6'(f_rows && f_step[1]));
+    wire [63:0] lower, upper;
+    g3d_table #(.W(64), .DEPTH(LINES)) lower_halves (.clk, .we(rsp_valid), .wa(line_in), .d(rsp_data[63:0]), .ra(lower_at), .q(lower));
+    g3d_table #(.W(64), .DEPTH(LINES)) upper_halves (.clk, .we(rsp_valid), .wa(line_in), .d(rsp_data[127:64]), .ra(upper_at), .q(upper));
     logic d_valid;
     logic [1:0] d_step;
-    logic [3:0][127:0] d_data;
+    logic [63:0] d_first, d_second;        // halves
     fill_t d;
-    wire [SEQ-1:0] l_distance = l.after - part_done;
-    wire l_through = l.unused || l_distance == 0 || l_distance[SEQ-1];
-    wire l_go = l_full && l_through && (!d_valid || d_step == 2'd3);
-    assign line_pop = fill_valid && line_valid && (!l_full || l_go);
-    assign fill_pop = line_pop && 3'(l_count) + 3'd1 == fill.lines;
     always_ff @(posedge clk) begin
-        if (l_go) l_full <= 1'b0;
-        if (line_pop) begin
-            l_data[l_count][63:0] <= fill.upper ? line[127:64] : line[63:0];
-            for (int i = 0; i < 4; i++)
-                if (2'(i) == (fill.upper ? l_count - 2'd1 : l_count)) l_data[i][127:64] <= fill.upper ? line[63:0] : line[127:64];
-            l_count <= fill_pop ? '0 : l_count + 1'b1;
-            if (fill_pop) begin
-                l_full <= 1'b1;
-                l <= fill;
-            end
-        end
-        if (d_valid) d_step <= d_step + 1'b1;
-        if (d_valid && d_step == 2'd3) d_valid <= 1'b0;
-        if (l_go) begin
-            {d_valid, d_step} <= 3'b100;
-            d <= l;
-            d_data <= l_data;
-        end
-        if (reset) {l_full, l_count, d_valid} <= '0;
+        {d_second, d_first} <= fill.upper ? {lower, upper} : {upper, lower};
+        {d, d_step, d_valid} <= {fill, f_step, f_go && !reset};
+        f_step <= f_step + 2'(f_go);
+        line_in <= line_in + 6'(rsp_valid);
+        line_out <= line_out + 6'(lines_popped);
+        lines_there <= lines_there + 7'(rsp_valid) - 7'(lines_popped);
+        if (reset) {f_step, line_in, line_out, lines_there} <= '0;
     end
 
     // =============================================================== decode
+    function automatic logic two_byte_format(input logic [4:0] f);
+        return f == 5'd1 || f == 5'd2 || f == 5'd3 || f == 5'd6 || f == 5'd19 || f[4:2] == 3'b111;
+    endfunction
     //   1 the texel's bits   2-3 palette, blend of the compressed colours   4 in 32 bits
     function automatic logic [23:0] rgb565(input logic [15:0] c);
         return {c[15:11], c[15:13], c[10:5], c[10:9], c[4:0], c[4:2]};
@@ -766,6 +753,7 @@ module g3d_tmu #(
     endfunction
     logic [3:0] dv;
     fill_t d1, d2, d3, d4;
+    logic wide2, wide3, wide4;             // 32 bits a texel: other steps in the odd rows
     logic [1:0] st1, st2, st3, st4;
     // Compressed colours: the ends and the two between them
     logic [23:0] ca1, cb1;
@@ -781,22 +769,19 @@ module g3d_tmu #(
     logic six2;
     logic [3:0][31:0] texel4;
     wire [3:0][31:0] pal3;
-    wire [127:0] code = d_data[0];
-    wire [63:0] color_half = d.fmt == 5'd8 ? code[63:0] : code[127:64];
+    wire [127:0] code = {d_second, d_first};
+    wire [63:0] color_half = d.fmt == 5'd8 ? d_first : d_second;
     always_ff @(posedge clk) begin
         dv <= reset ? '0 : {dv[2:0], d_valid};
         {d1, st1} <= {d, d_step};
         for (int k = 0; k < 4; k++) begin  // the texel in column {step[0], k[0]}, row {step[1], k[1]}
             automatic logic [3:0] n;
-            automatic logic [127:0] row;
+            automatic logic half;
             n = d.narrow ? {1'b0, d_step[1] || d.half, k[1], k[0]} : {d_step[1], k[1], d_step[0], k[0]};
-            row = d_data[n[3:2]];
-            casez (d.fmt)
-                5'd0: raw1[k] <= row[32*n[1:0] +: 32];
-                5'd1, 5'd2, 5'd3, 5'd6, 5'd19, 5'b111??: raw1[k] <= {16'b0, d_data[{1'b0, n[3]}][16*n[2:0] +: 16]};
-                5'd9: raw1[k] <= {28'b0, code[4*n +: 4]};
-                default: raw1[k] <= {24'b0, code[8*n +: 8]};
-            endcase
+            half = d.fmt == 0 ? d_step[0] ^ k[1] : n[2];
+            raw1[k][31:16] <= code[64*(d_step[0] ^ k[1]) + 32*k[0] + 16 +: 16];
+            raw1[k][15:0] <= code[64*half + 16*(d.fmt == 0 ? {k[0], 1'b0} : n[1:0]) +: 16];
+            if (d.fmt != 0 && !two_byte_format(d.fmt)) raw1[k][7:0] <= d.fmt == 5'd9 ? {4'b0, code[4*n +: 4]} : code[8*n +: 8];
             ci1[k] <= color_half[32 + 2*n +: 2];
             ai1[k] <= code[16 + 3*n +: 3];
         end
@@ -839,6 +824,7 @@ module g3d_tmu #(
         end
         // 4
         {d4, st4} <= {d3, st3};
+        {wide2, wide3, wide4} <= {d1.fmt == 0, wide2, wide3};
         for (int k = 0; k < 4; k++) begin
             automatic logic [31:0] r;
             automatic logic [23:0] mix;
@@ -872,7 +858,7 @@ module g3d_tmu #(
     logic [3:0] done5;
 
     // =============================================================== filter
-    //   1 addresses   2-3 texels read   4 texels in place   then 3 times 4 clocks of interpolation
+    //   1 addresses   2-3 texels read   4 texels in place   then 3 times 2 clocks of interpolation
     wire [5:0] out_count;
     logic [5:0] results;                   // promised to the output queue
     assign part_go = parts_valid && results < 6'd32 &&
@@ -907,72 +893,85 @@ module g3d_tmu #(
     end
     for (genvar i = 0; i < 4; i++) begin : copy
         for (genvar k = 0; k < 4; k++) begin : parity
-            g3d_ram #(.W(32), .DEPTH(1 << (SETB + 5))) ram (.clk, .we(dv[3]), .wa({d4.bank, d4.set, d4.way, st4}), .d(texel4[k]),
+            g3d_ram #(.W(32), .DEPTH(1 << (SETB + 5))) ram (.clk, .we(dv[3]), .wa({d4.bank, d4.set, d4.way, st4[1], st4[0] ^ (wide4 && k >= 2)}), .d(texel4[k]),
                                                            .ra(ra1[i][k]), .q(tq3[i][k]));
         end
     end
-    logic [3:0][3:0][31:0] tx4;            // pixel, {row, column}
-    logic [3:0][7:0] fu4f, fv4f;
+    // Even and odd columns and rows stay where they are: only the parts of
+    // the two in the result depend on which one is first.
+    logic [3:0][3:0][31:0] tx4;            // pixel, parity {row, column}
+    logic [3:0][8:0] fu4f, fv4f, fv5f, fv6f;
     logic [7:0] frac4;
     logic two4, second4;
     always_ff @(posedge clk) begin
         r4v <= r3v && r3.last && !reset;
-        for (int i = 0; i < 4; i++) if (r3v && r3.goes[i])
-            for (int k = 0; k < 4; k++) tx4[i][k] <= tq3[i][{r3.sy[i][k >> 1], r3.sx[i][k & 1]}];
+        for (int i = 0; i < 4; i++) if (r3v && r3.goes[i]) tx4[i] <= tq3[i];
         {fu4f, fv4f} <= {r3.fu, r3.fv};
+        {fv6f, fv5f} <= {fv5f, fv4f};
         {frac4, two4, second4} <= {r3.frac, r3.two, r3.second};
     end
-    wire v8, v12, v16f;
-    wire [3:0][7:0] fv8;
-    wire [7:0] frac12;
-    wire two12, second12;
+    wire v8, v10;
+    wire [7:0] frac8, frac10;
+    wire two8, second8;
     g3d_valid #(.N(4)) fv1 (.clk, .reset, .d(r4v), .q(v8), .any());
-    g3d_valid #(.N(4)) fv2 (.clk, .reset, .d(v8), .q(v12), .any());
     // The first level waits for the second.
-    g3d_valid #(.N(4)) fv3 (.clk, .reset, .d(v12 && (!two12 || second12)), .q(v16f), .any());
-    g3d_delay #(.W(32), .N(4)) fd8 (.clk, .d(fv4f), .q(fv8));
-    g3d_delay #(.W(10), .N(8)) fd12 (.clk, .d({frac4, two4, second4}), .q({frac12, two12, second12}));
-    wire [3:0][31:0] out16;
-    wire [7:0] frac16;
-    g3d_delay #(.W(8), .N(4)) fd16 (.clk, .d(frac12), .q(frac16));
+    g3d_valid #(.N(2)) fv2 (.clk, .reset, .d(v8 && (!two8 || second8)), .q(v10), .any());
+    g3d_delay #(.W(10), .N(4)) fd8 (.clk, .d({frac4, two4, second4}), .q({frac8, two8, second8}));
+    g3d_delay #(.W(8), .N(2)) fd10 (.clk, .d(frac8), .q(frac10));
+    wire [8:0] part8f = second8 ? 9'(frac8) : 9'd256;      // of the level that comes last
+    wire [3:0][31:0] out10;
     for (genvar i = 0; i < 4; i++) begin : filter
         for (genvar c = 0; c < 4; c++) begin : channel
-            wire [7:0] up8, down8, level12;
+            wire [7:0] up6, down6, level8;
             logic [7:0] first;
-            g3d_lerp8 l0 (.clk, .a(tx4[i][0][8*c +: 8]), .b(tx4[i][1][8*c +: 8]), .f(fu4f[i]), .q(up8));
-            g3d_lerp8 l1 (.clk, .a(tx4[i][2][8*c +: 8]), .b(tx4[i][3][8*c +: 8]), .f(fu4f[i]), .q(down8));
-            g3d_lerp8 l2 (.clk, .a(up8), .b(down8), .f(fv8[i]), .q(level12));
-            always_ff @(posedge clk) if (v12 && !second12) first <= level12;
-            g3d_lerp8 l3 (.clk, .a(second12 ? first : level12), .b(level12), .f(frac12), .q(out16[i][8*c +: 8]));
+            g3d_lerp8 l0 (.clk, .a(tx4[i][0][8*c +: 8]), .b(tx4[i][1][8*c +: 8]), .f(fu4f[i]), .q(up6));
+            g3d_lerp8 l1 (.clk, .a(tx4[i][2][8*c +: 8]), .b(tx4[i][3][8*c +: 8]), .f(fu4f[i]), .q(down6));
+            g3d_lerp8 l2 (.clk, .a(up6), .b(down6), .f(fv6f[i]), .q(level8));
+            always_ff @(posedge clk) if (v8 && !second8) first <= level8;
+            g3d_lerp8 l3 (.clk, .a(first), .b(level8), .f(part8f), .q(out10[i][8*c +: 8]));
         end
     end
     g3d_fifo #(.W(136), .DEPTH(32)) results_queue (
-        .clk, .reset, .push(v16f), .din({frac16, out16}), .pop(out_pop), .dout({out_factor, out_texel}), .valid(out_valid), .full(), .count(out_count)
+        .clk, .reset, .push(v10), .din({frac10, out10}), .pop(out_pop), .dout({out_factor, out_texel}), .valid(out_valid), .full(), .count(out_count)
     );
     assign looked_up = a10_go;
     assign missed = a10_go && (on10 & ~hit) != 0;
-    assign idle = promised == 0 && av == 0 && !a8_valid && !a9_valid && !a10_valid && parts_count == 0 && results == 0 && !fill_valid && !l_full && !d_valid && dv == 0;
+    assign idle = promised == 0 && av == 0 && !a8_valid && !a9_valid && !a10_valid && parts_count == 0 && results == 0 && !fill_valid && !d_valid && dv == 0;
 endmodule
 
-// a + (b - a) * f / 256, rounded: 4 clocks, one DSP slice
+// a + (b - a) * f / 256, rounded, f from 0 to 256: 2 clocks, all of it in a
+// DSP slice. Vivado does not find the slice's subtraction ahead of the
+// multiplier by itself: the slice is written out for it.
 module g3d_lerp8 (
     input  wire clk,
-    input  wire [7:0] a, b, f,
+    input  wire [7:0] a, b,
+    input  wire [8:0] f,
     output wire [7:0] q
 );
-    logic signed [8:0] d1, f1, f2;
-    logic [7:0] a1, a2, a3;
-    (* use_dsp = "yes" *) logic signed [17:0] m3, p4;
-    logic signed [8:0] d2;
+`ifdef SYNTHESIS
+    wire [47:0] p;
+    DSP48E1 #(
+        .USE_DPORT("TRUE"), .AREG(0), .ACASCREG(0), .BREG(0), .BCASCREG(0), .DREG(0), .ADREG(0), .CREG(1), .MREG(1), .PREG(1),
+        .INMODEREG(0), .OPMODEREG(0), .ALUMODEREG(0), .CARRYINREG(0), .CARRYINSELREG(0)
+    ) slice (
+        .CLK(clk), .A({22'b0, a}), .D({17'b0, b}), .B({9'b0, f}), .C({32'b0, a, 8'h80}), .P(p),
+        .INMODE(5'b01100), .OPMODE(7'b0110101), .ALUMODE(4'b0000),         // (D - A) * B + C
+        .CARRYIN(1'b0), .CARRYINSEL(3'b000), .CEC(1'b1), .CEM(1'b1), .CEP(1'b1),
+        .CEA1(1'b0), .CEA2(1'b0), .CEB1(1'b0), .CEB2(1'b0), .CED(1'b0), .CEAD(1'b0), .CECTRL(1'b0), .CEALUMODE(1'b0), .CEINMODE(1'b0), .CECARRYIN(1'b0),
+        .RSTA(1'b0), .RSTB(1'b0), .RSTC(1'b0), .RSTD(1'b0), .RSTM(1'b0), .RSTP(1'b0), .RSTCTRL(1'b0), .RSTALUMODE(1'b0), .RSTINMODE(1'b0),
+        .RSTALLCARRYIN(1'b0), .ACIN(30'b0), .BCIN(18'b0), .PCIN(48'b0), .CARRYCASCIN(1'b0), .MULTSIGNIN(1'b0),
+        .ACOUT(), .BCOUT(), .PCOUT(), .CARRYCASCOUT(), .MULTSIGNOUT(), .CARRYOUT(), .OVERFLOW(), .UNDERFLOW(), .PATTERNDETECT(), .PATTERNBDETECT()
+    );
+    assign q = p[15:8];
+`else
+    logic signed [19:0] m1, c1, p2;
     always_ff @(posedge clk) begin
-        d1 <= $signed({1'b0, b}) - $signed({1'b0, a});
-        {f1, a1} <= {1'b0, f, a};
-        {d2, f2, a2} <= {d1, f1, a1};
-        m3 <= d2 * f2;
-        a3 <= a2;
-        p4 <= m3 + $signed({2'b0, a3, 8'h80});
+        m1 <= ($signed({2'b0, b}) - $signed({2'b0, a})) * $signed({1'b0, f});
+        c1 <= {4'b0, a, 8'h80};
+        p2 <= m1 + c1;
     end
-    assign q = p4[15:8];
+    assign q = p2[15:8];
+`endif
 endmodule
 
 // Signed 27 bits times unsigned 21, 4 clocks, two DSP slices

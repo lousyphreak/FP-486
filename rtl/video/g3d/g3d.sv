@@ -166,10 +166,10 @@ module g3d #(
     // everywhere, and the first quad comes much later still.
     logic pctx_we;
     logic [CTXW-1:0] pctx_id;
-    ctx_t pctx;
+    wire ctx_t pctx = ctx;                 // (still the same)
     always_ff @(posedge clk) begin
         pctx_we <= ctx_we && !reset;
-        {pctx_id, pctx} <= {ctx_id, ctx};
+        pctx_id <= ctx_id;
     end
 
     wire plane_we_a, plane_we_b, plane_steep, tri_free, raster_valid, raster_ready, setup_idle, raster_idle;

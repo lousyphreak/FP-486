@@ -8,7 +8,7 @@ module g3d_fp_tb (
     output wire [31:0] mul, add, i2f, rcp, sfu,
     output wire [35:0] fix
 );
-    g3d_fmul u0 (.clk, .a, .b, .q(mul));
+    g3d_fmul u0 (.clk, .zero(1'b0), .a, .b, .q(mul));
     g3d_fadd u1 (.clk, .a, .b, .q(add));
     g3d_i2f u2 (.clk, .v, .frac, .q(i2f));
     g3d_f2fix u3 (.clk, .a, .e, .q(fix));

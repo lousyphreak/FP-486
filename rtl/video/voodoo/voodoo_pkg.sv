@@ -11,15 +11,16 @@ package voodoo_pkg;
         logic [18:0] base;
     } unit_t;
 
-    typedef struct packed {                // registers as the CPU has written them
+    // Registers as the CPU has written them. fogColor, chromaKey, stipple and
+    // color0 are only in the table that the CPU reads them from (voodoo.sv).
+    typedef struct packed {
         logic [27:0] color_path;
         logic [5:0] fog_mode;
         logic [31:0] alpha_mode;
         logic [20:0] fbz_mode;
         logic [16:0] lfb_mode;
         logic [9:0] clip_left, clip_right, clip_low, clip_high;
-        logic [23:0] fog_color, chroma;
-        logic [31:0] za_color, stipple, color0, color1;
+        logic [31:0] za_color, color1;
         logic identify;                    // trexInit1 bit 18: unit 0 delivers its configuration
         unit_t [1:0] unit;
     } regs_t;

@@ -165,7 +165,8 @@ module ide_disk #(
 
     // ---- Sector address ------------------------------------------------
     // ((cylinder x heads + head) x sectors + sector - 1), or the LBA register,
-    // three cycles after the task file settles.
+    // three cycles after the task file settles; range_bad another one later.
+    // Commands wait for that, and a PIO write needs a sector's data first.
     logic [20:0] chs_cyl_heads;
     logic [29:0] chs_track;
     logic [7:0] sector_offset_q;
@@ -184,7 +185,8 @@ module ide_disk #(
         track_lba <= lba_mode_qq ? {4'b0, lba_qq} : {2'b0, chs_track};
     end
     wire [8:0] count = d.secount == 0 ? 9'd256 : {1'b0, d.secount};
-    wire range_bad = {1'b0, cur_lba} + 33'(count) > {1'b0, d.capacity};
+    logic range_bad;
+    always_ff @(posedge clk) range_bad <= {1'b0, cur_lba} + 33'(count) > {1'b0, d.capacity};
 
     // ---- Divider (cylinders at mount and after SPECIFY) -----------------
     logic [31:0] div_quotient;

@@ -189,16 +189,21 @@ module g3d_vs (
         endcase
     endfunction
     function automatic logic [3:0][31:0] pick(input operand_t o, input logic [3:0][31:0] t, input logic [3:0][31:0] in,
-                                              input logic [127:0] k, input logic [5:0] present);
-        logic [3:0][31:0] w;
+                                              input logic [3:0][31:0] k, input logic [5:0] present);
+        logic [3:0][31:0] v, w, fixed;
+        logic [1:0] source;
+        source = o.file == 2'd1 && !(o.idx < 3'd6 && present[o.idx]) ? 2'd3 : o.file;
         for (int l = 0; l < 4; l++) begin
-            case (o.file)
-                2'd0: w[l] = t[o.swz[l]];
-                2'd1: w[l] = o.idx < 3'd6 && present[o.idx] ? in[o.swz[l]] :
-                             o.swz[l] == 2'd3 || o.idx == 3'd2 ? ONE : 32'h0;
-                2'd2: w[l] = k[32*o.swz[l] +: 32];
-                default: w[l] = literal(o.idx);
+            fixed[l] = o.file[1] ? literal(o.idx) : l == 3 || o.idx == 3'd2 ? ONE : 32'h0;
+            case (source)
+                2'd0: v[l] = t[l];
+                2'd1: v[l] = in[l];
+                2'd2: v[l] = k[l];
+                default: v[l] = fixed[l];
             endcase
+        end
+        for (int l = 0; l < 4; l++) begin
+            w[l] = v[o.swz[l]];
             w[l][31] = w[l][31] ^ o.neg;
         end
         return w;
@@ -214,30 +219,8 @@ module g3d_vs (
 
     // ---------------------------------------------------------- arithmetic
     // Operands are registered in clock 5, products in 9, sums in 14, the
-    // last sum in 19.
-    wire [3:0][31:0] product, sum, c9;
-    wire [31:0] dot, sfu14;
-    wire [3:0] op9, op14, op19;
-    g3d_delay #(.W(4), .N(4)) od1 (.clk, .d(op5), .q(op9));
-    g3d_delay #(.W(4), .N(5)) od2 (.clk, .d(op9), .q(op14));
-    g3d_delay #(.W(4), .N(5)) od3 (.clk, .d(op14), .q(op19));
-    g3d_delay #(.W(128), .N(4)) cd (.clk, .d(c5), .q(c9));
-    wire dot9 = op9 == 4'd1 || op9 == 4'd2;
-    for (genvar l = 0; l < 4; l++) begin : lane
-        g3d_fmul multiply (.clk, .a(a5[l]), .b(b5[l]), .q(product[l]));
-    end
-    g3d_fadd add0 (.clk, .a(product[0]), .b(dot9 ? product[1] : c9[0]), .q(sum[0]));
-    g3d_fadd add1 (.clk, .a(dot9 ? product[2] : product[1]), .b(!dot9 ? c9[1] : op9 == 4'd1 ? 32'h0 : product[3]), .q(sum[1]));
-    g3d_fadd add2 (.clk, .a(product[2]), .b(c9[2]), .q(sum[2]));
-    g3d_fadd add3 (.clk, .a(product[3]), .b(c9[3]), .q(sum[3]));
-    g3d_fadd last_sum (.clk, .a(sum[0]), .b(sum[1]), .q(dot));
-    logic [1:0] function5;
-    assign function5 = 2'(op5 - 4'd7);
-    g3d_sfu functions (.clk, .op(function5), .a(a5[0]), .q(sfu14));
-
-    // Comparisons: 1 clock, then along with the products
-    logic [3:0][31:0] cmp6;
-    wire [3:0][31:0] cmp14;
+    // last sum in 19. Minimum, maximum and the comparisons take c's place, and
+    // the product is 0.
     function automatic logic less(input logic [31:0] x, input logic [31:0] y);
         logic xz, yz;
         xz = x[30:23] == 0;
@@ -248,26 +231,45 @@ module g3d_vs (
         if (x[31] != y[31]) return x[31];
         return x[31] ? x[30:0] > y[30:0] : x[30:0] < y[30:0];
     endfunction
+    wire compares = op5 >= 4'd3 && op5 <= 4'd6;
+    logic [3:0][31:0] c6;
     always_ff @(posedge clk)
         for (int l = 0; l < 4; l++) begin
             automatic logic lt;
+            automatic logic [1:0] source;
             lt = less(a5[l], b5[l]);
-            case (op5)
-                4'd3: cmp6[l] <= lt ? a5[l] : b5[l];
-                4'd4: cmp6[l] <= lt ? b5[l] : a5[l];
-                default: cmp6[l] <= lt == (op5 == 4'd5) ? ONE : 32'h0;
-            endcase
+            source = !compares ? 2'd0 : op5[2:1] == 2'b11 || op5[0] && op5[2] ? 2'd3 : lt == op5[0] ? 2'd1 : 2'd2;
+            for (int b = 0; b < 32; b++)
+                case (source)
+                    2'd0: c6[l][b] <= c5[l][b];
+                    2'd1: c6[l][b] <= a5[l][b];
+                    2'd2: c6[l][b] <= b5[l][b];
+                    default: c6[l][b] <= ONE[b] && lt == op5[0];
+                endcase
         end
-    g3d_delay #(.W(128), .N(8)) cmpd (.clk, .d(cmp6), .q(cmp14));
+    wire [3:0][31:0] product, sum, c9;
+    wire [31:0] dot, sfu14;
+    wire [3:0] op9, op14, op19;
+    g3d_delay #(.W(4), .N(4)) od1 (.clk, .d(op5), .q(op9));
+    g3d_delay #(.W(4), .N(5)) od2 (.clk, .d(op9), .q(op14));
+    g3d_delay #(.W(4), .N(5)) od3 (.clk, .d(op14), .q(op19));
+    g3d_delay #(.W(128), .N(3)) cd (.clk, .d(c6), .q(c9));
+    wire dot9 = op9 == 4'd1 || op9 == 4'd2;
+    for (genvar l = 0; l < 4; l++) begin : lane
+        g3d_fmul multiply (.clk, .zero(compares), .a(a5[l]), .b(b5[l]), .q(product[l]));
+    end
+    g3d_fadd add0 (.clk, .a(product[0]), .b(dot9 ? product[1] : c9[0]), .q(sum[0]));
+    g3d_fadd add1 (.clk, .a(dot9 ? product[2] : product[1]), .b(!dot9 ? c9[1] : op9 == 4'd1 ? 32'h0 : product[3]), .q(sum[1]));
+    g3d_fadd add2 (.clk, .a(product[2]), .b(c9[2]), .q(sum[2]));
+    g3d_fadd add3 (.clk, .a(product[3]), .b(c9[3]), .q(sum[3]));
+    g3d_fadd last_sum (.clk, .a(sum[0]), .b(sum[1]), .q(dot));
+    logic [1:0] function5;
+    assign function5 = 2'(op5 - 4'd7);
+    g3d_sfu functions (.clk, .op(function5), .a(a5[0]), .q(sfu14));
 
     logic [3:0][31:0] other15;
     wire [3:0][31:0] other19;
-    always_ff @(posedge clk)
-        case (op14)
-            4'd0: other15 <= sum;
-            4'd3, 4'd4, 4'd5, 4'd6: other15 <= cmp14;
-            default: other15 <= {4{sfu14}};
-        endcase
+    always_ff @(posedge clk) other15 <= op14 >= 4'd7 ? {4{sfu14}} : sum;
     g3d_delay #(.W(128), .N(4)) otherd (.clk, .d(other15), .q(other19));
 
     // -------------------------------------------------------------- result

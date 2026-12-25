@@ -19,6 +19,9 @@ module voodoo_state #(
     input  wire no_texture,
     input  wire [5:0] state,
     output logic [31:0] value,
+    // The Voodoo's register 40h + n, in the same clock
+    output logic [4:0] stored_n,
+    input  wire [31:0] stored,
     // Which attributes a triangle needs
     output logic [1:0] use_texture,
     output logic use_color, use_z,
@@ -159,7 +162,9 @@ module voodoo_state #(
         endcase
     endfunction
     stage_t cc;
-    logic [31:0] final0, final1, fog, key, blend;
+    logic [31:0] final0, final1, blend;
+    logic [7:0] key;
+    logic inv_key, fog_table;
     logic [7:0] fc, fa;
     always_comb begin
         case (cp[12:10])
@@ -191,9 +196,10 @@ module voodoo_state #(
         cc[3] <= sum(OUT, cp[23] || cp[24] ? alocal : ZERO);
         final0 <= {fogged && fm[5] ? FOG : ZERO, mixed && fm[2] ? ZERO : result, mixed && !fm[1] ? FOG : ZERO,
                    !mixed ? ZERO : fog_from == 2'd0 ? FOG | A : fog_from == 2'd1 ? ITER | A : Z};
-        fog <= {7'b0, mixed && fog_from == 2'd0, id ? 24'(TWO_TMUS ? 8'hc1 : 8'h01) : regs.fog_color};
+        fog_table <= mixed && fog_from == 2'd0;
         final1 <= {4'b0, override, 1'b1, 2'b0, OUT | A | (cp[25] ? INV : ZERO), 16'b0};
-        key <= {2'b0, as, rs, masked, keyed, regs.chroma ^ {24{rs == 2'd1 && tc.inv_c}}};
+        key <= {2'b0, as, rs, masked, keyed};
+        inv_key <= rs == 2'd1 && tc.inv_c;
         blend <= {am[31:24], am[3:1], am[0], {4{fz[9]}}, 3'b0, fz[8], target(am[15:12]), 4'(source(am[11:8])), fz[11], 1'b1, keyed || masked, blends};
     end
     // The attributes that all this reads
@@ -272,31 +278,45 @@ module voodoo_state #(
         endcase
     endfunction
     logic [1:0][4:0][31:0] unit;
-    always_ff @(posedge clk)
+    logic [1:0][1:0] bank;
+    always_ff @(posedge clk) use_bank <= bank;
+    always_comb
         for (int k = 0; k < 2; k++) begin
             automatic logic [31:0] m, l;
             automatic logic [4:0] f;
             automatic logic ncc;
+            unit[k] = '0;
+            bank[k] = '0;
+            if (k == 1 && !TWO_TMUS) continue;
             m = regs.unit[k].texture_mode;
             l = regs.unit[k].tlod;
             f = format(m[11:8]);
             ncc = m[11:8] == 4'd1 || m[11:8] == 4'd9;
-            use_bank[k] <= ncc ? (m[5] ? 2'd2 : 2'd1) : 2'd0;
-            unit[k][0] <= 32'(regs.unit[k].tdetail);
-            unit[k][1] <= {4'b0, TEXELS[k][27:22], regs.unit[k].base, 3'b0};
-            unit[k][2] <= {7'b0, use_texture[k], 4'd8, 2'b01, m[1], m[2], 1'b0, m[7], 1'b0, m[6],
+            bank[k] = ncc ? (m[5] ? 2'd2 : 2'd1) : 2'd0;
+            unit[k][0] = 32'(regs.unit[k].tdetail);
+            unit[k][1] = {4'b0, TEXELS[k][27:22], regs.unit[k].base, 3'b0};
+            unit[k][2] = {7'b0, use_texture[k], 4'd8, 2'b01, m[1], m[2], 1'b0, m[7], 1'b0, m[6],
                            4'd8 - (l[20] ? 4'(l[22:21]) : 4'd0), 4'd8 - (l[20] ? 4'd0 : 4'(l[22:21])), f[3:0]};
             // The level's dither (0 to 3/4) becomes its average, 6/16
-            unit[k][3] <= {24'b0, !m[4] ? {l[17:12], 2'b0} : l[17:12] == 6'd31 ? 8'h7f : {l[17:12], 2'b0} + 8'd6};
-            unit[k][4] <= {10'b0, m[3] && m[0], k == 0 ? tc.detail : tc1.detail, k == 0 ? tc.flip : tc1.flip, 1'b1,
-                           ncc ? (m[5] ? 2'd2 : 2'd1) : 2'd0, l[18], l[19], l[11:6] > 6'd32 ? 6'd32 : l[11:6], l[5:0], 1'b1, f[4]};
+            unit[k][3] = {24'b0, !m[4] ? {l[17:12], 2'b0} : l[17:12] == 6'd31 ? 8'h7f : {l[17:12], 2'b0} + 8'd6};
+            unit[k][4] = {10'b0, m[3] && m[0], k == 0 ? tc.detail : tc1.detail, k == 0 ? tc.flip : tc1.flip, 1'b1,
+                           bank[k], l[18], l[19], l[11:6] > 6'd32 ? 6'd32 : l[11:6], l[5:0], 1'b1, f[4]};
         end
 
     // ---------------------------------------------------------------- choice
     // Stages: the texture units' combines, if they do anything, then the
     // colour's. Registers 20-23, 24-27 and 18-1B are the first to the third.
     logic [31:0] stipple;                  // the leftmost pixel is bit 7 of a row's byte
-    always_comb for (int i = 0; i < 32; i++) stipple[i] = regs.stipple[i ^ 7];
+    always_comb for (int i = 0; i < 32; i++) stipple[i] = stored[i ^ 7];
+    always_comb
+        case (state)
+            6'd8: stored_n = 5'h0c;
+            6'd9: stored_n = 5'h10;
+            6'd11: stored_n = 5'h0d;
+            6'd13: stored_n = 5'h11;
+            6'd14: stored_n = 5'h12;
+            default: stored_n = 5'h0b;
+        endcase
     wire depth_on = fz[4] || (cpu && fz[10]);
     logic [31:0] target_value, unit_value, combine_value, pixel_value;
     logic [5:0] state1;
@@ -312,16 +332,15 @@ module voodoo_state #(
             6'd5: target_value <= nothing ? 32'h00010001 : {5'b0, y1_cut, 5'b0, x1};
             6'd6: target_value <= {25'b0, fz[2], 1'b0, 1'b1, 4'b0};
             6'd7: target_value <= {23'b0, !cpu && fz[20], !cpu && fz[16], !cpu && fz[3], 1'b1, fz[10] && depth_on, fz[4] ? fz[7:5] : 3'd7, depth_on};
-            6'd8: target_value <= {2{regs.za_color[15:0]}};
+            6'd8: target_value <= {2{stored[15:0]}};
             default: target_value <= stipple;
         endcase
         case (state)
             6'd10: pixel_value <= blend;
-            6'd11: pixel_value <= key;
+            6'd11: pixel_value <= {key, stored[23:0] ^ {24{inv_key}}};
             6'd12: pixel_value <= final0;
-            6'd13: pixel_value <= regs.color0;
-            6'd14: pixel_value <= regs.color1;
-            6'd15: pixel_value <= fog;
+            6'd13, 6'd14: pixel_value <= stored;
+            6'd15: pixel_value <= {7'b0, fog_table, id ? 24'(TWO_TMUS ? 8'hc1 : 8'h01) : stored[23:0]};
             default: pixel_value <= final1 | {6'b0, 2'(tc.needed) + 2'(tc1.needed), 24'b0};
         endcase
         case (state >= 6'd25 ? 2'd2 : {1'b0, state[2]})

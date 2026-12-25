@@ -87,8 +87,9 @@ module voodoo #(
     wire [16:0] waiting;
     wire [W-1:0] entry;
     logic entry_pop;
+    logic clearing;                        // the registers, after a reset
     voodoo_fifo #(.W(W), .RING(RING[27:4])) fifo (
-        .clk, .reset, .push, .din({push_addr, push_sel, push_data}), .room, .pop(entry_pop), .valid(waits), .dout(entry), .count(waiting),
+        .clk, .reset, .push, .din({push_addr, push_sel, push_data}), .hold(clearing), .room, .pop(entry_pop), .valid(waits), .dout(entry), .count(waiting),
         .wr_valid(spill_valid), .wr_line(spill_line), .wr_data(spill_data), .wr_ready(spill_ready), .wr_ack(spill_ack),
         .rd_valid(fill_valid), .rd_line(fill_line), .rd_ready(fill_ready), .rd_reply(fill_reply), .rd_data(fill_data)
     );
@@ -156,6 +157,10 @@ module voodoo #(
     end
     wire [7:0] n = head.addr[9:2];
 
+    typedef enum logic [4:0] {RUN, PREPARE, CHECK, WRITES, SYNC, SYNC_END, NCC, NCC_RUN, NCC_END, EMIT, PIXEL, FENCE, FENCE_NUMBER, FENCE_WAIT, SWAP, SWAP_WAIT,
+                              CONSTANTS, TABLE, TABLE_FIRST, TABLE_LAST, READ, READ_2, READ_3, READ_WAIT, ANSWER} state_t;
+    state_t state, after;
+
     // =========================================================== registers
     regs_t regs;
     mode_t mode;
@@ -195,11 +200,7 @@ module voodoo #(
                 8'h45: regs.lfb_mode <= head.data[16:0];
                 8'h46: {regs.clip_left, regs.clip_right} <= {head.data[25:16], head.data[9:0]};
                 8'h47: {regs.clip_low, regs.clip_high} <= {head.data[25:16], head.data[9:0]};
-                8'h4b: regs.fog_color <= head.data[23:0];
                 8'h4c: regs.za_color <= head.data;
-                8'h4d: regs.chroma <= head.data[23:0];
-                8'h50: regs.stipple <= head.data;
-                8'h51: regs.color0 <= head.data;
                 8'h52: regs.color1 <= head.data;
                 default: ;
             endcase
@@ -217,6 +218,34 @@ module voodoo #(
         if (!TWO_TMUS) regs.unit[1] <= '0;
     end
 
+    // The FBI's registers 40h-5Fh once more, for the CPU to read and for
+    // voodoo_state. A reset makes them 0, and those that cannot be read 1s.
+    logic [4:0] clear_n;
+    function automatic logic [31:0] bits_of(input logic [4:0] r);
+        case (r)
+            5'h01: return 32'h0fffffff;
+            5'h02: return 32'h0000003f;
+            5'h04: return 32'h001fffff;
+            5'h05: return 32'h0001ffff;
+            5'h06, 5'h07: return 32'h03ff03ff;
+            5'h0b, 5'h0d: return 32'h00ffffff;
+            5'h03, 5'h0c, 5'h10, 5'h11, 5'h12: return '1;
+            default: return '0;
+        endcase
+    endfunction
+    wire [31:0] bits = bits_of(clearing ? clear_n : n[4:0]);
+    wire [4:0] stored_n;
+    wire [31:0] stored;
+    g3d_table #(.W(32), .DEPTH(32)) readable (
+        .clk, .we(clearing || (set && head.chip[0] && n[7:5] == 3'b010 && bits != 0)), .wa(clearing ? clear_n : n[4:0]),
+        .d(clearing ? {32{bits == 0}} : head.data & bits), .ra(state == SYNC ? stored_n : ask_addr[6:2]), .q(stored)
+    );
+    always_ff @(posedge clk) begin
+        clear_n <= clear_n + 1'b1;
+        if (clear_n == '1) clearing <= 1'b0;
+        if (reset) {clearing, clear_n} <= {1'b1, 5'd0};
+    end
+
     // ========================================================== parameters
     // Converted, then in one bank for the FBI and one for every unit:
     // {start, d/dx, d/dy or constants of fastfill; R G B Z A S T W}
@@ -231,9 +260,6 @@ module voodoo #(
     logic [3:0][7:0] conv_to;
     logic [2:0] constant;                  // of fastfill, in turn
     wire converting = conv_go || conv_valid != 0;
-    typedef enum logic [4:0] {RUN, PREPARE, CHECK, WRITES, SYNC, SYNC_END, NCC, NCC_RUN, NCC_END, EMIT, PIXEL, FENCE, FENCE_NUMBER, FENCE_WAIT, SWAP, SWAP_WAIT,
-                              CONSTANTS, TABLE, TABLE_FIRST, TABLE_LAST, READ, READ_2, READ_3, READ_WAIT, ANSWER} state_t;
-    state_t state, after;
     always_ff @(posedge clk) begin
         automatic logic [2:0] p;
         p = head.addr[4:2];
@@ -280,20 +306,24 @@ module voodoo #(
         else assign bank_q[b] = '0;
     end
 
-    // Corners: Ax Ay Bx By Cx Cy
+    // Corners: Ax Ay Bx By Cx Cy are 2 to 7, read as they go out
     wire [15:0] corner_q;
     logic [2:0] corner_go, corner_n1, corner_n2;
-    logic [7:2][15:0] corner;
+    wire [15:0] corner_x, corner_y;
+    wire [1:0] corner_ra;
     voodoo_coordinate coordinate (.clk, .is_float(head.addr[7]), .d(head.data), .q(corner_q));
-    logic [2:0][31:0] placed;              // {y, x} as the core takes them
+    for (genvar c = 0; c < 2; c++) begin : corners
+        wire [15:0] kept;
+        g3d_table #(.W(16), .DEPTH(4)) one (.clk, .we(corner_go[1] && corner_n2[0] == c), .wa(corner_n2[2:1]), .d(corner_q), .ra(corner_ra), .q(kept));
+    end
+    assign {corner_y, corner_x} = {corners[1].kept, corners[0].kept};
     wire bottom = regs.fbz_mode[17];
     wire [14:0] height16 = {11'(origin) + 11'd1, 4'b0};
+    // {y, x} as the core takes them. A fill is all of 1024x768.
+    wire [31:0] placed = fill ? {2'b0, {2{corner_ra == 2'd3}}, 13'b0, corner_ra == 2'd2, 14'b0} : {bottom ? {1'b0, height16} - corner_y : corner_y, corner_x};
     always_ff @(posedge clk) begin
         corner_go <= {1'b0, corner_go[0], take && head.kind == K_VERTEX};
         {corner_n2, corner_n1} <= {corner_n1, head.addr[4:2]};
-        if (corner_go[1]) corner[corner_n2] <= corner_q;
-        for (int i = 0; i < 3; i++) placed[i] <= {bottom ? {1'b0, height16} - corner[2*i + 3] : corner[2*i + 3], corner[2*i + 2]};
-        if (fill) placed <= {32'h30000000, 32'h00004000, 32'h00000000};      // all of 1024x768
         if (reset) corner_go <= '0;
     end
 
@@ -306,14 +336,14 @@ module voodoo #(
     wire [1:0][1:0] use_bank;
     voodoo_state #(.TWO_TMUS(TWO_TMUS), .COLOR(COLOR), .BUFFER_BYTES(BUFFER_BYTES), .DEPTH(DEPTH), .TEXELS(TEXELS)) derive (
         .clk, .regs, .mode, .raw_color, .raw_depth, .fill, .lfb(mode != TRIANGLE && !fill), .front, .back, .origin, .no_texture,
-        .state(sync_state), .value(state_value), .use_texture, .use_color, .use_z, .use_bank
+        .state(sync_state), .value(state_value), .stored_n, .stored, .use_texture, .use_color, .use_z, .use_bank
     );
     // What the core has
-    logic [STATES-1:0] known;
+    logic unknown;                         // everything has to go to it
     wire [31:0] shadow;
     logic [2:0] sync_valid;
     logic [2:0][5:0] sync_n;
-    wire differs = sync_valid[1] && (!known[sync_n[1]] || shadow != state_value);
+    wire differs = sync_valid[1] && (unknown || shadow != state_value);
     g3d_table #(.W(32), .DEPTH(64)) shadows (.clk, .we(differs), .wa(sync_n[1]), .d(state_value), .ra(sync_n[1]), .q(shadow));
     logic change_push, change_pop, change_second;
     logic [39:0] change_in;
@@ -330,8 +360,8 @@ module voodoo #(
         sync_n <= {sync_n[1:0], sync_state};
         change_push <= differs;
         change_in <= {register_of(sync_n[1]), state_value};
-        if (differs) known[sync_n[1]] <= 1'b1;
-        if (reset || fresh) known <= '0;
+        if (state == SYNC_END && sync_done) unknown <= 1'b0;       // `fresh` made all groups dirty, so all have been sent
+        if (reset || fresh) unknown <= 1'b1;
         if (reset) {sync_valid, change_push} <= '0;
     end
 
@@ -361,6 +391,7 @@ module voodoo #(
                          em_group <= 3'd3 && em_groups[4] ? 3'd4 : 3'd6;
     wire em_last_i = em_i == (em_group == 3'd0 ? 2'd1 : em_group >= 3'd3 ? 2'd2 : 2'd3);
     wire em_end = em_group != 3'd7 && em_last_i && em_kind == 2'd2 && em_next == 3'd6;
+    assign corner_ra = em_i;
     // Units without perspective divide by 1
     logic [1:0] divides;
     always_ff @(posedge clk) begin
@@ -477,26 +508,10 @@ module voodoo #(
     logic [31:0] rd_raw, register_value;
     wire [1:0] rd_buffer = regs.lfb_mode[7:6];
     wire [1:0] rd_n = rd_buffer == 2'd0 ? front : back;
-    always_ff @(posedge clk)
-        case (ask_addr[9:2])
-            8'h41: register_value <= 32'(regs.color_path);
-            8'h42: register_value <= 32'(regs.fog_mode);
-            8'h43: register_value <= regs.alpha_mode;
-            8'h44: register_value <= 32'(regs.fbz_mode);
-            8'h45: register_value <= 32'(regs.lfb_mode);
-            8'h46: register_value <= {6'b0, regs.clip_left, 6'b0, regs.clip_right};
-            8'h47: register_value <= {6'b0, regs.clip_low, 6'b0, regs.clip_high};
-            8'h4b: register_value <= 32'(regs.fog_color);
-            8'h4c: register_value <= regs.za_color;
-            8'h4d: register_value <= 32'(regs.chroma);
-            8'h50: register_value <= regs.stipple;
-            8'h51: register_value <= regs.color0;
-            8'h52: register_value <= regs.color1;
-            default: register_value <= '1;
-        endcase
+    always_ff @(posedge clk) register_value <= ask_addr[9:7] == 3'b010 ? stored : '1;
 
     // ======================================================= state machine
-    logic [31:0] fence_number;             // the last one sent
+    logic [9:0] fence_number;              // the last one sent
     logic drawn, textured;                 // since the last fence
     logic fence_back;                      // all before the last fence is drawn
     logic written;                         // texels that the core's caches may have as they were
@@ -540,7 +555,7 @@ module voodoo #(
                 e0 = out_room;
                 e0_table = em_group != 3'd7;
                 if (em_kind == 0 && em_i == 0) e0_d = {4'd12, 19'b0, fill, 4'b0, em_groups[2:1], em_groups[4:3]};
-                else e0_d = placed[em_i - 2'd1];
+                else e0_d = placed;
             end
             PIXEL: begin
                 e0 = px_step == 0 ? start_pixel : out_room;
@@ -558,7 +573,7 @@ module voodoo #(
             end
             FENCE_NUMBER: begin
                 e0 = out_room;
-                e0_d = fence_number;
+                e0_d = 32'(fence_number);
             end
             TABLE: begin
                 e0 = out_room;
@@ -591,7 +606,7 @@ module voodoo #(
         swapped <= 1'b0;
         answer <= 1'b0;
         if (settle != 0) settle <= settle - 1'b1;
-        fence_back <= fence == fence_number;
+        fence_back <= fence[9:0] == fence_number;
         calm <= idle_now ? calm + 8'(calm != '1) : '0;
         if (take) kept <= 1'b0;
         if (tx_take) written <= 1'b1;
@@ -751,7 +766,7 @@ module voodoo #(
                 state <= FENCE_NUMBER;
             end
             FENCE_NUMBER: if (out_room) state <= after == CHECK ? CHECK : after == RUN && !head_valid ? RUN : FENCE_WAIT;
-            FENCE_WAIT: if (fence == fence_number) state <= after;
+            FENCE_WAIT: if (fence[9:0] == fence_number) state <= after;
             SWAP: if (take) begin
                 front <= next_front;
                 back <= next_back;

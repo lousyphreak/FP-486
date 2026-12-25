@@ -41,13 +41,14 @@ module voodoo_host #(
     output logic [23:0] gamma_data,
     input  wire vblank
 );
-    logic [31:0] init0, init1, init2, init3, init4;
-    logic [27:0] dimensions;
+    logic second_order;                    // fbiInit3 bit 0
     logic [7:0] dac_read;
 
     // The bus has a long way behind it: everything starts from registers here.
     // `room` leaves space for the writes on their way.
     logic host_valid, host_we, reading;
+    logic defaults;                        // the registers get their defaults
+    logic [2:0] default_n;
     logic [23:2] host_addr;
     logic [3:0] host_sel;
     logic [31:0] host_wdata;
@@ -56,8 +57,8 @@ module voodoo_host #(
         host_valid <= bus_valid && bus_ready && !reset;
         {host_we, host_addr, host_sel, host_wdata} <= {bus_we, bus_addr, bus_sel, bus_wdata};
         if (bus_valid && bus_ready && !bus_we) reading <= 1'b1;
-        else if (host_rvalid) reading <= 1'b0;
-        if (reset) reading <= 1'b0;
+        else if (host_rvalid || (defaults && default_n == '1)) reading <= 1'b0;
+        if (reset) reading <= 1'b1;        // until the defaults are there; `room` holds back writes for longer
     end
 
     // =============================================================== writes
@@ -70,7 +71,7 @@ module voodoo_host #(
     endfunction
     wire register = host_addr[23:22] == 0;
     wire [9:2] n = host_addr[9:2];
-    wire remapped = register && init3[0] && host_addr[21] && !n[9] && !n[8] && n[6:5] != 0;      // 20h-7Fh, A0h-FFh
+    wire remapped = register && second_order && host_addr[21] && !n[9] && !n[8] && n[6:5] != 0;      // 20h-7Fh, A0h-FFh
     wire [4:0] parameter_n = usual(5'(n[6:2] - 5'd8));
     // Those that are not posted
     wire init = n[9:2] >= 8'h80 && n[9:2] <= 8'h98;
@@ -86,6 +87,35 @@ module voodoo_host #(
     end
 
     // ====================================================== own registers
+    // What the CPU reads back: 80h fbiInit4, 83h videoDimensions, 84h-87h
+    // fbiInit0-3. After a reset the defaults are written.
+    wire own_write = write && here && (n == 8'h83 || (init_enable[0] && (n == 8'h80 || n[9:4] == 6'h21)));
+    logic [31:0] own_d;
+    wire [31:0] own_q;
+    always_comb begin
+        own_d = host_wdata;
+        case (n[4:2])
+            3'd3: own_d[31:28] = '0;
+            3'd5: {own_d[2], own_d[0]} = '0;
+            3'd7: own_d[12:8] = '0;
+            default: ;
+        endcase
+        if (defaults)
+            case (default_n)
+                3'd0: own_d = 32'h00000001;
+                3'd4: own_d = 32'h00000410;
+                3'd5: own_d = 32'h00201102;
+                3'd6: own_d = 32'h80000040;
+                3'd7: own_d = 32'h001e4000;
+                default: own_d = '0;
+            endcase
+    end
+    always_ff @(posedge clk) begin
+        if (defaults) default_n <= default_n + 1'b1;
+        if (default_n == '1) defaults <= 1'b0;
+        if (reset) {defaults, default_n} <= {1'b1, 3'd0};
+    end
+    g3d_table #(.W(32), .DEPTH(8)) kept (.clk, .we(own_write || defaults), .wa(defaults ? default_n : n[4:2]), .d(own_d), .ra(rn[4:2]), .q(own_q));
     // The DAC is an ICS5342 as far as it can be told: Glide looks for its
     // PLL registers 1, 7 and Bh.
     logic [3:0] dac_index;
@@ -97,15 +127,13 @@ module voodoo_host #(
         gamma_we <= 1'b0;
         if (write && here)
             case (n)
-                8'h80: if (init_enable[0]) init4 <= host_wdata;
-                8'h83: dimensions <= host_wdata[27:0];
-                8'h84: if (init_enable[0]) begin
-                    init0 <= host_wdata;
-                    buffers_reset <= host_wdata[1];
+                8'h83: begin
+                    display_width <= 11'(host_wdata[9:0]) + 11'd1;
+                    height <= host_wdata[25:16];
                 end
-                8'h85: if (init_enable[0]) init1 <= {host_wdata[31:3], 1'b0, host_wdata[1], 1'b0};
-                8'h86: if (init_enable[0]) init2 <= host_wdata;
-                8'h87: if (init_enable[0]) init3 <= {host_wdata[31:13], 5'b0, host_wdata[7:0]};
+                8'h84: if (init_enable[0]) {buffers_reset, display_on} <= host_wdata[1:0];
+                8'h86: if (init_enable[0]) triple <= host_wdata[4];
+                8'h87: if (init_enable[0]) {origin, no_texture, second_order} <= {host_wdata[31:22], host_wdata[6], host_wdata[0]};
                 8'h8a: begin
                     gamma_we <= 1'b1;
                     gamma_addr <= host_wdata[29:24];
@@ -124,21 +152,12 @@ module voodoo_host #(
                         default: ;
                     endcase
             end else if (host_wdata[10:8] == 3'd7) dac_index <= host_wdata[3:0];
-        triple <= init2[4];
-        no_texture <= init3[6];
-        origin <= init3[31:22];
-        display_on <= init0[0];
-        display_width <= 11'(dimensions[9:0]) + 11'd1;
         // Some modes are programmed with two more lines than they show
-        height <= dimensions[25:16];
         display_height <= height == 10'd386 || height == 10'd402 || height == 10'd482 || height == 10'd602 ? 11'(height - 10'd2) : 11'(height);
         if (reset) begin
-            init0 <= 32'h00000410;
-            init1 <= 32'h00201102;
-            init2 <= 32'h80000040;
-            init3 <= 32'h001e4000;
-            init4 <= 32'h00000001;
-            {dimensions, dac_index, dac_read} <= '0;
+            {display_on, triple, no_texture, second_order, height, dac_index, dac_read} <= '0;
+            display_width <= 11'd1;
+            origin <= '0;
         end
     end
 
@@ -149,6 +168,7 @@ module voodoo_host #(
     logic [$clog2(LINE_CLOCKS)-1:0] line_clocks;
     logic busy_q, idle;
     logic [3:0] calm;
+    wire register_q = push_addr[23:22] == 0;
     always_ff @(posedge clk) begin
         swaps <= swaps + 8'(push && register_q && push_addr[9:2] == 8'h4a) - 8'(swapped && swaps != 0);
         vblank_q <= vblank;
@@ -161,7 +181,6 @@ module voodoo_host #(
         idle <= calm == '1;
         if (reset) {swaps, line, line_clocks, calm, idle} <= '0;
     end
-    wire register_q = push_addr[23:22] == 0;
 
     // ================================================================ reads
     typedef enum logic [1:0] {SELECT, OWN, WAIT, DONE} state_t;
@@ -175,17 +194,12 @@ module voodoo_host #(
         own_known <= 1'b1;
         case (rn)
             8'h00: own <= {1'b0, swaps > 8'd7 ? 3'd7 : swaps[2:0], free, displayed, {3{!idle || busy_q || push}}, !vblank_q, free < 16'd63 ? free[5:0] : 6'h3f};
-            8'h80: own <= init4;
             8'h81: own <= 32'(line);
-            8'h83: own <= 32'(dimensions);
-            8'h84: own <= init0;
-            8'h85: own <= init1;
-            8'h86: own <= init_enable[2] ? 32'(dac_read) : init2;
-            8'h87: own <= init3;
+            8'h80, 8'h83, 8'h84, 8'h85, 8'h86, 8'h87: own <= init_enable[2] && rn == 8'h86 ? 32'(dac_read) : own_q;
             // Nothing counts pixels
             8'h53, 8'h54, 8'h55, 8'h56, 8'h57: own <= '0;
             default: begin
-                own <= '1;
+                own <= 'x;
                 own_known <= 1'b0;
             end
         endcase

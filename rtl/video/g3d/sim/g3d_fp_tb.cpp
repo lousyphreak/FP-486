@@ -32,7 +32,7 @@ int main(int, char **argv) {
         bad[0] += t.mul != fmul(q[3].a, q[3].b);
         bad[1] += t.add != fadd(q[4].a, q[4].b);
         bad[2] += t.i2f != i2f(q[2].v, q[2].frac);
-        bad[3] += (t.fix ^ (u64)f2fix(q[2].a, q[2].e)) << 28 != 0;
+        bad[3] += (t.fix ^ (u64)f2fix(q[1].a, q[1].e)) << 28 != 0;
         bad[4] += t.rcp != rcp(q[4].a);
         const In &s = q[8];
         u32 want = s.op == 0 ? rcp(s.a) : s.op == 1 ? rsq(s.a) : s.op == 2 ? flog2(s.a) : fexp2(s.a);

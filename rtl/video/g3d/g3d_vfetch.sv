@@ -1,10 +1,13 @@
 // Vertex fetch. The index stage takes an index a clock, looks it up among
-// the vertices in the buffer (a FIFO cache of 54 slots) and hands triangles
+// the vertices in the buffer (54 slots, given out in turn) and hands triangles
 // of slots to the primitive queue. Vertices that are not there get a slot
 // and a job for the loader, which reads them from memory, turns their
 // dwords into the vertex engine's inputs, a dword a clock, and starts a
 // thread. The clipper's vertices, which are made from two others, are
 // loaded here as well.
+//
+// A table by the index's low bits has the slot that such an index got last;
+// the slot knows its index.
 //
 // A slot is only given away when no triangle in the queue uses it: each
 // slot remembers the number of the last triangle that did.
@@ -88,27 +91,44 @@ module g3d_vfetch (
     logic [23:0] left;
     logic [19:0] next_index;
     logic [SLOTW-1:0] sa, sb;                    // the primitive's earlier vertices
-    logic [19:0] tag [SLOTS];
     logic [SLOTS-1:0] tag_valid;
-    logic [6:0] last_use [SLOTS];
     logic [6:0] pushed, consumed;
     logic [SLOTW-1:0] victim;
 
-    wire step_ready = active && (!indexed || index_valid);
+    logic [SLOTW:0] clearing;              // the marks of the slots, after a reset
+    wire cleared = clearing[SLOTW];
+    wire step_ready = active && (!indexed || index_valid) && cleared;
     wire [19:0] index = indexed ? {4'b0, index_data} : next_index;
-    logic [SLOTS-1:0] match;
-    logic [SLOTW-1:0] hit_slot;
-    always_comb begin
-        hit_slot = '0;
-        for (int i = 0; i < SLOTS; i++) begin
-            match[i] = tag_valid[i] && tag[i] == index;
-            if (match[i]) hit_slot |= SLOTW'(i);
-        end
+    localparam int HASH = 9;
+    wire alloc;
+    wire [SLOTW-1:0] hit_slot;
+    wire [19:0] tag;
+    g3d_table #(.W(SLOTW), .DEPTH(1 << HASH)) places (.clk, .we(alloc), .wa(index[HASH-1:0]), .d(victim), .ra(index[HASH-1:0]), .q(hit_slot));
+    g3d_table #(.W(20), .DEPTH(1 << SLOTW)) tags (.clk, .we(alloc), .wa(victim), .d(index), .ra(hit_slot), .q(tag));
+    wire hit = tag == index && hit_slot < SLOTW'(SLOTS) && tag_valid[hit_slot];
+    // The last triangle of each slot, noted when the slot is not among the
+    // primitive's vertices any more: one a clock. A triangle that leaves three
+    // comes three steps after the one before it.
+    logic [2:0] leaves;                    // sa, sb, the new one: still to note
+    logic [2:0][SLOTW-1:0] leaver;
+    logic [6:0] leavers_last;
+    wire [1:0] noting = leaves[0] ? 2'd0 : leaves[1] ? 2'd1 : 2'd2;
+    wire [6:0] last_use;
+    g3d_table #(.W(7), .DEPTH(1 << SLOTW)) last_uses (.clk, .we(leaves != 0), .wa(leaver[noting]), .d(leavers_last), .ra(victim), .q(last_use));
+    wire victim_leaves = (leaves[0] && leaver[0] == victim) || (leaves[1] && leaver[1] == victim) || (leaves[2] && leaver[2] == victim);
+    wire [6:0] age = pushed - last_use;
+    // Not complete yet (a draw may leave vertices without a triangle): given
+    // out once more than done. Both marks are cleared after a reset.
+    wire vertex_done = vs_done && vs_done_slot < SLOTW'(SLOTS);
+    (* ram_style = "distributed" *) logic given [1 << SLOTW], done [1 << SLOTW];
+    wire [SLOTW-1:0] given_at = cleared ? victim : clearing[SLOTW-1:0], done_at = cleared ? vs_done_slot : clearing[SLOTW-1:0];
+    always_ff @(posedge clk) begin
+        if (!cleared || alloc) given[given_at] <= cleared && !given[given_at];
+        if (!cleared || vertex_done) done[done_at] <= cleared && !done[done_at];
+        clearing <= reset ? '0 : clearing + (SLOTW+1)'(!cleared);
     end
-    wire hit = |match;
-    wire [6:0] age = pushed - last_use[victim];
-    logic [(1 << SLOTW)-1:0] pending;                  // not complete yet: a draw may leave vertices without a triangle
-    wire victim_used = (age != 0 && age <= 7'(pushed - consumed)) || pending[victim];
+    wire pending = given[given_at] ^ done[victim];
+    wire victim_used = (age != 0 && age <= 7'(pushed - consumed)) || pending || victim_leaves;
     wire victim_pinned = (pos != 0 && victim == sa) || (pos == 2'd2 && victim == sb);
     wire job_full;
     wire can_allocate = !victim_used && !victim_pinned && !job_full;
@@ -116,7 +136,8 @@ module g3d_vfetch (
     wire makes_triangle = pos == 2'd2;
     wire step = step_ready && (hit || can_allocate) && (!makes_triangle || tri_ready);
     assign index_pop = step && indexed;
-    assign alloc_valid = step && !hit;
+    assign alloc = step && !hit;
+    assign alloc_valid = alloc;
     assign alloc_slot = victim;
     assign tri_valid = step_ready && (hit || can_allocate) && makes_triangle;
     // Lists: a b s. Strips: a b s, then a s b. Fans: a (the centre) b s.
@@ -132,7 +153,6 @@ module g3d_vfetch (
     (* ram_style = "distributed" *) logic [VERW-1:0] slot_version [1 << SLOTW];
     logic [VERS-1:0][6:0] vertices, triangles;
     wire [VERW-1:0] done_version = slot_version[vs_done_slot];
-    wire vertex_done = vs_done && vs_done_slot < SLOTW'(SLOTS);
     always_ff @(posedge clk) begin
         if (alloc_valid) slot_version[victim] <= version;
         for (int i = 0; i < VERS; i++) begin
@@ -157,14 +177,12 @@ module g3d_vfetch (
             odd <= 1'b0;
             tag_valid <= '0;
         end
+        if (leaves != 0) leaves[noting] <= 1'b0;
         if (step) begin
             next_index <= next_index + 1'b1;
             left <= left - 1'b1;
             if (left == 24'd1) active <= 1'b0;
-            if (!hit) begin
-                tag[victim] <= index;
-                tag_valid[victim] <= 1'b1;
-            end
+            if (!hit) tag_valid[victim] <= 1'b1;
             case (pos)
                 2'd0: begin
                     sa <= slot;
@@ -180,9 +198,9 @@ module g3d_vfetch (
                     if (prim == 2'd1) sa <= sb;
                     sb <= slot;
                     pushed <= pushed + 1'b1;
-                    last_use[sa] <= pushed;
-                    last_use[sb] <= pushed;
-                    last_use[slot] <= pushed;
+                    leavers_last <= pushed;
+                    leaver <= {slot, sb, sa};
+                    leaves <= prim == 2'd0 || left == 24'd1 ? 3'b111 : prim == 2'd1 ? 3'b001 : 3'b010;
                 end
             endcase
         end
@@ -190,13 +208,7 @@ module g3d_vfetch (
             // Triangles in the queue give a slot up soon, the current primitive may not.
             if (alloc_valid || victim_pinned) victim <= victim == SLOTW'(SLOTS - 1) ? '0 : victim + 1'b1;
         if (tri_consumed) consumed <= consumed + 1'b1;
-        if (vs_done) pending[vs_done_slot] <= 1'b0;
-        if (alloc_valid) pending[victim] <= 1'b1;
-        if (reset) begin
-            pending <= '0;
-            {active, immediate, tag_valid, pushed, consumed, victim} <= '0;
-            for (int i = 0; i < SLOTS; i++) last_use[i] <= '0;
-        end
+        if (reset) {active, immediate, tag_valid, pushed, consumed, victim, leaves} <= '0;
     end
 
     // ============================================================= requests

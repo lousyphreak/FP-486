@@ -283,6 +283,16 @@ module g3d_cp (
             endcase
     end
 
+    // The vertex state: a version takes a register's value, or all of the one before
+    vtx_t vtx_in;
+    logic [VERS-1:0][2:0] vtx_we;          // program, format, base
+    always_comb begin
+        vtx_in = flip ? vtx[version] : '{base: word[27:2], format: word[7:0], stride: word[21:16], pc: word[8:0]};
+        vtx_we = '0;
+        if (flip) vtx_we[next_version] = '1;
+        else if (take && state == REGS) vtx_we[version] = {addr[7:0] == R_VS_PC, addr[7:0] == R_VTX_FORMAT, addr[7:0] == R_VTX_BASE};
+    end
+
     always_ff @(posedge clk) begin
         if (state_ready) state_valid <= 1'b0;
         if (draw_valid && !draw_busy) draw_valid <= 1'b0;
@@ -303,9 +313,11 @@ module g3d_cp (
             const_data <= log_q[127:0];
             log_at[replays] <= log_at[replays] + 1'b1;
         end
-        if (flip) begin
-            version <= next_version;
-            vtx[next_version] <= vtx[version];
+        if (flip) version <= next_version;
+        for (int i = 0; i < VERS; i++) begin
+            if (vtx_we[i][0]) vtx[i].base <= vtx_in.base;
+            if (vtx_we[i][1]) {vtx[i].stride, vtx[i].format} <= {vtx_in.stride, vtx_in.format};
+            if (vtx_we[i][2]) vtx[i].pc <= vtx_in.pc;
         end
         case (state)
             HEAD: if (take) begin
@@ -349,9 +361,6 @@ module g3d_cp (
             REGS: if (take) begin
                 if (vertex_reg)
                     case (addr[7:0])
-                        R_VTX_BASE: vtx[version].base <= word[27:2];
-                        R_VTX_FORMAT: {vtx[version].stride, vtx[version].format} <= {word[21:16], word[7:0]};
-                        R_VS_PC: vtx[version].pc <= word[8:0];
                         R_CLIP_PC: clip_pc <= word[8:0];
                         default: ;
                     endcase

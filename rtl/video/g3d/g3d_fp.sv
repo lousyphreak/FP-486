@@ -3,9 +3,9 @@
 // NaN, and results are truncated. All units take an operation every clock and
 // never stall. sim/g3d_model.cpp has the same functions, bit for bit.
 
-// a * b, 4 clocks
+// a * b, 4 clocks; 0 with `zero`
 module g3d_fmul (
-    input  wire clk,
+    input  wire clk, zero,
     input  wire [31:0] a, b,
     output logic [31:0] q
 );
@@ -17,7 +17,7 @@ module g3d_fmul (
     always_ff @(posedge clk) begin
         {ma, mb} <= {1'b1, a[22:0], 1'b1, b[22:0]};
         s1 <= a[31] ^ b[31];
-        z1 <= a[30:23] == 0 || b[30:23] == 0;
+        z1 <= a[30:23] == 0 || b[30:23] == 0 || zero;
         e1 <= $signed({2'b0, a[30:23]}) + $signed({2'b0, b[30:23]}) - 10'sd127;
         p2 <= ma * mb;
         {s2, z2, e2} <= {s1, z1, e1};
@@ -94,14 +94,15 @@ module g3d_i2f #(
     end
 endmodule
 
-// a * 2^(32 - (e - 127)) mod 2^36, truncated towards zero, 3 clocks. The top
-// 26 bits of a value whose exponent is e at most are what the interpolators
-// take; the 10 below are the fraction that long gradients need.
+// a * 2^(32 - (e - 127)) mod 2^36, 2 clocks. A negative one is the ones'
+// complement of its magnitude. The top 26 bits of a value whose exponent is
+// e at most are what the interpolators take; the 10 below are the fraction
+// that long gradients need.
 module g3d_f2fix (
     input  wire clk,
     input  wire [31:0] a,
     input  wire [7:0] e,
-    output logic [35:0] q
+    output wire [35:0] q
 );
     logic [23:0] m1;
     logic signed [9:0] sh1;
@@ -109,6 +110,7 @@ module g3d_f2fix (
     logic [59:0] wide;
     logic [35:0] m2;
     assign wide = 60'(m1) << sh1[5:0];
+    assign q = m2 ^ {36{s2}};
     always_ff @(posedge clk) begin
         m1 <= {1'b1, a[22:0]};
         s1 <= a[31];
@@ -116,9 +118,117 @@ module g3d_f2fix (
         sh1 <= $signed({2'b0, a[30:23]}) - $signed({2'b0, e}) + 10'sd33;
         m2 <= zero1 || sh1 < 0 || sh1 > 59 ? '0 : wide[59:24];
         s2 <= s1;
-        q <= s2 ? -m2 : m2;
     end
 endmodule
+
+// x * p + y * q, 6 clocks: four multipliers in a row, the lower 17 bits of
+// x and y first
+module g3d_dot #(
+    parameter int W = 33,                  // 42 at most
+    parameter int OW = 51
+) (
+    input  wire clk,
+    input  wire signed [W-1:0] x, y,
+    input  wire signed [17:0] p, q,
+    output wire [OW-1:0] r
+);
+    localparam int H = W - 17;
+    logic signed [17:0] xl1, yl1, yl2, p1, p2, p3, q1, q2, q3, q4;
+    logic signed [H-1:0] xh1, xh2, xh3, yh1, yh2, yh3, yh4;
+    (* use_dsp = "yes" *) logic signed [42:0] m0, m1, m2, m3;
+    (* use_dsp = "yes" *) logic signed [47:0] s0, s1, s2, s3;
+    logic [16:0] l5, l6;
+    assign r = OW'({s3, l6});
+    always_ff @(posedge clk) begin
+        {xl1, yl1, yl2} <= {1'b0, x[16:0], 1'b0, y[16:0], yl1};
+        {xh3, xh2, xh1} <= {xh2, xh1, x[W-1:17]};
+        {yh4, yh3, yh2, yh1} <= {yh3, yh2, yh1, y[W-1:17]};
+        {p3, p2, p1} <= {p2, p1, p};
+        {q4, q3, q2, q1} <= {q3, q2, q1, q};
+        m0 <= xl1 * p1;
+        s0 <= 48'(m0);
+        m1 <= yl2 * q2;
+        s1 <= s0 + 48'(m1);
+        m2 <= xh3 * p3;
+        s2 <= (s1 >>> 17) + 48'(m2);
+        m3 <= yh4 * q4;
+        s3 <= s2 + 48'(m3);
+        {l6, l5} <= {l5, s1[16:0]};
+    end
+endmodule
+
+// n * v >> 16, 5 clocks: three multipliers in a row. For synthesis the slices
+// are written out: Vivado 2026.2 infers them without the registers of v2 and v3
+// when it optimizes across this module's borders, and says nothing.
+module g3d_quotient (
+    input  wire clk,
+    input  wire signed [50:0] n,
+    input  wire signed [24:0] v,
+    output wire [59:0] r
+);
+    logic l4, l5;
+    logic [16:0] h5;
+`ifdef SYNTHESIS
+    logic [16:0] c1;
+    wire [47:0] s0, s1, s2, sum0, sum1;
+    wire [29:0] v1, v2;
+    g3d_mac17 #(.FIRST(1), .BREG(1)) p0 (.clk, .a(30'(v)), .b({1'b0, n[16:0]}), .sum(48'b0), .a_next(v1), .sum_next(sum0), .p(s0));
+    g3d_mac17 #(.FIRST(0), .BREG(2)) p1 (.clk, .a(v1), .b({1'b0, n[33:17]}), .sum(sum0), .a_next(v2), .sum_next(sum1), .p(s1));
+    g3d_mac17 #(.FIRST(0), .BREG(2)) p2 (.clk, .a(v2), .b({c1[16], c1}), .sum(sum1), .a_next(), .sum_next(), .p(s2));
+    always_ff @(posedge clk) c1 <= n[50:34];
+`else
+    logic signed [17:0] a1, b1, b2;
+    logic signed [16:0] c1, c2, c3;
+    logic signed [24:0] v1, v2, v3;
+    logic signed [42:0] m0, m1, m2;
+    logic signed [47:0] s0, s1, s2;
+    always_ff @(posedge clk) begin
+        a1 <= {1'b0, n[16:0]};
+        {b2, b1} <= {b1, 1'b0, n[33:17]};
+        {c3, c2, c1} <= {c2, c1, n[50:34]};
+        {v3, v2, v1} <= {v2, v1, v};
+        m0 <= a1 * v1;
+        s0 <= 48'(m0);
+        m1 <= b2 * v2;
+        s1 <= (s0 >>> 17) + 48'(m1);
+        m2 <= c3 * v3;
+        s2 <= (s1 >>> 17) + 48'(m2);
+    end
+`endif
+    assign r = {s2[41:0], h5, l5};
+    always_ff @(posedge clk) begin
+        {l5, l4} <= {l4, s0[16]};
+        h5 <= s1[16:0];
+    end
+endmodule
+
+`ifdef SYNTHESIS
+// One of the DSP slices above: a register at a, BREG of them at b, the product,
+// and it plus the slice before >> 17.
+module g3d_mac17 #(
+    parameter int FIRST = 1,               // a comes from outside, there is no slice before
+    parameter int BREG = 1
+) (
+    input  wire clk,
+    input  wire [29:0] a,
+    input  wire [17:0] b,
+    input  wire [47:0] sum,
+    output wire [29:0] a_next,
+    output wire [47:0] sum_next, p
+);
+    DSP48E1 #(
+        .A_INPUT(FIRST != 0 ? "DIRECT" : "CASCADE"), .AREG(1), .ACASCREG(1), .BREG(BREG), .BCASCREG(BREG), .CREG(1), .DREG(1), .ADREG(1),
+        .MREG(1), .PREG(1), .USE_DPORT("FALSE"), .INMODEREG(0), .OPMODEREG(0), .ALUMODEREG(0), .CARRYINREG(0), .CARRYINSELREG(0)
+    ) slice (
+        .CLK(clk), .A(FIRST != 0 ? a : 30'b0), .ACIN(FIRST != 0 ? 30'b0 : a), .B(b), .C('1), .D('0), .PCIN(sum), .P(p), .ACOUT(a_next), .PCOUT(sum_next),
+        .INMODE(5'b0), .OPMODE(FIRST != 0 ? 7'b0000101 : 7'b1010101), .ALUMODE(4'b0), .CARRYIN(1'b0), .CARRYINSEL(3'b0),
+        .CEA1(1'b0), .CEA2(1'b1), .CEB1(1'(BREG == 2)), .CEB2(1'b1), .CEC(1'b0), .CED(1'b0), .CEAD(1'b0), .CEM(1'b1), .CEP(1'b1), .CECTRL(1'b0),
+        .CEALUMODE(1'b0), .CEINMODE(1'b0), .CECARRYIN(1'b0), .RSTA(1'b0), .RSTB(1'b0), .RSTC(1'b0), .RSTD(1'b0), .RSTM(1'b0), .RSTP(1'b0), .RSTCTRL(1'b0),
+        .RSTALUMODE(1'b0), .RSTINMODE(1'b0), .RSTALLCARRYIN(1'b0), .BCIN(18'b0), .CARRYCASCIN(1'b0), .MULTSIGNIN(1'b0),
+        .BCOUT(), .CARRYCASCOUT(), .MULTSIGNOUT(), .CARRYOUT(), .OVERFLOW(), .UNDERFLOW(), .PATTERNDETECT(), .PATTERNBDETECT()
+    );
+endmodule
+`endif
 
 // 1 / a, 5 clocks: 512 values with the difference to the next
 module g3d_rcp (

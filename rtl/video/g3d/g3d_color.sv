@@ -128,8 +128,10 @@ module g3d_color (
     initial for (int i = 0; i < SECTORS; i++) last_use[i] = '0;
     wire [15:0] victim_age = quad_seq - last_use[victim];
 
-    typedef enum logic [1:0] {F_IDLE, F_SECTORS, F_DRAIN} flush_t;
+    typedef enum logic [1:0] {F_IDLE, F_SECTORS, F_DRAIN, F_RESET} flush_t;
     flush_t fstate;
+    logic flush_asked;                     // while the marks are cleared after a reset
+    logic [8:0] f_line;
     logic [4:0] f_slot;
     assign flushing = fstate != F_IDLE;
     typedef struct packed {
@@ -137,13 +139,14 @@ module g3d_color (
         sector_t sector;
         logic unused;
         logic [15:0] after;
+        logic [15:0] lines;                // pairs of rows that hold something
     } evict_t;
     evict_t evict_in;
     wire f_evict = fstate == F_SECTORS && evict_room && tag_valid[f_slot];
     wire evict_push = (allocate && tag_valid[victim]) || f_evict;
     always_comb begin
-        evict_in = '{slot: victim, sector: tag[victim], unused: victim_age >= 16'd1024, after: last_use[victim]};
-        if (f_evict) evict_in = '{slot: f_slot, sector: tag[f_slot], unused: 1'b1, after: '0};
+        evict_in = '{slot: victim, sector: tag[victim], unused: victim_age >= 16'd1024, after: last_use[victim], lines: clash && !flushing ? touched_q : touched[flushing ? f_slot : hand]};
+        if (f_evict) {evict_in.slot, evict_in.sector, evict_in.unused, evict_in.after} = {f_slot, tag[f_slot], 1'b1, 16'd0};
     end
     always_ff @(posedge clk) begin
         if (allocate) begin
@@ -183,11 +186,16 @@ module g3d_color (
                 f_slot <= f_slot + 1'b1;
                 if (&f_slot) fstate <= F_DRAIN;
             end
-            default: if (flush_done) fstate <= F_IDLE;
+            F_DRAIN: if (flush_done) fstate <= F_IDLE;
+            default: begin
+                f_line <= f_line + 1'b1;
+                if (&f_line) fstate <= flush_asked || flush_start ? F_SECTORS : F_IDLE;
+            end
         endcase
+        flush_asked <= fstate == F_RESET && (flush_asked || flush_start);
         if (reset) begin
-            {tag_valid, used, hand, g_valid, fills_asked, evicts_asked, quad_seq, f_slot} <= '0;
-            fstate <= F_IDLE;
+            {tag_valid, used, hand, g_valid, fills_asked, evicts_asked, quad_seq, f_slot, f_line, flush_asked} <= '0;
+            fstate <= F_RESET;
         end
     end
     // The tags run ahead of the pixels by more than the memory takes to answer.
@@ -196,7 +204,7 @@ module g3d_color (
     cquad_t out_in;
     always_ff @(posedge clk) begin
         out_push <= c2_go && !reset;
-        out_in <= cquad_t'{q: c2, color: c2_color, slot: hit_slot, evict: evicts_asked, fill: fill_number};
+        out_in <= cquad_t'{q: c2, color: c2_color, slot: hit_slot, filled: c2_blend || filled_q[c2_at], evict: evicts_asked, fill: fill_number};
     end
     wire [$clog2(AHEAD):0] out_count;
     logic out_has_room;
@@ -220,12 +228,30 @@ module g3d_color (
     logic [1:0][15:0] bank_dirty;
     wire [1:0][143:0] bank_q;
     for (genvar b = 0; b < 2; b++) begin : bank
-        for (genvar i = 0; i < 16; i++) begin : lane
-            g3d_ram #(.W(9), .DEPTH(512)) ram (.clk, .we(bank_en[b][i]), .wa(bank_wa[b]), .d({bank_dirty[b][i], bank_wd[b][8*i +: 8]}),
-                                               .ra(p_read ? p_addr : e_addr), .q(bank_q[b][9*i +: 9]));
+        wire [143:0] d;
+        for (genvar i = 0; i < 16; i++) assign d[9*i +: 9] = {bank_dirty[b][i], bank_wd[b][8*i +: 8]};
+        g3d_lane_ram #(.LANES(16), .W(9), .DEPTH(512)) ram (.clk, .we(bank_en[b]), .wa(bank_wa[b]), .d, .ra(p_read ? p_addr : e_addr), .q(bank_q[b]));
+    end
+    // Lines that pixels have written since their sector was given out: the
+    // first write also sets the bytes it does not have to unwritten. The
+    // pixels mark a line and the evictor takes the mark away, each in a memory
+    // of its own: a line has a mark where the two differ.
+    logic w10;
+    logic [8:0] addr10;
+    logic [1:0][15:0] en10;
+    wire [1:0] marked10, marked_e;
+    logic e_read_bank;
+    for (genvar b = 0; b < 2; b++) begin : marks
+        (* ram_style = "distributed" *) logic given [512], taken [512];
+        initial for (int i = 0; i < 512; i++) {given[i], taken[i]} = '0;
+        wire [8:0] at = fstate == F_RESET ? f_line : e_addr;
+        assign marked10[b] = given[addr10] != taken[addr10];
+        assign marked_e[b] = given[at] != taken[at];
+        always_ff @(posedge clk) begin
+            if (w10 && en10[b] != 0) given[addr10] <= !taken[addr10];
+            if (fstate == F_RESET || (e_read && e_read_bank == 1'(b))) taken[at] <= given[at];
         end
     end
-    logic [511:0][1:0] init;               // the line holds something, from the first write on
 
     // =============================================================== evict
     localparam int ED = 8;
@@ -264,14 +290,10 @@ module g3d_color (
     wire e_room = eo_count < 6'd28;
     assign e_addr = {eq.slot, e_row[1], e_line};
     assign e_read = es == E_LINES && e_todo != 0 && e_room && !p_read;
-    function automatic logic [7:0] row_lines(input logic [511:0][1:0] in, input logic [4:0] slot, input logic [1:0] row);
-        logic [7:0] m;
-        for (int i = 0; i < 8; i++) m[i] = in[{slot, row[1], 3'(i)}][row[0]];
-        return m;
-    endfunction
+    assign e_read_bank = e_row[0];
     typedef struct packed {
         logic [27:4] line;
-        logic odd, last;
+        logic odd, holds, last;
     } eside_t;
     eside_t es1, es2;
     logic e1, e2;
@@ -286,7 +308,7 @@ module g3d_color (
                 es <= E_ROW;
             end
             E_ROW: begin
-                e_todo <= row_lines(init, eq.slot, e_row);
+                e_todo <= eq.lines[8*e_row[1] +: 8];
                 es <= E_LINES;
             end
             E_LINES: begin
@@ -301,7 +323,7 @@ module g3d_color (
             default: if (e_room) es <= E_IDLE;      // the mark goes into the queue
         endcase
         e1 <= e_read || (es == E_LAST && e_room);
-        es1 <= '{line: e_base + 24'(e_line), odd: e_row[0], last: es == E_LAST};
+        es1 <= '{line: e_base + 24'(e_line), odd: e_row[0], holds: marked_e[e_row[0]], last: es == E_LAST};
         {e2, es2} <= {e1, es1};
         if (eq_pop) evicts_through <= evicts_through + 1'b1;
         if (evict_push) begin
@@ -327,11 +349,11 @@ module g3d_color (
         eo_in.mark = es2.last;
         for (int i = 0; i < 16; i++) begin
             eo_in.data[8*i +: 8] = q[9*i +: 8];
-            eo_in.sel[i] = q[9*i + 8] && !es2.last;
+            eo_in.sel[i] = q[9*i + 8] && es2.holds && !es2.last;
         end
     end
     g3d_fifo #(.W($bits(write_t)), .DEPTH(32)) evict_out (
-        .clk, .reset, .push(e2), .din(eo_in), .pop(wr_ready), .dout(wr), .valid(wr_valid), .full(), .count(eo_count)
+        .clk, .reset, .push(e2 && (es2.last || eo_in.sel != 0)), .din(eo_in), .pop(wr_ready), .dout(wr), .valid(wr_valid), .full(), .count(eo_count)
     );
     assign flush_done = fstate == F_DRAIN && leaving == '0 && !eq_valid && es == E_IDLE && !eq_pop;
 
@@ -485,7 +507,7 @@ module g3d_color (
     // Quads of the same line that follow each other make one write, and one read.
     localparam int P = 11;
     typedef struct packed {
-        logic color, blend, marker, late, same;
+        logic color, blend, marker, late, same, filled;
         logic [4:0] slot;
         logic [9:0] qx, qy;
         logic [3:0] cov;
@@ -528,21 +550,22 @@ module g3d_color (
     rstate_t c1s, c2s, c3s, c4s;           // state along the way
     logic [3:0][3:0][7:0] dst3;
     logic [3:0][3:0][7:0] src3, src4, dst4;
-    logic [3:0][3:0][8:0] fs4, fd4;
-    function automatic logic [8:0] up(input logic [7:0] c);
-        return 9'(c) + 9'(c[7]);
+    logic [3:0][3:0][7:0] fs4, fd4;
+    // A factor f of 0 to 256 is held as f - 1 above 128: y + y[7]. So 256 - f
+    // is the complement of y. What is chosen does not depend on the pixel: {of
+    // the pixel's alphas, of the channel, the second one of them, complement}
+    typedef struct packed {
+        logic alpha, channel, second, minus;
+    } choice_t;
+    function automatic choice_t choice(input logic [3:0] n);
+        return '{alpha: n[3:1] == 3'd2 || n[3:1] == 3'd3, channel: n[3:1] == 3'd1 || n[3:1] == 3'd4, second: n[3:1] == 3'd3 || n[3:1] == 3'd4, minus: n[0]};
     endfunction
-    function automatic logic [8:0] factor(input logic [3:0] n, input logic [7:0] s, input logic [7:0] sa, input logic [7:0] d, input logic [7:0] da);
-        logic [8:0] v;
-        case (n[3:1])
-            3'd1: v = up(s);
-            3'd2: v = up(sa);
-            3'd3: v = up(da);
-            3'd4: v = up(d);
-            default: v = '0;
-        endcase
-        return n[0] ? 9'd256 - v : v;
+    function automatic logic [7:0] factor(input choice_t n, input logic [7:0] s, input logic [7:0] sa, input logic [7:0] d, input logic [7:0] da);
+        logic [7:0] a;
+        a = (!n.alpha ? 8'd0 : n.second ? da : sa) ^ {8{n.minus}};       // the same for all channels
+        return !n.channel ? a : (n.second ? d : s) ^ {8{n.minus}};
     endfunction
+    choice_t src_choice, dst_choice;       // in clock 3
     logic [3:0][31:0] old2;                // as stored
     logic [1:0][127:0] old_lines, old_kept;
     always_ff @(posedge clk) old_kept <= old_lines;
@@ -558,7 +581,7 @@ module g3d_color (
     always_ff @(posedge clk) begin
         pv <= reset ? '0 : {pv[P-1:1], pixel_ready};
         ps[1] <= '{color: pixel.c.color, blend: pc.blend, marker: pixel.c.q.marker, late: pc.late && pixel.c.q.cov != 0 && !pixel.c.q.marker,
-                   slot: pixel.c.slot, qx: pixel.c.q.qx, qy: pixel.c.q.qy, cov: pixel.c.q.cov, ctx: pixel.c.q.ctx, same: p_same};
+                   slot: pixel.c.slot, qx: pixel.c.q.qx, qy: pixel.c.q.qy, cov: pixel.c.q.cov, ctx: pixel.c.q.ctx, same: p_same, filled: pixel.c.filled};
         for (int i = 2; i <= P; i++) ps[i] <= ps[i-1];
         c1s <= pc;
         p1_argb <= pixel.argb;
@@ -578,11 +601,13 @@ module g3d_color (
             else if (surface.rgb555) dst3[i] <= {8'hff, o[14:10], o[14:12], o[9:5], o[9:7], o[4:0], o[4:2]};
             else dst3[i] <= {8'hff, o[15:11], o[15:13], o[10:5], o[10:9], o[4:0], o[4:2]};
         end
+        src_choice <= choice(c2s.blend ? c2s.src : 4'd1);
+        dst_choice <= choice(c2s.blend ? c2s.dst : 4'd0);
         // 4
         {src4, dst4} <= {src3, dst3};
         for (int i = 0; i < 4; i++) for (int l = 0; l < 4; l++) begin
-            fs4[i][l] <= !c3s.blend ? 9'd256 : factor(c3s.src, src3[i][l], src3[i][3], dst3[i][l], dst3[i][3]);
-            fd4[i][l] <= !c3s.blend ? 9'd0 : factor(c3s.dst, src3[i][l], src3[i][3], dst3[i][l], dst3[i][3]);
+            fs4[i][l] <= factor(src_choice, src3[i][l], src3[i][3], dst3[i][l], dst3[i][3]);
+            fd4[i][l] <= factor(dst_choice, src3[i][l], src3[i][3], dst3[i][l], dst3[i][3]);
         end
     end
     rstate_t c8s;
@@ -593,15 +618,17 @@ module g3d_color (
     logic [3:0][3:0][3:0] take8;           // for dithering, see below
     for (genvar i = 0; i < 4; i++) begin : pixel_blend
         for (genvar l = 0; l < 4; l++) begin : channel
-            (* use_dsp = "yes" *) logic [17:0] m5, m6a, sum7;
-            logic [7:0] d5;
-            logic [8:0] fd5;
-            (* use_dsp = "yes" *) logic [17:0] n6;
+            logic [7:0] d5, fd5;
+            // 1 to 256, or 0, in the slices' own first adder
+            (* use_dsp = "yes" *) wire signed [9:0] fs = $signed({2'b0, fs4[i][l]}) + $signed({9'b0, fs4[i][l][7]});
+            (* use_dsp = "yes" *) wire signed [9:0] fd = $signed({2'b0, fd5}) + $signed({9'b0, fd5[7]});
+            (* use_dsp = "yes" *) logic signed [18:0] m5, m6a, sum7;
+            (* use_dsp = "yes" *) logic signed [18:0] n6;
             always_ff @(posedge clk) begin
-                m5 <= src4[i][l] * fs4[i][l];
+                m5 <= $signed({1'b0, src4[i][l]}) * fs;
                 {d5, fd5} <= {dst4[i][l], fd4[i][l]};
-                m6a <= m5 + 18'd128;
-                n6 <= d5 * fd5;
+                m6a <= m5 + 19'sd128;
+                n6 <= $signed({1'b0, d5}) * fd;
                 sum7 <= m6a + n6;
                 res8[i][l] <= sum7[17:16] != 0 ? 8'hff : sum7[15:8];
                 take8[i][l] <= take(sum7[17:16] != 0 ? 4'hf : sum7[15:12], c7s, l == 1);
@@ -658,10 +685,10 @@ module g3d_color (
     logic [3:0] mask9;
     // 10: the lines, and whether they are new
     logic [1:0][127:0] data10, data11;
-    logic [1:0][15:0] en10, en11;
+    logic [1:0][15:0] en11;
     logic [1:0] fresh11;
-    logic [8:0] addr10, addr11;
-    logic w10, w11;
+    logic [8:0] addr11;
+    logic w11;
     logic [1:0] quad11;
     // The write that is being collected
     logic [1:0] h_fresh;
@@ -691,7 +718,7 @@ module g3d_color (
         w11 <= w10;
         quad11 <= surface.wide ? {1'b0, ps[10].qx[0]} : ps[10].qx[1:0];
         {data11, en11, addr11} <= {data10, en10, addr10};
-        for (int b = 0; b < 2; b++) fresh11[b] <= !init[addr10][b];
+        for (int b = 0; b < 2; b++) fresh11[b] <= !marked10[b] && !ps[10].filled;
         // collected
         h_valid <= w11 && !reset;
         h_addr <= addr11;
@@ -704,14 +731,6 @@ module g3d_color (
         ctx_free <= pv[10] && ps[10].marker && !reset;
         quads_through <= quads_through + 16'(pv[P] && ps[P].color);
         if (reset) quads_through <= '0;
-    end
-    logic [4:0] evicted_slot;
-    always_ff @(posedge clk) begin
-        if (w10) for (int b = 0; b < 2; b++) if (en10[b] != 0) init[addr10][b] <= 1'b1;
-        if (line_pop) init[fill_addr][run.row[0]] <= 1'b1;
-        if (eq_pop) for (int i = 0; i < 16; i++) init[{evicted_slot, 4'(i)}] <= '0;
-        if (reset) init <= '0;
-        if (es == E_ADDRESS) evicted_slot <= eq.slot;
     end
     always_comb
         for (int b = 0; b < 2; b++) begin

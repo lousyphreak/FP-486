@@ -220,7 +220,7 @@ module g3d_grad (
         g3d_i2f #(.W(18)) c (.clk, .v(n1[l]), .frac(f1[l]), .q(n4[l]));
     end
     logic [SLOTW-1:0] tri_slot;
-    logic tri_is_rect;
+    logic tri_is_rect, tri_is_pixels;
     always_ff @(posedge clk) begin
         pv <= {pv[4:1], (take && (state == CORNER || state == GROUP)) || writing};
         vs_valid <= eng_valid || pv[4];
@@ -237,12 +237,13 @@ module g3d_grad (
             waiting <= 1'b1;
             tri_slot <= w4.slot - SLOTW'(2);
             tri_is_rect <= w4.rect;
+            tri_is_pixels <= w4.convert;
         end
         stuck <= waiting && !tri_ready;
         if (reset) {pv, vs_valid, vs_done, waiting, stuck} <= '0;
     end
     assign tri_valid = waiting || fetch_tri_valid;
     assign tri_slots = waiting ? {tri_slot, SLOTW'(tri_slot + 6'd2), SLOTW'(tri_slot + 6'd1), tri_slot} : fetch_tri_slots;
-    assign tri_grad = waiting;
+    assign tri_grad = waiting && !tri_is_pixels;
     assign tri_rect = waiting && tri_is_rect;
 endmodule

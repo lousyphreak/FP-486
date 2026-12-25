@@ -24,18 +24,18 @@ At 100 MHz the core can fill 4 pixels a clock with two textures each (400 Mpixel
 | | |
 | --- | ---: |
 | Flat, no depth | 384 Mpixel/s |
-| Flat, depth test passes | 301 Mpixel/s |
+| Flat, depth test passes | 295 Mpixel/s |
 | Hidden behind something (Hi-Z) | 2,900 Mpixel/s |
-| Textured, no depth / with depth | 333 / 215 Mpixel/s |
+| Textured, no depth / with depth | 334 / 214 Mpixel/s |
 | DXT1 texture and depth | 248 Mpixel/s |
 | Trilinear and depth | 119 Mpixel/s |
-| Two textures and depth | 180 Mpixel/s |
-| Alpha blending | 306 Mpixel/s |
-| Tiny triangles, transformed / and lit | 15.6 / 14.3 million/s |
+| Two textures and depth | 181 Mpixel/s |
+| Alpha blending | 307 Mpixel/s |
+| Tiny triangles, transformed / and lit | 15.6 / 14.2 million/s |
 | Tiny triangles, two lights with specular | 4.7 million/s |
 | Triangles of about 21 pixels, textured, depth (the test `50 pixels`) | 6.7 million/s |
 
-What limits it is memory in nearly all fill tests: the port has 1.6 GB/s, and about 80% of that is usable. Small triangles are limited by the vertex engine. The 486 writes a command dword in 10 clocks (40 MB/s), which limits scenes of many small objects: boxes with their own matrix reach 3.8 million triangles/s, where the core alone could draw 8.2.
+What limits it is memory in nearly all fill tests: the port has 1.6 GB/s, and about 80% of that is usable. Small triangles are limited by the vertex engine. The 486 writes a command dword in 10 clocks (40 MB/s), which limits scenes of many small objects: boxes with their own matrix reach 3.7 million triangles/s, where the core alone could draw 8.2.
 
 ## Bus interface
 

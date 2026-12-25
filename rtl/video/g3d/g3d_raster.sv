@@ -31,7 +31,7 @@ module g3d_raster (
     logic busy;
     info_t cur;
     logic [2:0][EW-1:0] e_top, e;          // at the column's first tile, and at this group's
-    logic [2:0][22:0] corner;              // from a tile's first pixel to its innermost corner
+    wire [2:0][22:0] corner;               // from a tile's first pixel to its innermost corner
     logic [7:0] dx;                        // tiles from the column in which the triangle starts
     logic [8:0] dy;
     wire [8:0] tiles_y = cur.y1[10:2] - cur.y0[10:2];
@@ -58,13 +58,14 @@ module g3d_raster (
     // The edges are given for the triangle's first tile: back to its column
     logic pre_valid;
     rjob_t pre;
+    wire [2:0][EW-1:0] pre_e;
     wire load = pre_valid && (!busy || (advance && ((last_group && last_row) || cur.marker)));
     assign job_ready = !pre_valid || load;
-    function automatic logic [EW-1:0] in_column(input logic [33:0] v, input logic signed [17:0] sx, input logic [2:0] tiles);
-        logic signed [20:0] back;
-        back = sx * $signed({1'b0, tiles});
-        return EW'($signed(v)) - (EW'(back) <<< 3);
-    endfunction
+    for (genvar k = 0; k < 3; k++) begin : columns
+        (* use_dsp = "yes" *) logic signed [EW+3:0] first;
+        always_ff @(posedge clk) if (job_ready) first <= $signed({job.e[k], 3'b0}) - $signed(job.ex[k]) * $signed({1'b0, job.x0[5:3], 6'b0});
+        assign pre_e[k] = first[EW+2:3];
+    end
     always_ff @(posedge clk) begin
         if (job_ready) begin
             pre_valid <= job_valid;
@@ -73,40 +74,43 @@ module g3d_raster (
         if (reset) pre_valid <= 1'b0;
     end
 
-    function automatic logic [22:0] innermost(input logic signed [17:0] sx, input logic signed [17:0] sy);
-        return (sx[17] ? 23'd0 : 23'(sx) * 23'd7) + (sy[17] ? 23'd0 : 23'(sy) * 23'd3);
-    endfunction
     function automatic logic signed [EW-1:0] wide(input logic signed [17:0] s);
         return EW'(s);
     endfunction
+    logic [2:0][EW-1:0] below, right;      // a row further, and the next column's top
+    always_comb
+        for (int k = 0; k < 3; k++) begin
+            below[k] = e[k] + (wide(cur.ey[k]) <<< 2);
+            right[k] = e_top[k] + (wide(cur.ex[k]) <<< 6);
+        end
     always_ff @(posedge clk) begin
-        if (advance) begin
-            if (busy) begin
-                dy <= dy + 1'b1;
-                for (int k = 0; k < 3; k++) e[k] <= e[k] + (wide(cur.ey[k]) <<< 2);
-                if (last_row) begin
-                    dy <= '0;
-                    dx <= dx + 8'd8;
-                    for (int k = 0; k < 3; k++) begin
-                        e[k] <= e_top[k] + (wide(cur.ex[k]) <<< 6);
-                        e_top[k] <= e_top[k] + (wide(cur.ex[k]) <<< 6);
-                    end
-                    if (last_group) busy <= 1'b0;
-                end
-                if (cur.marker) busy <= 1'b0;
+        if (advance || load)
+            for (int k = 0; k < 3; k++) begin
+                e[k] <= load ? pre_e[k] : last_row ? right[k] : below[k];
+                if (load || last_row) e_top[k] <= load ? pre_e[k] : right[k];
             end
+        if (advance && busy) begin
+            dy <= dy + 1'b1;
+            if (last_row) begin
+                dy <= '0;
+                dx <= dx + 8'd8;
+                if (last_group) busy <= 1'b0;
+            end
+            if (cur.marker) busy <= 1'b0;
         end
         if (load) begin
             busy <= 1'b1;
             cur <= '{marker: pre.marker, tri_id: pre.tri_id, ctx: pre.ctx, x0: pre.x0, y0: pre.y0, x1: pre.x1, y1: pre.y1, ex: pre.ex, ey: pre.ey};
             {dx, dy} <= '0;
-            for (int k = 0; k < 3; k++) begin
-                e[k] <= in_column(pre.e[k], pre.ex[k], pre.x0[5:3]);
-                e_top[k] <= in_column(pre.e[k], pre.ex[k], pre.x0[5:3]);
-                corner[k] <= innermost(pre.ex[k], pre.ey[k]);
-            end
         end
         if (reset) busy <= 1'b0;
+    end
+    // Seven pixels to the right if the edge's value grows there, three down
+    for (genvar k = 0; k < 3; k++) begin : corners
+        wire signed [17:0] sx = pre.ex[k], sy = pre.ey[k];
+        (* use_dsp = "yes" *) logic signed [23:0] sum;
+        always_ff @(posedge clk) if (load) sum <= sx * $signed({1'b0, {3{!sx[17]}}}) + sy * $signed({1'b0, {2{!sy[17]}}});
+        assign corner[k] = sum[22:0];
     end
 
     // 1: which of the 8 tiles are in the box
@@ -195,8 +199,9 @@ module g3d_raster (
     logic [7:0] cols;
     logic [3:0] rows;
     always_comb begin
-        for (int x = 0; x < 8; x++) cols[x] = {f3.tx, 3'(x)} >= f3.x0 && {f3.tx, 3'(x)} <= f3.x1;
-        for (int y = 0; y < 4; y++) rows[y] = {f3.ty, 2'(y)} >= f3.y0 && {f3.ty, 2'(y)} <= f3.y1;
+        // The tile is one of those in the box.
+        for (int x = 0; x < 8; x++) cols[x] = !(f3.tx == f3.x0[10:3] && 3'(x) < f3.x0[2:0]) && !(f3.tx == f3.x1[10:3] && 3'(x) > f3.x1[2:0]);
+        for (int y = 0; y < 4; y++) rows[y] = !(f3.ty == f3.y0[10:2] && 2'(y) < f3.y0[1:0]) && !(f3.ty == f3.y1[10:2] && 2'(y) > f3.y1[1:0]);
     end
     always_ff @(posedge clk) begin
         f1_valid <= take && !reset;
@@ -218,11 +223,7 @@ module g3d_raster (
         for (int y = 0; y < 4; y++) for (int x = 0; x < 8; x++) begin
             automatic logic in;
             in = 1'b1;
-            for (int k = 0; k < 3; k++) begin
-                automatic logic signed [FW-1:0] s;
-                s = row2[k][y] + col2[k][x];
-                in &= !s[FW-1];
-            end
+            for (int k = 0; k < 3; k++) in &= row2[k][y] > ~col2[k][x];      // the sum is not negative
             cov3[8*y + x] <= in;
         end
 

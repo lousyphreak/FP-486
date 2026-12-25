@@ -10,6 +10,7 @@ module voodoo_fifo #(
     input  wire clk, reset,
     input  wire push,                      // only while `room`
     input  wire [W-1:0] din,
+    input  wire hold,                      // no `room` yet
     output logic room,
     input  wire pop,
     output wire valid,
@@ -33,8 +34,8 @@ module voodoo_fifo #(
         .clk, .reset, .push, .din, .pop(in_pop), .dout(in_head), .valid(in_valid), .full(), .count(in_count)
     );
     wire [9:0] near_count;
-    logic near_push;
-    logic [W-1:0] near_din;
+    wire near_push;
+    wire [W-1:0] near_din;
     g3d_bfifo #(.W(W), .DEPTH(512)) near (
         .clk, .reset, .push(near_push), .din(near_din), .pop, .dout, .valid, .count(near_count)
     );
@@ -46,10 +47,9 @@ module voodoo_fifo #(
     wire away_valid, away_pop, back_valid, back_pop;
     wire [4:0] away_count, back_count;
     wire [2*W-1:0] away_line, back_line;
-    logic away_push;
-    logic [2*W-1:0] away_din;
+    wire away_push;
     g3d_fifo #(.W(2*W), .DEPTH(16)) away (
-        .clk, .reset, .push(away_push), .din(away_din), .pop(away_pop), .dout(away_line), .valid(away_valid), .full(), .count(away_count)
+        .clk, .reset, .push(away_push), .din({in_head, first}), .pop(away_pop), .dout(away_line), .valid(away_valid), .full(), .count(away_count)
     );
     g3d_fifo #(.W(2*W), .DEPTH(16)) back (
         .clk, .reset, .push(rd_reply), .din({rd_data[64 +: W], rd_data[0 +: W]}), .pop(back_pop), .dout(back_line), .valid(back_valid), .full(),
@@ -60,12 +60,16 @@ module voodoo_fifo #(
     logic second;                          // of the line at the head of `back`
     logic empty;                           // nothing between `entry` and `near`
     always_comb
-        empty = !half && !away_push && !away_valid && written == asked && coming == 0 && !back_valid;
+        empty = !half && !away_valid && written == asked && coming == 0 && !back_valid;
     logic far;                             // entries take the long way
     wire take = in_valid && (far ? away_count < 5'd13 : !near_full);
     assign in_pop = take;
-    wire flush = half && !away_push && !away_valid && written == asked && coming == 0 && !back_valid && !near_full && !in_valid;
+    wire flush = half && !away_valid && written == asked && coming == 0 && !back_valid && !near_full && !in_valid;
     assign back_pop = back_valid && second && !near_full;
+    assign away_push = take && far && half;
+    // One of these at a time: the ways are used one after the other
+    assign near_push = (take && !far) || flush || (back_valid && !near_full);
+    assign near_din = back_valid ? back_line[second ? W : 0 +: W] : half ? first : in_head;
 
     // Runs
     logic [3:0] wr_run, rd_run;
@@ -77,28 +81,12 @@ module voodoo_fifo #(
     assign rd_line = RING + 24'(asked);
     wire [L-1:0] there = landed - asked;
     always_ff @(posedge clk) begin
-        near_push <= 1'b0;
-        away_push <= 1'b0;
-        if (take && !far) begin
-            near_push <= 1'b1;
-            near_din <= in_head;
-        end
         if (take && far) begin
             half <= !half;
             first <= in_head;
-            away_push <= half;
-            away_din <= {in_head, first};
         end
-        if (flush) begin
-            half <= 1'b0;
-            near_push <= 1'b1;
-            near_din <= first;
-        end
-        if (back_valid && !near_full) begin
-            second <= !second;
-            near_push <= 1'b1;
-            near_din <= back_line[second ? W : 0 +: W];
-        end
+        if (flush) half <= 1'b0;
+        if (back_valid && !near_full) second <= !second;
         if (!far) far <= in_valid && near_full;
         else if (empty && !(take)) far <= 1'b0;
 
@@ -112,9 +100,9 @@ module voodoo_fifo #(
         asked <= asked + L'(rd_valid && rd_ready);
         coming <= coming + 5'(rd_valid && rd_ready) - 5'(rd_reply);
         count <= count + 17'(push) - 17'(pop && valid);
-        room <= in_count < 5'd12 && count < 17'd65500;
+        room <= in_count < 5'd12 && count < 17'd65500 && !hold;
         if (reset) begin
-            {near_push, away_push, half, second, far, wr_run, rd_run, written, landed, asked, coming, count, room} <= '0;
+            {half, second, far, wr_run, rd_run, written, landed, asked, coming, count, room} <= '0;
         end
     end
 endmodule

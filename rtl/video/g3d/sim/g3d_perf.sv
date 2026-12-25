@@ -58,13 +58,13 @@ module g3d_perf #(
                        "t part waits", "t parts full", "t miss room", "t order empty", "t line room", "t read waits", "t block in use", "t unpack", "t parts", "t samples empty"};
     `define T core.texture[0].tmu
     wire [E-1:0] e = {
-        !`T.sample_valid, `T.a10_go, `T.d_valid, `T.l_full && !`T.l_through, `T.rd_valid && !`T.rd_ready, `T.order_valid && `T.line_room < 7'(`T.m_lines), !`T.order_valid,
+        !`T.sample_valid, `T.a10_go, `T.d_valid, `T.fill_valid && `T.lines_there >= 7'(`T.fill.lines) && !`T.f_through, `T.rd_valid && !`T.rd_ready, `T.order_valid && `T.line_room < 7'(`T.m_lines), !`T.order_valid,
         `T.a10_valid && !(&(`T.hit | ~`T.on10 | `T.miss_room)), `T.parts_full, `T.parts_valid && !`T.part_go,
-        core.depth.mq_valid && core.depth.conflict, core.depth.mq_full, core.depth.tq_full, core.depth.pack_busy && !core.depth.wr_ready, core.depth.c0_go,
-        core.depth.d_valid && !core.depth.d_room, !core.depth.fq_valid, core.depth.fq_valid && !core.depth.line_valid,
+        core.depth.mq_valid && core.depth.conflict, core.depth.mq_full, core.depth.tq_full, core.depth.wr_valid && !core.depth.wr_ready, core.depth.c0_go,
+        !core.depth.d_room, !core.depth.fq_valid, core.depth.fq_valid && !core.depth.line_valid,
         core.depth.v_decide && core.depth.must_write && core.depth.buffers_free == 0, core.depth.vs == 1 && !core.depth.v_decide,
         core.depth.jq_valid && core.depth.vs == 0 && core.depth.jq.victim && !core.depth.v_through, !core.depth.jq_valid,
-        core.depth.ms == 3 && core.depth.mq.victim && core.depth.leaving[core.depth.leave_in], core.depth.ms == 3 && core.depth.line_room < 6'(core.depth.m_lines),
+        core.depth.ms == 3 && core.depth.leaving[5], core.depth.ms == 3 && core.depth.line_room < 6'(core.depth.m_lines),
         core.depth.m_ask, !core.depth.mq_valid,
         core.memory.wq_pop[1], core.memory.wq_pop[0], core.memory.send_read && core.memory.who == g3d_pkg::RD_T0 + 1, core.memory.send_read && core.memory.who == g3d_pkg::RD_T0,
         core.memory.send_read && core.memory.who == g3d_pkg::RD_C, core.memory.send_read && core.memory.who == g3d_pkg::RD_Z,

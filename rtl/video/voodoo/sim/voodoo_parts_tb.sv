@@ -26,17 +26,28 @@ module voodoo_parts_tb (
     regs_t regs;
     always_comb begin
         regs = '0;
-        {regs.color_path, regs.fog_mode, regs.alpha_mode, regs.fbz_mode, regs.fog_color, regs.chroma, regs.color0, regs.color1} =
-            {color_path, fog_mode, alpha_mode, fbz_mode, fog_color, chroma, color0, color1};
+        {regs.color_path, regs.fog_mode, regs.alpha_mode, regs.fbz_mode, regs.color1} =
+            {color_path, fog_mode, alpha_mode, fbz_mode, color1};
         regs.unit[0].texture_mode = texture_mode;
         regs.unit[0].tlod = tlod;
         regs.unit[0].base = base;
         regs.identify = identify;
     end
+    // The table of voodoo.sv
+    wire [4:0] stored_n;
+    logic [31:0] stored;
+    always_comb
+        case (stored_n)
+            5'h0b: stored = 32'(fog_color);
+            5'h0d: stored = 32'(chroma);
+            5'h11: stored = color0;
+            5'h12: stored = color1;
+            default: stored = '0;
+        endcase
     assign number = register_of(state);
     voodoo_state derive (
         .clk, .regs, .mode(mode_t'(mode)), .raw_color(1'b1), .raw_depth(1'b1), .fill(1'b0), .lfb(1'b0), .front(2'd0), .back(2'd1), .origin(10'd479),
-        .no_texture(1'b0), .state, .value, .use_texture, .use_color, .use_z, .use_bank()
+        .no_texture(1'b0), .state, .value, .stored_n, .stored, .use_texture, .use_color, .use_z, .use_bank()
     );
     voodoo_texture place (
         .clk, .addr, .tlod, .base, .wide(texture_mode[11]), .sequential(texture_mode[31]), .at, .half, .low, .present

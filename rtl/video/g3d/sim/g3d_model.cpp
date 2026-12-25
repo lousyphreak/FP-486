@@ -46,12 +46,11 @@ u32 i2f(s64 v, int frac) {
     return s | (u32)(127 + top - frac) << 23 | (f & 0x7fffff);
 }
 
-s64 f2fix(u32 a, int e) {
-    if (!fe(a)) return 0;
+s64 f2fix(u32 a, int e) {                   // (a negative value is the ones' complement of its magnitude)
     int sh = fe(a) - e + 9;
-    u64 m = fm(a);
+    u64 m = fe(a) ? fm(a) : 0;
     if (sh >= 0) m = sh > 35 ? 0 : m << sh; else m = sh < -24 ? 0 : m >> -sh;
-    s64 v = a & SIGN ? -(s64)m : (s64)m;
+    s64 v = a & SIGN ? ~(s64)m : (s64)m;
     return (s64)((u64)v << 28) >> 28;
 }
 
@@ -151,6 +150,7 @@ Vertex Model::shade(const u32 in[16][4], const u32 temp0[8][4], int pc, int rel)
         } else if (op <= 6) for (int l = 0; l < 4; l++) {
             bool lt = fless(s[0][l], s[1][l]);
             q[l] = op == 3 ? (lt ? s[0][l] : s[1][l]) : op == 4 ? (lt ? s[1][l] : s[0][l]) : (op == 5) == lt ? 0x3f800000 : 0;
+            q[l] = fadd(q[l], 0);           // (it goes through the adder)
         } else {
             u32 a = s[0][0], v = op == 7 ? rcp(a) : op == 8 ? rsq(a) : op == 9 ? flog2(a) : fexp2(a);
             for (int l = 0; l < 4; l++) q[l] = v;
@@ -255,6 +255,11 @@ void Model::open_log(const std::string &name) {
 }
 static s64 sx36(u64 v) { return (s64)(v << 28) >> 28; }
 static s64 at(const Plane &p, int x, int y) { return sx36((u64)p.base + (u64)p.dx * x + (u64)p.dy * y); }
+// The top 26 bits, inside a quad with 4 bits of fraction
+static s64 at26(const Plane &p, int x, int y) {
+    u64 v = (at(p, x & ~1, y & ~1) >> 6) + (x & 1 ? p.dx >> 6 : 0) + (y & 1 ? p.dy >> 6 : 0);
+    return (s64)(v << 34) >> 38;
+}
 static bool compare(int f, u32 a, u32 b) { return (f & 1 && a < b) || (f & 2 && a == b) || (f & 4 && a > b); }
 static int fix4(u32 a) {                    // to 1/16 pixels, rounded
     int sh = 127 + 15 - fe(a);              // 24 bits hold 16.8
@@ -289,27 +294,34 @@ void Model::triangle(const Vertex &a, const Vertex &b, const Vertex &c, const Ve
     Tri t; memset(&t, 0, sizeof t);
     t.X0 = px0 & ~7; t.Y0 = py0 & ~3;
 
-    u32 oa = rcp(i2f(area, 8));
-    u32 p = fmul(i2f(dy2, 4), oa), q = fmul(i2f(dy1, 4), oa), r = fmul(i2f(dx1, 4), oa), s = fmul(i2f(dx2, 4), oa);
-    u32 fx = i2f((s64)t.X0 * 16 + 8 - x[0], 4), fy = i2f((s64)t.Y0 * 16 + 8 - y[0], 4);
+    // 1 / area as v / 2^23 / 2^shift
+    u32 oa = rcp(i2f(area, 0));
+    s64 inverse = oa & SIGN ? -(s64)fm(oa) : (s64)fm(oa);
+    int shift = 127 - fe(oa);
+    s64 fx = (s64)t.X0 * 16 + 8 - x[0], fy = (s64)t.Y0 * 16 + 8 - y[0];
     auto plane = [&](int o, int l, int e, bool flat) {
-        u32 a0 = v[0]->o[o][l], a1 = v[1]->o[o][l], a2 = v[2]->o[o][l];
-        if (flat) a0 = a1 = a2 = prov.o[o][l];
-        u32 d1 = fadd(a1, a0 ^ SIGN), d2 = fadd(a2, a0 ^ SIGN);
-        u32 gx = fadd(fmul(d1, p), fmul(d2, q) ^ SIGN), gy = fadd(fmul(d2, r), fmul(d1, s) ^ SIGN);
-        if (grad) { gx = a1; gy = a2; }
-        u32 base = fadd(a0, fadd(fmul(gx, fx), fmul(gy, fy)));
-        Plane k = {f2fix(base, e), f2fix(gx, e), f2fix(gy, e)};
-        return k;
+        s64 f[3];
+        for (int i = 0; i < 3; i++) f[i] = f2fix(flat ? prov.o[o][l] : v[i]->o[o][l], e);
+        auto low = [](s64 v) { return (s64)((u64)v << 31) >> 31; };           // 33 bits
+        s64 d1 = low((f[1] >> 3) - (f[0] >> 3)), d2 = low((f[2] >> 3) - (f[0] >> 3));
+        auto over_area = [&](s64 n) { return sx36((u64)(s64)((__int128)n * inverse >> (16 + shift))); };
+        s64 gx = over_area(d1 * dy2 - d2 * dy1), gy = over_area(d2 * dx1 - d1 * dx2);
+        if (grad) { gx = f[1] & ~7ll; gy = f[2] & ~7ll; }
+        return Plane{sx36((u64)f[0] + (u64)(((__int128)gx * fx + (__int128)gy * fy) >> 4)), gx, gy};
     };
     auto top = [&](int o, int l0, int n) {
         int e = 0;
         if (grad) {                         // at the first corner, and the changes to the others
+            int g = 0, top = 24;
             for (int l = l0; l < l0 + n; l++) {
-                u32 gx = v[1]->o[o][l], gy = v[2]->o[o][l];
-                e = max({e, fe(v[0]->o[o][l]), fe(fadd(fmul(gx, i2f(dx1, 4)), fmul(gy, i2f(dy1, 4)))), fe(fadd(fmul(gy, i2f(dy2, 4)), fmul(gx, i2f(dx2, 4))))});
+                e = max(e, fe(v[0]->o[o][l]));
+                for (int i = 1; i < 3; i++) g = max(g, fe(v[i]->o[o][l]));
             }
-            return (e + 1) & 255;
+            for (int l = l0; l < l0 + n; l++) {
+                s64 gx = f2fix(v[1]->o[o][l], g) >> 3, gy = f2fix(v[2]->o[o][l], g) >> 3;
+                for (s64 c : {gx * dx1 + gy * dy1, gx * dx2 + gy * dy2}) if (u64 m = c < 0 ? ~c : c) top = max(top, 63 - __builtin_clzll(m));
+            }
+            return (max(e, g + top - 33) + 1) & 255;
         }
         for (int i = 0; i < 3; i++) for (int l = l0; l < l0 + n; l++) e = max(e, fe(v[i]->o[o][l]));
         return e;
@@ -511,18 +523,19 @@ void Model::sample(Tri &t, int unit, int qx, int qy, u32 out[4], u32 &factor) {
     for (int i = 0; i < 4; i++) {
         int X = qx + (i & 1) - t.X0, Y = qy + (i >> 1) - t.Y0;
         s64 c[4];
-        for (int l = 0; l < 4; l++) c[l] = at(t.t[unit][l], X, Y) >> 10;
+        for (int l = 0; l < 4; l++) c[l] = at26(t.t[unit][l], X, Y);
         s64 den, s = c[0], q = c[1]; int de;
         face[i] = 0;
         if (cube) {
-            s64 as = c[0] < 0 ? -c[0] : c[0], at_ = c[1] < 0 ? -c[1] : c[1], ar = c[2] < 0 ? -c[2] : c[2];
+            // negative ones as their complement, which is one less
+            s64 as = c[0] < 0 ? ~c[0] : c[0], at_ = c[1] < 0 ? ~c[1] : c[1], ar = c[2] < 0 ? ~c[2] : c[2];
             de = 0;
-            if (ar >= as && ar >= at_) { den = ar; face[i] = c[2] < 0 ? 5 : 4; s = c[2] < 0 ? -c[0] : c[0]; q = -c[1]; }
-            else if (at_ >= as) { den = at_; face[i] = c[1] < 0 ? 3 : 2; s = c[0]; q = c[1] < 0 ? -c[2] : c[2]; }
-            else { den = as; face[i] = c[0] < 0 ? 1 : 0; s = c[0] < 0 ? c[2] : -c[2]; q = -c[1]; }
+            if (ar >= as && ar >= at_) { den = ar; face[i] = c[2] < 0 ? 5 : 4; s = c[2] < 0 ? ~c[0] : c[0]; q = ~c[1]; }
+            else if (at_ >= as) { den = at_; face[i] = c[1] < 0 ? 3 : 2; s = c[0]; q = c[1] < 0 ? ~c[2] : c[2]; }
+            else { den = as; face[i] = c[0] < 0 ? 1 : 0; s = c[0] < 0 ? c[2] : ~c[2]; q = ~c[1]; }
         } else if (own_q) { den = c[3]; de = t.et[unit] - t.eq[unit]; }
         else if (proj) { den = c[3]; de = 0; }
-        else { den = at(t.w, X, Y) >> 10; de = t.et[unit] - t.ew; }
+        else { den = at26(t.w, X, Y); de = t.et[unit] - t.ew; }
         if (positive && den < 0) s = q = 0;
         if (den <= 0) den = 1;
         if (den > 0x1ffffff) den = 0x1ffffff;
@@ -540,7 +553,8 @@ void Model::sample(Tri &t, int unit, int qx, int qy, u32 out[4], u32 &factor) {
         if (cube) { U[i] += 128 << lw; V[i] += 128 << lh; }
     }
     auto len = [&](int i, int j) {
-        u32 a = (u32)abs((s32)((u32)U[j] - (u32)U[i])), b = (u32)abs((s32)((u32)V[j] - (u32)V[i]));
+        const s32 du = (u32)U[j] - (u32)U[i], dv = (u32)V[j] - (u32)V[i];
+        u32 a = du < 0 ? ~du : du, b = dv < 0 ? ~dv : dv;
         u32 hi = max(a, b), lo = min(a, b);
         u64 r = (u64)hi + ((u64)lo * 3 >> 3);
         return (u32)(r > 0x7fffffff ? 0x7fffffff : r);
@@ -757,11 +771,13 @@ void Model::quad_colour(Tri &t, int qx, int qy, const int cover[4], const u32 ne
         int X = qx + (i & 1), Y = qy + (i >> 1);
         int c[8];
         for (int l = 0; l < 8; l++) {
-            s32 v = (s32)((u32)(t.c[l].base + t.c[l].dx * (s64)(X - t.X0) + t.c[l].dy * (s64)(Y - t.Y0)) << 8);
-            c[l] = v < 0 ? 0 : v >> 30 & 1 ? 255 : v >> 22 & 255;
+            const Plane &k = t.c[l];        // inside a quad with 6 bits of fraction
+            const int x = X - t.X0, y = Y - t.Y0;
+            int16_t v = ((k.base + k.dx * (x & ~1) + k.dy * (y & ~1)) >> 8) + (x & 1 ? k.dx >> 8 : 0) + (y & 1 ? k.dy >> 8 : 0);
+            c[l] = v < 0 ? 0 : v >> 14 & 1 ? 255 : v >> 6 & 255;
         }
         if (reg[0x2c] >> 24 & 1) {          // the fog's alpha from the table
-            s64 w = at(t.w, X - t.X0, Y - t.Y0) >> 10;  // 1.0 is bit 22, times 2^(ew - 127)
+            s64 w = at26(t.w, X - t.X0, Y - t.Y0);  // 1.0 is bit 22, times 2^(ew - 127)
             int sh = t.ew - 117;
             bool over = w < 0 || (w > 0 && (63 - __builtin_clzll(w)) + sh >= 32);
             u32 f = w <= 0 || over ? 0 : (u32)(sh >= 0 ? w << sh : sh < -31 ? 0 : w >> -sh);

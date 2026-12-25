@@ -135,8 +135,12 @@ package g3d_pkg;
         logic null_job;                    // no triangle, or a rejected one
         logic marker;                      // ends the context
         logic release_slots;               // the last job of a triangle in the queue
-        logic grad;                        // the corners have start values, changes along x and along y
-        logic rect;                        // all of the box from a to b and c
+        // With one of these the corners have start values, changes along x and
+        // along y: a triangle with grad, all of the box from a to b and c
+        // with rect. Pixels are a rect without grad: their 1/w is 1, and
+        // they have no texture.
+        logic grad;
+        logic rect;
         logic [CTXW-1:0] ctx;
         logic [SLOTW-1:0] prov, c, b, a;
     } sjob_t;
@@ -190,6 +194,7 @@ package g3d_pkg;
         quad_t q;
         logic color;                       // it has one
         logic [4:0] slot;
+        logic filled;                      // its line is read from memory before
         logic [NW-1:0] evict, fill;        // victims and fills that have to be through
     } cquad_t;
     // Combiner values: -1 to 1 are -256 to 256
@@ -245,8 +250,7 @@ package g3d_pkg;
     endfunction
     // An argument of a combiner as the state has it: register 4, alpha, mapping 3
     typedef struct packed {
-        logic [2:0] sel;                   // the registers in order, or 6 a value that all pixels share
-        logic fog;                         // whose alpha is the pixel's fog
+        logic [2:0] sel, asel;             // the registers in order, or 6 a value that all pixels share; for alpha also 7, the pixel's fog
         logic alpha;                       // the alpha for all channels (otherwise blue is alpha's)
         val_t [3:0] k;
         logic twice, minus, signs;         // mapping: +-(x or 2x) + offset, x >= 0 or not
@@ -263,7 +267,7 @@ package g3d_pkg;
             4'd13: d.sel = 3'd5;
             default: d.sel = 3'd6;
         endcase
-        d.fog = a[3:0] == 4'd3;
+        d.asel = a[3:0] == 4'd3 ? 3'd7 : d.sel;
         d.alpha = a[4];
         d.k = a[3:0] == 4'd1 ? color(const0) : a[3:0] == 4'd2 ? color(const1) : a[3:0] == 4'd3 ? color({8'h00, fog}) : '0;
         d.twice = a[7:6] == 2'd1;

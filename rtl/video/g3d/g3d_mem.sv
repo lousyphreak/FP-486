@@ -13,7 +13,7 @@ module g3d_mem (
     input  wire [g3d_pkg::READERS-1:0][27:4] rd_line,
     input  wire [g3d_pkg::READERS-1:0][4:0] rd_count,
     output logic [g3d_pkg::READERS-1:0] rsp_valid,
-    output logic [g3d_pkg::READERS-1:0][127:0] rsp_data,   // the same for all, in registers of their own
+    output logic [g3d_pkg::READERS-1:0][127:0] rsp_data,   // the same for all, in a register for every two
     input  wire [g3d_pkg::WRITERS-1:0] wr_valid,
     output wire [g3d_pkg::WRITERS-1:0] wr_ready,
     input  wire g3d_pkg::write_t [g3d_pkg::WRITERS-1:0] wr,
@@ -38,9 +38,11 @@ module g3d_mem (
     wire write_t [WRITERS-1:0] wq;
     wire [WRITERS-1:0][WA:0] wq_count;
     for (genvar i = 0; i < WRITERS; i++) begin : writers
-        g3d_fifo #(.W($bits(write_t)), .DEPTH(WD)) queue (
-            .clk, .reset, .push(wr_valid[i] && !wq_full[i]), .din(wr[i]), .pop(wq_pop[i]), .dout(wq[i]), .valid(wq_valid[i]), .full(wq_full[i]),
-            .count(wq_count[i])
+        localparam int D = i == 2 ? WD / 2 : WD;                 // the clear unit's needs no patience
+        wire [$clog2(D):0] count;
+        assign wq_count[i] = (WA+1)'(count);
+        g3d_fifo #(.W($bits(write_t)), .DEPTH(D)) queue (
+            .clk, .reset, .push(wr_valid[i] && !wq_full[i]), .din(wr[i]), .pop(wq_pop[i]), .dout(wq[i]), .valid(wq_valid[i]), .full(wq_full[i]), .count
         );
         assign wr_ready[i] = !wq_full[i];
     end
@@ -145,9 +147,9 @@ module g3d_mem (
     end
     wire out_push = send_read || send_write;
     (* keep = "true" *) logic [127:0] reply;
-    (* keep = "true" *) logic [READERS-1:0][127:0] replies;
+    (* keep = "true" *) logic [(READERS+1)/2-1:0][127:0] replies;
     logic [READERS-1:0] reply_to;
-    assign rsp_data = replies;
+    always_comb for (int i = 0; i < READERS; i++) rsp_data[i] = replies[i / 2];
     always_ff @(posedge clk) begin
         if (out_go) begin
             out <= spare_valid ? spare : out_in;
@@ -192,8 +194,8 @@ module g3d_mem (
         reply <= mem_rdata;
         for (int i = 0; i < READERS; i++) begin
             reply_to[i] <= mem_ack && !due.write && due.who == 3'(i) && !reset;
-            replies[i] <= reply;
         end
+        for (int i = 0; i < (READERS + 1) / 2; i++) replies[i] <= reply;
         rsp_valid <= reset ? '0 : reply_to;
         if (reset) begin
             {out_valid, spare_valid, run_valid, writing, last, stay, burst} <= '0;

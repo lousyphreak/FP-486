@@ -2,10 +2,10 @@
 // out texture coordinates, 1/w and colours. The first go to the texture
 // units, the colours wait next to them.
 //
-//   0 planes read   1-3 products with the distance   4 at the quad's first pixel   5 at all four
+//   0 planes read   1-5 at the quad's first pixel, in a row of multipliers   6 at all four
 //
-// The colours start 6 clocks after the coordinates: so long takes the fog's
-// alpha that comes from the table and the pixel's 1/w.
+// Colours take two clocks less. They start 8 clocks after the coordinates:
+// so long takes the fog's alpha that comes from the table and the pixel's 1/w.
 module g3d_interp (
     input  wire clk, reset,
     input  wire plane_we_a, plane_we_b,
@@ -48,7 +48,7 @@ module g3d_interp (
     plane_t wide_q [9];
     cplane_t color_q [8];
     logic [7:0] exp_q [5];                 // of s0 t0, s1 t1, w, q0, q1
-    localparam int LATER = 6;              // the colours
+    localparam int LATER = 8;              // the colours
     wire [TRIW-1:0] color_tri;
     g3d_delay #(.W(TRIW), .N(LATER)) ctd (.clk, .d(quad.q.tri_id), .q(color_tri));
     logic [1:0] tex_on [CTX];
@@ -89,15 +89,16 @@ module g3d_interp (
     logic [LATER+5:0] v;
     cquad_t q1;
     logic [1:0] on1;
-    wire cquad_t q11;
-    wire [1:0] on5, on11;
-    wire [CTXW-1:0] ctx5;
-    wire [3:0] cov5;
-    wire [39:0] e5;
+    wire cquad_t q_later;
+    wire [1:0] on7, on_later;
+    wire [CTXW-1:0] ctx7;
+    wire [3:0] cov7;
+    wire [39:0] e7;
     logic [10:0] x1, y1;
     wire [10:0] xc, yc;                    // for the colours
     g3d_delay #(.W(20), .N(LATER)) xd (.clk, .d({x1[10:1], y1[10:1]}), .q({xc[10:1], yc[10:1]}));
     assign {xc[0], yc[0]} = 2'b0;
+    wire last_later;                       // the planes can go once the colours' have been read
     always_ff @(posedge clk) begin
         q1 <= quad;
         on1 <= pixels ? on : '0;
@@ -106,106 +107,125 @@ module g3d_interp (
         v <= reset ? '0 : {v[LATER+4:0], go};
         tri_free <= v[LATER-1] && last_later && !reset;
     end
-    wire last_later;                       // the planes can go once the colours' have been read
     g3d_delay #(.W(1), .N(LATER)) ld (.clk, .d(quad.q.last), .q(last_later));
-    g3d_delay #(.W(CTXW + 4 + 2), .N(4)) td (.clk, .d({q1.q.ctx, q1.q.cov, on1}), .q({ctx5, cov5, on5}));
-    g3d_delay #(.W($bits(cquad_t) + 2), .N(4 + LATER)) sd (.clk, .d({q1, on1}), .q({q11, on11}));
-    g3d_delay #(.W(40), .N(4)) ed (.clk, .d({exp_q[4], exp_q[3], exp_q[2], exp_q[1], exp_q[0]}), .q(e5));
+    g3d_delay #(.W(CTXW + 4 + 2), .N(6)) td (.clk, .d({q1.q.ctx, q1.q.cov, on1}), .q({ctx7, cov7, on7}));
+    g3d_delay #(.W($bits(cquad_t) + 2), .N(4 + LATER)) sd (.clk, .d({q1, on1}), .q({q_later, on_later}));
+    g3d_delay #(.W(40), .N(6)) ed (.clk, .d({exp_q[4], exp_q[3], exp_q[2], exp_q[1], exp_q[0]}), .q(e7));
 
-    logic [3:0][25:0] wide5 [9];
+    // From the quad's first pixel to the others with 4 bits of fraction
+    logic [3:0][25:0] wide7 [9];
     for (genvar i = 0; i < 9; i++) begin : wide_plane
-        (* use_dsp = "yes" *) logic signed [29:0] xl2, xh2, yl2, yh2, xl3, xh3, yl3, yh3;
-        logic [35:0] at4;
-        wire [35:0] base3, dx3, dy3;
-        logic [35:0] dx4, dy4;
-        g3d_delay #(.W(108), .N(2)) pd (.clk, .d(wide_q[i]), .q({base3, dx3, dy3}));
+        (* use_dsp = "yes" *) logic signed [36:0] m2, m3, m4, m5;
+        (* use_dsp = "yes" *) logic signed [47:0] s3, s4, s5, s6;
+        logic signed [35:0] base2;
+        logic signed [17:0] yl2;
+        logic signed [18:0] xh2, xh3, yh2, yh3, yh4;
+        logic signed [11:0] xs1, xs2, xs3, ys1, ys2, ys3, ys4;
+        logic [10:0] low5, low6;
+        wire [29:0] at6 = {s6[18:0], low6};
+        wire [29:0] dx6, dy6;
+        assign {xs1, ys1} = {1'b0, x1, 1'b0, y1};
+        g3d_delay #(.W(60), .N(5)) pd (.clk, .d({wide_q[i].dx[35:6], wide_q[i].dy[35:6]}), .q({dx6, dy6}));
         always_ff @(posedge clk) begin
-            xl2 <= $signed({1'b0, wide_q[i].dx[17:0]}) * $signed({1'b0, x1});
-            xh2 <= $signed(wide_q[i].dx[35:18]) * $signed({1'b0, x1});
-            yl2 <= $signed({1'b0, wide_q[i].dy[17:0]}) * $signed({1'b0, y1});
-            yh2 <= $signed(wide_q[i].dy[35:18]) * $signed({1'b0, y1});
-            {xl3, xh3, yl3, yh3} <= {xl2, xh2, yl2, yh2};
-            at4 <= base3 + 36'(xl3) + {xh3[17:0], 18'b0} + 36'(yl3) + {yh3[17:0], 18'b0};
-            {dx4, dy4} <= {dx3, dy3};
-            for (int p = 0; p < 4; p++) wide5[i][p] <= 26'((at4 + (p[0] ? dx4 : 36'd0) + (p[1] ? dy4 : 36'd0)) >> 10);
+            base2 <= wide_q[i].base;
+            m2 <= $signed({1'b0, wide_q[i].dx[16:0]}) * xs1;
+            s3 <= 48'(m2) + 48'(base2);
+            yl2 <= {1'b0, wide_q[i].dy[16:0]};
+            {ys4, ys3, ys2} <= {ys3, ys2, ys1};
+            m3 <= yl2 * ys2;
+            s4 <= s3 + 48'(m3);
+            {xs3, xs2} <= {xs2, xs1};
+            {xh3, xh2} <= {xh2, wide_q[i].dx[35:17]};
+            m4 <= xh3 * xs3;
+            s5 <= (s4 >>> 17) + 48'(m4);
+            {yh4, yh3, yh2} <= {yh3, yh2, wide_q[i].dy[35:17]};
+            m5 <= yh4 * ys4;
+            s6 <= s5 + 48'(m5);
+            {low6, low5} <= {low5, s4[16:6]};
+            for (int p = 0; p < 4; p++) wide7[i][p] <= 26'((at6 + (p[0] ? dx6 : 30'd0) + (p[1] ? dy6 : 30'd0)) >> 4);
         end
     end
-    logic [23:0] color5 [8][4];
+    logic [15:0] color5 [8][4];            // 6 bits of fraction
     for (genvar i = 0; i < 8; i++) begin : color_plane
-        (* use_dsp = "yes" *) logic signed [35:0] x2, y2, x3, y3;
-        logic [23:0] at4, dx4, dy4;
-        wire [23:0] base3, dx3, dy3;
-        g3d_delay #(.W(72), .N(2)) pd (.clk, .d(color_q[i]), .q({base3, dx3, dy3}));
+        (* use_dsp = "yes" *) logic signed [35:0] m2, m3;
+        (* use_dsp = "yes" *) logic signed [47:0] s3, s4;
+        logic signed [23:0] base2, y2;
+        logic signed [11:0] yc2;
+        wire [15:0] at4 = s4[23:8];
+        wire [15:0] dx4, dy4;
+        g3d_delay #(.W(32), .N(3)) pd (.clk, .d({color_q[i].dx[23:8], color_q[i].dy[23:8]}), .q({dx4, dy4}));
         always_ff @(posedge clk) begin
-            x2 <= $signed(color_q[i].dx) * $signed({1'b0, xc});
-            y2 <= $signed(color_q[i].dy) * $signed({1'b0, yc});
-            {x3, y3} <= {x2, y2};
-            at4 <= base3 + x3[23:0] + y3[23:0];
-            {dx4, dy4} <= {dx3, dy3};
-            for (int p = 0; p < 4; p++) color5[i][p] <= at4 + (p[0] ? dx4 : 24'd0) + (p[1] ? dy4 : 24'd0);
+            base2 <= color_q[i].base;
+            m2 <= $signed(color_q[i].dx) * $signed({1'b0, xc});
+            s3 <= 48'(m2) + 48'(base2);
+            y2 <= color_q[i].dy;
+            yc2 <= {1'b0, yc};
+            m3 <= y2 * yc2;
+            s4 <= s3 + 48'(m3);
+            for (int p = 0; p < 4; p++) color5[i][p] <= at4 + (p[0] ? dx4 : 16'd0) + (p[1] ? dy4 : 16'd0);
         end
     end
     always_comb begin
-        tex_valid = {2{v[4]}} & on5;
-        tex_ctx = ctx5;
-        tex_cov = cov5;
-        for (int k = 0; k < 2; k++) for (int p = 0; p < 4; p++) for (int l = 0; l < 4; l++) tex_coord[k][p][l] = wide5[4*k + l][p];
-        tex_w = wide5[8];
-        tex_exp = {e5[15:8], e5[7:0]};
-        tex_exp_w = e5[23:16];
-        tex_exp_q = {e5[39:32], e5[31:24]};
+        tex_valid = {2{v[6]}} & on7;
+        tex_ctx = ctx7;
+        tex_cov = cov7;
+        for (int k = 0; k < 2; k++) for (int p = 0; p < 4; p++) for (int l = 0; l < 4; l++) tex_coord[k][p][l] = wide7[4*k + l][p];
+        tex_w = wide7[8];
+        tex_exp = {e7[15:8], e7[7:0]};
+        tex_exp_w = e7[23:16];
+        tex_exp_q = {e7[39:32], e7[31:24]};
     end
 
     // Fog from the table. 1/w becomes a float of 4.12 bits as the Voodoo's:
     // zeros in front, then the inverted bits behind the first one, plus 1.
-    //   6 first one found   7 shifted   8 float   9 table read   10-11 product
+    //   8 first one found   9 shifted   10 float   11 table read   12-13 product
     logic [CTX-1:0] table_fog;
     always_ff @(posedge clk) if (ctx_we) table_fog[ctx_id] <= ctx.c.table_fog;
     logic from_table;
-    wire [CTXW-1:0] ctx10;
-    always_ff @(posedge clk) from_table <= table_fog[ctx10];
-    g3d_delay #(.W(CTXW), .N(5)) cd10 (.clk, .d(ctx5), .q(ctx10));
-    wire [7:0] ew6;
-    g3d_delay #(.W(8), .N(1)) wd6 (.clk, .d(e5[23:16]), .q(ew6));
-    logic [3:0][7:0] fog12;
+    wire [CTXW-1:0] ctx12;
+    always_ff @(posedge clk) from_table <= table_fog[ctx12];
+    g3d_delay #(.W(CTXW), .N(5)) cd12 (.clk, .d(ctx7), .q(ctx12));
+    wire [7:0] ew8;
+    g3d_delay #(.W(8), .N(1)) wd8 (.clk, .d(e7[23:16]), .q(ew8));
+    logic [3:0][7:0] fog14;
     for (genvar p = 0; p < 4; p++) begin : fog
         (* ram_style = "distributed" *) logic [15:0] ram [64];
-        logic [25:0] w6;
-        logic [4:0] zeros, zeros6;
-        logic [24:0] m7;
-        logic signed [9:0] e7;             // zeros in front of a fraction of 32 bits
-        logic none7, neg7;
-        logic [15:0] d8;
-        logic [7:0] fog9, delta9, part9, fog10, fog11;
-        (* use_dsp = "yes" *) logic [15:0] p10, p11;
+        logic [25:0] w8;
+        logic [4:0] zeros, zeros8;
+        logic [24:0] m9;
+        logic signed [9:0] e9;             // zeros in front of a fraction of 32 bits
+        logic none9, neg9;
+        logic [15:0] d10;
+        logic [7:0] fog11, delta11, part11, fog12, fog13;
+        (* use_dsp = "yes" *) logic [15:0] p12, p13;
         always_comb begin
             zeros = 5'd25;
-            for (int i = 0; i < 25; i++) if (wide5[8][p][i]) zeros = 5'(24 - i);
+            for (int i = 0; i < 25; i++) if (wide7[8][p][i]) zeros = 5'(24 - i);
         end
-        wire [15:0] packed7 = {e7[3:0], ~m7[23:12]};
+        wire [15:0] packed9 = {e9[3:0], ~m9[23:12]};
         always_ff @(posedge clk) begin
             if (fog_we) ram[fog_addr] <= fog_data;
-            {w6, zeros6} <= {wide5[8][p], zeros};
-            m7 <= w6[24:0] << zeros6;
-            e7 <= 10'sd124 + $signed({5'b0, zeros6}) - $signed({2'b0, ew6});
-            {none7, neg7} <= {zeros6 == 5'd25, w6[25]};
-            d8 <= neg7 || (!none7 && e7 < 0) ? '0 : none7 || e7 > 15 ? 16'hf001 : &packed7 ? '1 : packed7 + 16'd1;
-            {delta9, fog9} <= ram[d8[15:10]];
-            part9 <= d8[9:2];
-            p10 <= delta9 * part9;
-            p11 <= p10;
-            {fog11, fog10} <= {fog10, fog9};
+            {w8, zeros8} <= {wide7[8][p], zeros};
+            m9 <= w8[24:0] << zeros8;
+            e9 <= 10'sd124 + $signed({5'b0, zeros8}) - $signed({2'b0, ew8});
+            {none9, neg9} <= {zeros8 == 5'd25, w8[25]};
+            d10 <= neg9 || (!none9 && e9 < 0) ? '0 : none9 || e9 > 15 ? 16'hf001 : &packed9 ? '1 : packed9 + 16'd1;
+            {delta11, fog11} <= ram[d10[15:10]];
+            part11 <= d10[9:2];
+            p12 <= delta11 * part11;
+            p13 <= p12;
+            {fog13, fog12} <= {fog12, fog11};
         end
-        wire [8:0] sum = {1'b0, fog11} + 9'(p11[15:10]);
-        assign fog12[p] = sum[8] ? 8'hff : sum[7:0];
+        wire [8:0] sum = {1'b0, fog13} + 9'(p13[15:10]);
+        assign fog14[p] = sum[8] ? 8'hff : sum[7:0];
     end
     always_ff @(posedge clk) begin
         out_valid <= v[LATER+4] && !reset;
-        out_quad <= q11;
-        out_tex <= on11;
+        out_quad <= q_later;
+        out_tex <= on_later;
         for (int i = 0; i < 8; i++) for (int p = 0; p < 4; p++)
-            out_color[p][i] <= color5[i][p][23] ? 8'h00 : color5[i][p][22] ? 8'hff : color5[i][p][21:14];
-        if (from_table) for (int p = 0; p < 4; p++) out_color[p][7] <= fog12[p];
+            out_color[p][i] <= color5[i][p][15] ? 8'h00 : color5[i][p][14] ? 8'hff : color5[i][p][13:6];
+        if (from_table) for (int p = 0; p < 4; p++) out_color[p][7] <= fog14[p];
     end
     assign idle = !quad_valid && v == 0 && !out_valid;
 endmodule

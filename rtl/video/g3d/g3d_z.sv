@@ -124,7 +124,7 @@ module g3d_z #(
     wire [35:0] dx3, dy3;
     g3d_delay #(.W(109), .N(2)) hpd (.clk, .d({steep1, p1.base, p1.dx, p1.dy}), .q({pd[72], base3, dx3, dy3}));
     logic raised;
-    logic signed [36:0] near5;             // the lowest depth of the tile's pixels
+    logic signed [36:0] near5;             // not above any depth in the tile
     logic behind6;
     index_t index6;
     wire [15:0] store_q;
@@ -146,7 +146,7 @@ module g3d_z #(
         z4 <= base3 + 36'(xl3) + {xh3[17:0], 18'b0} + 36'(yl3) + {yh3[17:0], 18'b0};
         {dx4, dy4, steep4} <= {dx3, dy3, pd[72]};
         // 5
-        near5 <= 37'($signed(z4)) + (dx4[35] ? 37'($signed(dx4)) * 37'sd7 : 37'sd0) + (dy4[35] ? 37'($signed(dy4)) * 37'sd3 : 37'sd0);
+        near5 <= 37'($signed(z4)) + (dx4[35] ? 37'($signed(dx4)) <<< 3 : 37'sd0) + (dy4[35] ? 37'($signed(dy4)) <<< 2 : 37'sd0);
         z5 <= z4;
         steep5 <= steep4;
         // 6
@@ -262,8 +262,9 @@ module g3d_z #(
     wire [1:0] victim_way = next_way[set];
     wire [1:0] way = way_hit[0] ? 2'd0 : way_hit[1] ? 2'd1 : way_hit[2] ? 2'd2 : way_hit[3] ? 2'd3 : victim_way;
     wire [SW-1:0] t_slot = {set, way};
-    logic [11:0] tile_seq, tile_done;       // tiles that use the cache: given out, through
-    (* ram_style = "distributed" *) logic [11:0] last_use [256];
+    localparam int NW = 10;                 // serial numbers: a very old one may seem new and makes wait for nothing
+    logic [NW-1:0] tile_seq, tile_done;     // tiles that use the cache: given out, through
+    (* ram_style = "distributed" *) logic [NW-1:0] last_use [256];
     wire tq_room, miss_room;
     assign t_go = t_valid && tq_room && (!t.needs || hit || miss_room);
     wire t_uses = t_go && t.needs;
@@ -276,12 +277,12 @@ module g3d_z #(
         if (fstate == F_RESET) tag_we = '1;
         tag_d = '{valid: t_miss, tag: t.index[IW-1:6]};
     end
-    wire [11:0] use_q = last_use[t_slot];
-    wire [11:0] use_age = tile_seq - use_q;
+    wire [NW-1:0] use_q = last_use[t_slot];
+    wire [NW-1:0] use_age = tile_seq - use_q;
     miss_t miss_in;
     always_comb begin
         miss_in = '{slot: t_slot, fill: 1'b1, index: t.index, victim: tag_q[victim_way].valid,
-                    victim_index: {tag_q[victim_way].tag, set}, unused: use_age >= 12'd64, after: use_q[6:0], hiz: t.hiz, base: t.base};
+                    victim_index: {tag_q[victim_way].tag, set}, unused: use_age >= NW'(64), after: use_q[6:0], hiz: t.hiz, base: t.base};
         if (fstate == F_SLOTS) begin
             miss_in.slot = f_slot;
             miss_in.fill = 1'b0;
@@ -294,7 +295,7 @@ module g3d_z #(
         if (t_miss) next_way[set] <= victim_way + 1'b1;
         if (t_uses) last_use[t_slot] <= tile_seq + 1'b1;
         if (reset) tile_seq <= '0;
-        else tile_seq <= tile_seq + 12'(t_uses);
+        else tile_seq <= tile_seq + NW'(t_uses);
     end
     always_ff @(posedge clk) begin
         case (fstate)
@@ -366,15 +367,30 @@ module g3d_z #(
         .clk, .reset, .push(t_miss || f_evict), .din(miss_in), .pop(m_ask), .dout(mq), .valid(mq_valid), .full(mq_full), .count()
     );
     assign miss_index = mq.index;
-    // Tiles on their way out: their address must not be read before they are there.
+    // Tiles on their way out: their address must not be read before they are
+    // there. A slot has one at most, the next one waits. Whether it has is
+    // the XOR of three marks: asked for, written, found to be as in memory.
     localparam int OUT = 32;
-    logic [OUT-1:0] leaving, left;
-    index_t leaving_index [OUT];
-    logic [$clog2(OUT)-1:0] leave_in;
-    logic conflict;
-    always_comb begin
-        conflict = 1'b0;
-        for (int i = 0; i < OUT; i++) conflict |= leaving[i] && leaving_index[i] == mq.index;
+    logic [$clog2(OUT):0] leaving;
+    logic marked, skipped;
+    logic [SW-1:0] marked_slot, skipped_slot;
+    logic [3:0] way_conflict;
+    wire conflict = |way_conflict;
+    wire clear_marks = fstate == F_RESET;
+    wire [SW-3:0] m_set = clear_marks ? f_slot[SW-1:2] : mq.slot[SW-1:2];
+    wire [SW-3:0] marked_set = clear_marks ? f_slot[SW-1:2] : marked_slot[SW-1:2];
+    wire [SW-3:0] skipped_set = clear_marks ? f_slot[SW-1:2] : skipped_slot[SW-1:2];
+    for (genvar w = 0; w < 4; w++) begin : leave
+        wire [IW-7:0] tag;
+        wire here = mq.victim && mq.slot[1:0] == 2'(w);
+        (* ram_style = "distributed" *) logic mark_a [64], mark_b [64], mark_c [64];
+        always_ff @(posedge clk) begin
+            if (clear_marks || (m_ask && here)) mark_a[m_set] <= !clear_marks && !mark_a[m_set];
+            if (clear_marks || (marked && marked_slot[1:0] == 2'(w))) mark_b[marked_set] <= !clear_marks && !mark_b[marked_set];
+            if (clear_marks || (skipped && skipped_slot[1:0] == 2'(w))) mark_c[skipped_set] <= !clear_marks && !mark_c[skipped_set];
+        end
+        g3d_table #(.W(IW - 6), .DEPTH(64)) tags (.clk, .we(m_ask && here), .wa(mq.slot[SW-1:2]), .d(mq.victim_index[IW-1:6]), .ra(mq.slot[SW-1:2]), .q(tag));
+        assign way_conflict[w] = (mark_a[m_set] ^ mark_b[m_set] ^ mark_c[m_set]) && (here || (mq.fill && tag == mq.index[IW-1:6]));
     end
     // Look the state up, request the lines, hand the job on
     typedef struct packed {
@@ -382,7 +398,6 @@ module g3d_z #(
         logic fill;
         logic [1:0] state;
         logic victim;
-        logic [$clog2(OUT)-1:0] leave;
         index_t victim_index;
         logic unused;
         logic [6:0] after;
@@ -397,18 +412,16 @@ module g3d_z #(
     wire job_t jq;
     wire jq_pop, line_pop;
     wire [3:0] m_lines = m_state == RAW ? 4'd8 : m_state == SMALL ? 4'd2 : m_state == MEDIUM ? 4'd4 : 4'd0;
-    assign m_ask = ms == M_ASK && !jq_full && (!mq.victim || !leaving[leave_in]) &&
+    assign m_ask = ms == M_ASK && !jq_full && !leaving[$clog2(OUT)] &&
                  (!mq.fill || m_state == CLEARED || ((!rd_valid || rd_ready) && line_room >= 6'(m_lines)));
     always_ff @(posedge clk) begin
         if (rd_ready) rd_valid <= 1'b0;
         case (ms)
             M_IDLE: begin
                 m_state <= RAW;
-                if (mq_valid)
-                    if (!mq.fill) ms <= M_ASK;
-                    else if (!conflict)
-                        if (!mq.hiz) ms <= M_ASK;
-                        else if (!sb_we) ms <= M_READ;
+                if (mq_valid && !conflict)
+                    if (!mq.fill || !mq.hiz) ms <= M_ASK;
+                    else if (!sb_we) ms <= M_READ;
             end
             M_READ: ms <= M_STATE;
             M_STATE: begin
@@ -422,23 +435,18 @@ module g3d_z #(
                     rd_line <= {21'(mq.base + 21'(mq.index)), 3'b0};
                     rd_count <= 5'(m_lines);
                 end
-                if (mq.victim) begin
-                    leaving_index[leave_in] <= mq.victim_index;
-                    leave_in <= leave_in + 1'b1;
-                end
             end
         endcase
         line_room <= line_room - (m_ask && mq.fill ? 6'(m_lines) : 6'd0) + 6'(line_pop);
-        leaving <= leaving & ~left;
-        if (m_ask && mq.victim) leaving[leave_in] <= 1'b1;
+        leaving <= leaving + 6'(m_ask && mq.victim) - 6'(marked) - 6'(skipped);
         if (reset) begin
             ms <= M_IDLE;
-            {rd_valid, leaving, leave_in} <= '0;
+            {rd_valid, leaving} <= '0;
             line_room <= 6'd32;
         end
     end
     g3d_fifo #(.W($bits(job_t)), .DEPTH(8)) job_queue (
-        .clk, .reset, .push(m_ask), .din(job_t'{slot: mq.slot, fill: mq.fill, state: m_state, victim: mq.victim, leave: leave_in,
+        .clk, .reset, .push(m_ask), .din(job_t'{slot: mq.slot, fill: mq.fill, state: m_state, victim: mq.victim,
                                                victim_index: mq.victim_index, unused: mq.unused, after: mq.after, hiz: mq.hiz, base: mq.base}),
         .pop(jq_pop), .dout(jq), .valid(jq_valid), .full(jq_full), .count()
     );
@@ -473,37 +481,20 @@ module g3d_z #(
     logic [2:0] w_quad;
     logic [3:0] w_mask;
     logic [127:0] w_data;
-    // The filler's: two quads or a row of four at once, into a queue per bank.
-    // The test leaves each bank three clocks of four.
-    logic d_valid, d_all;
-    logic [1:0] d_pair;                    // {lower row, right half}
+    // The filler's: a quad, or the same for a row of four. The banks that the
+    // test does not write take it.
+    logic [3:0] d_banks;                   // that have not got it
+    logic d_row, d_last;
     logic [SW-1:0] d_slot;
-    logic [1:0][127:0] d_data;
-    wire [3:0] dq_valid, dq_full, dq_last;
-    wire d_room = dq_full == '0;
-    wire [3:0] dq_pop;
-    for (genvar b = 0; b < 4; b++) begin : filler
-        wire w_here = w_valid && w_quad[1:0] == 2'(b);
-        wire [SW-1:0] slot;
-        wire row;
-        wire [127:0] data;
-        g3d_fifo #(.W(SW + 129), .DEPTH(16)) queue (
-            .clk, .reset, .push(d_valid && d_room && (d_all || d_pair[0] == 1'(b >> 1))), .din({d_slot, d_pair[1], d_data[b & 1]}),
-            .pop(dq_pop[b]), .dout({slot, row, data}), .valid(dq_valid[b]), .full(dq_full[b]), .count()
-        );
-        assign dq_pop[b] = dq_valid[b] && !w_here;
-        assign dq_last[b] = dq_pop[b] && row;                  // the tile is there as far as this bank goes
-        always_comb
-            if (w_here) begin
-                bank_we[b] = w_mask;
-                bank_wa[b] = {w_slot, w_quad[2]};
-                bank_wd[b] = w_data;
-            end else begin
-                bank_we[b] = {4{dq_valid[b]}};
-                bank_wa[b] = {slot, row};
-                bank_wd[b] = data;
-            end
-    end
+    logic [127:0] d_data;
+    wire [3:0] w_bank = w_valid ? 4'b0001 << w_quad[1:0] : 4'b0000;
+    wire d_room = (d_banks & w_bank) == '0;
+    always_comb
+        for (int b = 0; b < 4; b++) begin
+            bank_we[b] = w_bank[b] ? w_mask : {4{d_banks[b]}};
+            bank_wa[b] = w_bank[b] ? {w_slot, w_quad[2]} : {d_slot, d_row};
+            bank_wd[b] = w_bank[b] ? w_data : d_data;
+        end
 
     // Quads that differ from memory. The test's writes come first; what they
     // keep from being cleared is cleared a clock later. Nobody uses the slot then.
@@ -534,11 +525,10 @@ module g3d_z #(
         logic [27:7] base;
     } info_t;
     typedef struct packed {
-        logic [1:0] buffer;
         logic [7:0] dirty;
         info_t info;
         index_t index;
-        logic [$clog2(OUT)-1:0] leave;
+        logic [SW-1:0] slot;
     } victim_t;
     typedef enum logic [1:0] {V_IDLE, V_DECIDE, V_READ} vstate_t;
     vstate_t vs;
@@ -548,20 +538,20 @@ module g3d_z #(
     logic buffer_freed;
     wire [6:0] v_distance = jq.after - tile_done[6:0];
     wire v_through = jq.unused || v_distance == 0 || v_distance[6];
-    logic [11:0] late_issued, late_done;
-    (* ram_style = "distributed" *) logic [11:0] slot_late [256];
-    wire [11:0] late_out = late_issued - late_done;
-    wire [11:0] v_late_age = late_issued - slot_late[jq.slot];
+    logic [NW-1:0] late_issued, late_done;
+    (* ram_style = "distributed" *) logic [NW-1:0] slot_late [256];
+    wire [NW-1:0] late_out = late_issued - late_done;
+    wire [NW-1:0] v_late_age = late_issued - slot_late[jq.slot];
     logic v_late_ok;
     logic info_we;
     logic [SW-1:0] info_slot;
     info_t info_new;
     wire info_t v_info;
-    g3d_table #(.W($bits(info_t)), .DEPTH(256)) slot_info (.clk, .we(info_we), .wa(info_slot), .d(info_new), .ra(jq.slot), .q(v_info));
+    g3d_ram #(.W($bits(info_t)), .DEPTH(512)) slot_info (.clk, .we(info_we), .wa({1'b0, info_slot}), .d(info_new), .ra({1'b0, jq.slot}), .q(v_info));
     wire must_write = v_dirty != 0 || (raw_only && !v_info.raw);
     wire fq_full;
     wire f_room = !jq.fill || !fq_full;
-    logic v_late_seen;                     // v_late_ok is from after the slot's last tile
+    logic v_late_seen;                     // v_late_ok is from after the slot's last tile, v_info is there
     wire v_decide = vs == V_DECIDE && v_late_ok && v_late_seen;
     wire v_start = v_decide && must_write && buffers_free != 0 && undirty_left == '0;
     wire v_skip = v_decide && !must_write && f_room;
@@ -578,7 +568,7 @@ module g3d_z #(
     logic [3:0] rb1, rb2, rby1, rby2;
     logic [1:0] rbuf1, rbuf2;
     logic copied;
-    victim_t v_now;
+    logic [1:0] v_buffer;
     always_ff @(posedge clk) begin
         copied <= 1'b0;
         v_late_ok <= late_out == 0 || v_late_age >= late_out;
@@ -589,7 +579,7 @@ module g3d_z #(
                 if (v_start) begin
                     vs <= V_READ;
                     v_todo <= '1;
-                    v_now <= '{buffer: buffer_in, dirty: v_dirty, info: v_info, index: jq.victim_index, leave: jq.leave};
+                    v_buffer <= buffer_in;
                     buffer_in <= buffer_in + 1'b1;
                 end
             end
@@ -610,201 +600,187 @@ module g3d_z #(
     end
     always_ff @(posedge clk) v_late_seen <= vs == V_DECIDE;
 
-    (* ram_style = "distributed" *) logic [127:0] buf0 [8], buf1 [8], buf2 [8], buf3 [8];
-    // Depths at (0,0), (4,0) and (0,2) make the plane that the others are compared to.
-    logic [3:0][23:0] corner0, cornerx, cornery;
-    logic [3:0][7:0] corners;
+    // The buffers. Depths at (0,0), (4,0) and (0,2) make the plane that the
+    // others are compared to.
+    logic [1:0] c_buffer, o_buffer;        // that is compressed, written
+    wire victim_t o_v;
+    g3d_table #(.W($bits(victim_t)), .DEPTH(4)) victims (
+        .clk, .we(v_start), .wa(buffer_in), .d(victim_t'{dirty: v_dirty, info: v_info, index: jq.victim_index, slot: jq.slot}), .ra(o_buffer), .q(o_v)
+    );
+    logic [3:0] buffer_hiz;
+    wire [1:0] read_buffer;
+    wire [2:0] read_quad;
+    wire [3:0][127:0] buffer_q;
+    for (genvar b = 0; b < 4; b++) begin : buffers
+        g3d_table #(.W(128), .DEPTH(8)) quads (
+            .clk, .we(rb2[b]), .wa({rbuf2, rby2[b]}), .d(bank_q[b]), .ra({read_buffer, read_quad[2]}), .q(buffer_q[b])
+        );
+    end
+    wire [127:0] buffer_quad = buffer_q[read_quad[1:0]];
+    wire [7:0] corners;
+    wire [23:0] corner0, cornerx, cornery;
+    g3d_table #(.W(32), .DEPTH(4)) corner_0 (.clk, .we(rb2[0] && !rby2[0]), .wa(rbuf2), .d(bank_q[0][31:0]), .ra(c_buffer), .q({corners, corner0}));
+    g3d_table #(.W(24), .DEPTH(4)) corner_x (.clk, .we(rb2[2] && !rby2[2]), .wa(rbuf2), .d(bank_q[2][23:0]), .ra(c_buffer), .q(cornerx));
+    g3d_table #(.W(24), .DEPTH(4)) corner_y (.clk, .we(rb2[0] && rby2[0]), .wa(rbuf2), .d(bank_q[0][23:0]), .ra(c_buffer), .q(cornery));
+    wire copied_q;
+    g3d_valid #(.N(2)) cpv (.clk, .reset, .d(copied), .q(copied_q), .any());
     always_ff @(posedge clk) begin
         {rb2, rb1} <= {rb1, rb_en};
         {rby2, rby1} <= {rby1, rb_y};
-        {rbuf2, rbuf1} <= {rbuf1, v_now.buffer};
-        if (rb2[0]) buf0[{rbuf2, rby2[0]}] <= bank_q[0];
-        if (rb2[1]) buf1[{rbuf2, rby2[1]}] <= bank_q[1];
-        if (rb2[2]) buf2[{rbuf2, rby2[2]}] <= bank_q[2];
-        if (rb2[3]) buf3[{rbuf2, rby2[3]}] <= bank_q[3];
-        if (rb2[0] && !rby2[0]) {corners[rbuf2], corner0[rbuf2]} <= bank_q[0][31:0];
-        if (rb2[2] && !rby2[2]) cornerx[rbuf2] <= bank_q[2][23:0];
-        if (rb2[0] && rby2[0]) cornery[rbuf2] <= bank_q[0][23:0];
+        {rbuf2, rbuf1} <= {rbuf1, v_buffer};
+        if (v_start) buffer_hiz[buffer_in] <= v_info.hiz;
     end
-    wire vq_valid, vq_pop;
-    wire victim_t vq;
-    wire copied_q;
-    wire victim_t copied_v;
-    g3d_valid #(.N(2)) cpv (.clk, .reset, .d(copied), .q(copied_q), .any());
-    g3d_delay #(.W($bits(victim_t)), .N(2)) cpd (.clk, .d(v_now), .q(copied_v));
-    g3d_fifo #(.W($bits(victim_t)), .DEPTH(4)) victim_queue (
-        .clk, .reset, .push(copied_q), .din(copied_v), .pop(vq_pop), .dout(vq), .valid(vq_valid), .full(), .count()
-    );
 
     // ============================================================ compress
-    // Two quads a clock: the difference between depth and plane. The planes of
-    // two tiles may be in the pipeline, their results come in order.
-    //   1 quads, plane at each   2 plane at the pixels   3 differences   4 collected   5 decided
-    // A tile only starts its last step when it will find room behind.
-    logic [1:0] c0_pair;
-    logic raw_wait;                        // a tile goes out as it is: reads the buffers
-    logic pack_busy;
-    logic d_full;                          // a tile is decided, but the packer has not got it
-    logic [2:0] raw_quad;
-    victim_t raw_v;
-    logic [1:0] c_tiles;                   // between here and the end of the packer
-    wire c0_go = vq_valid && !raw_wait && (c0_pair != 2'd3 || c_tiles != 2'd2);
-    assign vq_pop = c0_go && c0_pair == 2'd3;
-    wire [1:0] read_buffer = raw_wait ? raw_v.buffer : vq.buffer;
-    wire read_row = raw_wait ? raw_quad[2] : c0_pair[1];
-    wire [3:0][127:0] buffer_row = {buf3[{read_buffer, read_row}], buf2[{read_buffer, read_row}], buf1[{read_buffer, read_row}], buf0[{read_buffer, read_row}]};
+    // A quad a clock, as the test writes them: the difference between depth and
+    // plane. A tile without Hi-Z stays as it is and only passes through.
+    //   1 quad, plane at it   2 plane at the pixels   3 differences
+    //   4 whether the quad's fit   5 the tile's
+    localparam int DW = 14;                // of the depths in the store
     typedef logic signed [28:0] pred_t;
-    wire signed [24:0] gx0 = 25'(cornerx[vq.buffer]) - 25'(corner0[vq.buffer]);
-    wire signed [24:0] gy0 = 25'(cornery[vq.buffer]) - 25'(corner0[vq.buffer]);
+    logic [2:0] c0_quad;
+    logic [2:0] c_waiting, o_waiting;      // buffers to compress, to write
+    logic o_busy, o_packed;
+    wire o_raw = o_busy && !o_packed;      // reads the buffers
+    wire c0_go = c_waiting != 0 && !o_raw;
+    wire c0_last = c0_quad == 3'd7 || !buffer_hiz[c_buffer];
+    wire signed [24:0] gx0 = 25'(cornerx) - 25'(corner0);
+    wire signed [24:0] gy0 = 25'(cornery) - 25'(corner0);
     function automatic pred_t times(input logic signed [24:0] g, input logic [1:0] n);     // 2 n g
         return (n[0] ? pred_t'(g) <<< 1 : '0) + (n[1] ? pred_t'(g) <<< 2 : '0);
     endfunction
-    logic c1_valid, c2_valid, c3_valid, c4_valid;
-    logic [1:0] c1_pair, c2_pair, c3_pair, c4_pair;
-    logic [1:0][127:0] c1_data, c2_data;
-    logic [7:0] c1_s, c2_s;
-    logic signed [24:0] gx1, gy1;
-    pred_t c1_base [2];
-    pred_t c2_pred [8];
-    logic signed [25:0] c3_diff [8];
-    logic [7:0] c3_same;
-    logic [3:0][23:0] c3_max;
-    logic [1:0][23:0] c4_max;
-    logic [159:0] low;                     // of the differences
-    logic [255:0] high;
-    logic fits5, fits13, same;
-    logic [23:0] c_max, c1_z0, c2_z0, c3_z0, c4_z0;
-    logic signed [24:0] gx2, gy2, gx3, gy3, gx4, gy4;
-    logic [7:0] c3_s, c4_s;
-    victim_t c1_v, c2_v, c3_v, c4_v;
-    function automatic logic [23:0] larger(input logic [23:0] a, input logic [23:0] b);
+    function automatic logic [DW-1:0] larger(input logic [DW-1:0] a, input logic [DW-1:0] b);
         return a > b ? a : b;
     endfunction
-    logic decided;
+    logic [5:1] cv, c_last;
+    logic [1:0] cb [1:5];
+    logic [2:0] cq [1:4];
+    logic [127:0] c1_data, c2_data;
+    logic [7:0] c1_s, c2_s;
+    logic [23:0] c1_z0;
+    logic signed [24:0] gx1, gy1;
+    pred_t c1_base;
+    pred_t c2_pred [4];
+    logic signed [25:0] c3_diff [4];
+    logic [3:0] c3_same;
+    logic [1:0][DW-1:0] c3_max;
+    logic [DW-1:0] c4_max, c5_max;
+    logic c4_fits5, c4_fits13, c5_fits5, c5_fits13;
+    logic a5, a13;
+    always_comb begin
+        a5 = &c3_same;
+        a13 = &c3_same;
+        for (int p = 0; p < 4; p++) begin
+            a5 &= c3_diff[p][25:4] == '0 || &c3_diff[p][25:4];
+            a13 &= c3_diff[p][25:12] == '0 || &c3_diff[p][25:12];
+        end
+    end
     always_ff @(posedge clk) begin
-        if (c0_go) c0_pair <= c0_pair + 1'b1;
-        c1_valid <= c0_go;
-        c1_pair <= c0_pair;
-        c1_data <= c0_pair[0] ? buffer_row[3:2] : buffer_row[1:0];
-        c1_s <= corners[vq.buffer];
-        c1_z0 <= corner0[vq.buffer];
+        if (c0_go) c0_quad <= c0_last ? '0 : c0_quad + 1'b1;
+        if (c0_go && c0_last) c_buffer <= c_buffer + 1'b1;
+        c_waiting <= c_waiting + 3'(copied_q) - 3'(c0_go && c0_last);
+        cv <= {cv[4:1], c0_go};
+        c_last <= {c_last[4:1], c0_last};
+        cb[1] <= c_buffer;
+        cq[1] <= c0_quad;
+        for (int i = 2; i <= 5; i++) cb[i] <= cb[i-1];
+        for (int i = 2; i <= 4; i++) cq[i] <= cq[i-1];
+        c1_data <= buffer_quad;
+        {c1_s, c1_z0} <= {corners, corner0};
         {gx1, gy1} <= {gx0, gy0};
-        for (int q = 0; q < 2; q++)
-            c1_base[q] <= pred_t'({3'b0, corner0[vq.buffer], 2'b0}) + times(gx0, {c0_pair[0], 1'(q)}) + (c0_pair[1] ? pred_t'(gy0) <<< 2 : '0);
-        c1_v <= vq;
-
-        {c2_valid, c2_pair, c2_data, c2_s, c2_z0, gx2, gy2, c2_v} <= {c1_valid, c1_pair, c1_data, c1_s, c1_z0, gx1, gy1, c1_v};
-        for (int p = 0; p < 8; p++)
-            c2_pred[p] <= c1_base[p / 4] + (p[0] ? pred_t'(gx1) : '0) + (p[1] ? pred_t'(gy1) <<< 1 : '0);
-
-        {c3_valid, c3_pair, c3_s, c3_z0, gx3, gy3, c3_v} <= {c2_valid, c2_pair, c2_s, c2_z0, gx2, gy2, c2_v};
-        for (int p = 0; p < 8; p++) begin
-            c3_diff[p] <= $signed({2'b0, c2_data[p / 4][32*(p % 4) +: 24]}) - 26'(c2_pred[p] >>> 2);
-            c3_same[p] <= c2_data[p / 4][32*(p % 4) + 24 +: 8] == c2_s;
+        c1_base <= pred_t'({3'b0, corner0, 2'b0}) + times(gx0, c0_quad[1:0]) + (c0_quad[2] ? pred_t'(gy0) <<< 2 : '0);
+        {c2_data, c2_s} <= {c1_data, c1_s};
+        for (int p = 0; p < 4; p++) begin
+            c2_pred[p] <= c1_base + (p[0] ? pred_t'(gx1) : '0) + (p[1] ? pred_t'(gy1) <<< 1 : '0);
+            c3_diff[p] <= $signed({2'b0, c2_data[32*p +: 24]}) - 26'(c2_pred[p] >>> 2);
+            c3_same[p] <= c2_data[32*p + 24 +: 8] == c2_s;
         end
-        for (int q = 0; q < 4; q++) c3_max[q] <= larger(c2_data[q / 2][64*(q % 2) +: 24], c2_data[q / 2][64*(q % 2) + 32 +: 24]);
-
-        {c4_valid, c4_pair, c4_s, c4_z0, gx4, gy4, c4_v} <= {c3_valid, c3_pair, c3_s, c3_z0, gx3, gy3, c3_v};
-        if (c3_valid) begin
-            automatic logic a5, a13;
-            a5 = 1'b1;
-            a13 = 1'b1;
-            for (int p = 0; p < 8; p++) begin
-                a5 &= c3_diff[p][25:4] == '0 || &c3_diff[p][25:4];
-                a13 &= c3_diff[p][25:12] == '0 || &c3_diff[p][25:12];
-                low[5*{c3_pair, 3'(p)} +: 5] <= c3_diff[p][4:0];
-                high[8*{c3_pair, 3'(p)} +: 8] <= c3_diff[p][12:5];
-            end
-            fits5 <= a5 && (c3_pair == 0 || fits5);
-            fits13 <= a13 && (c3_pair == 0 || fits13);
-            same <= &c3_same && (c3_pair == 0 || same);
+        for (int i = 0; i < 2; i++) c3_max[i] <= larger(c2_data[64*i + 24 - DW +: DW], c2_data[64*i + 56 - DW +: DW]);
+        {c4_fits5, c4_fits13} <= {a5, a13};
+        c4_max <= larger(c3_max[0], c3_max[1]);
+        if (cv[4]) begin
+            c5_fits5 <= c4_fits5 && (cq[4] == 0 || c5_fits5);
+            c5_fits13 <= c4_fits13 && (cq[4] == 0 || c5_fits13);
+            c5_max <= cq[4] == 0 ? c4_max : larger(c4_max, c5_max);
         end
-        for (int q = 0; q < 2; q++) c4_max[q] <= larger(c3_max[2*q], c3_max[2*q + 1]);
-        if (c4_valid) c_max <= c4_pair == 0 ? larger(c4_max[0], c4_max[1]) : larger(c_max, larger(c4_max[0], c4_max[1]));
-        decided <= c4_valid && c4_pair == 2'd3;
-        if (reset) {c1_valid, c2_valid, c3_valid, c4_valid, decided, c0_pair} <= '0;
+        if (reset) {cv, c0_quad, c_buffer, c_waiting} <= '0;
     end
-    // A clock after a tile's last pair was collected its results are taken
-    // over. They stay until the packer is free.
-    victim_t d_v;
-    logic [23:0] d_z0;
-    logic signed [24:0] d_gx, d_gy;
-    logic [7:0] d_s;
-    logic d_fits5, d_fits13;
-    logic [159:0] d_low;
-    logic [255:0] d_high;
-    wire deciding = d_full && !pack_busy && !raw_wait;
-    wire tile_out;
-    always_ff @(posedge clk) begin
-        if (c4_valid && c4_pair == 2'd3) begin
-            {d_v, d_z0, d_gx, d_gy, d_s} <= {c4_v, c4_z0, gx4, gy4, c4_s};
-            d_fits5 <= fits5 && same;
-            d_fits13 <= fits13 && same;
-            {d_low, d_high} <= {low, high};
-            d_full <= 1'b1;
-        end else if (deciding) d_full <= 1'b0;
-        c_tiles <= c_tiles + 2'(vq_pop) - 2'(tile_out);
-        if (reset) {d_full, c_tiles} <= '0;
+    // What a buffer's tile is packed to. The lines:
+    //   0  {q1, q0: 5 bits a pixel, plane}   1  {q3, q2, q7..q4: the same}
+    //   2  q3..q0, 8 more bits a pixel       3  q7..q4
+    logic [1:0] o_line;
+    logic [19:0] c3_low;
+    logic [31:0] c3_high;
+    always_comb
+        for (int p = 0; p < 4; p++) {c3_high[8*p +: 8], c3_low[5*p +: 5]} = c3_diff[p][12:0];
+    wire [81:0] o_plane;
+    wire [1:0][19:0] o_low;               // q1, q0 or q3, q2
+    wire [3:0][19:0] o_low4;
+    wire [3:0][31:0] o_high;
+    wire o_fits5, o_fits13;
+    wire [DW-1:0] o_max;
+    g3d_table #(.W(82), .DEPTH(4)) planes_out (.clk, .we(cv[1] && cq[1] == 0), .wa(cb[1]), .d({c1_s, gy1, gx1, c1_z0}), .ra(o_buffer), .q(o_plane));
+    for (genvar i = 0; i < 2; i++) begin : packed_first
+        g3d_table #(.W(20), .DEPTH(8)) low (
+            .clk, .we(cv[3] && !cq[3][2] && cq[3][0] == 1'(i)), .wa({cb[3], cq[3][1]}), .d(c3_low), .ra({o_buffer, o_line[0]}), .q(o_low[i])
+        );
     end
-    wire pack = deciding && d_v.info.hiz && !raw_only && d_fits13;
-    logic [511:0] packed_lines;
-    logic [2:0] pack_left;                 // lines
-    logic [1:0] pack_line;
-    victim_t pack_v;
-    logic [7:0] raw_todo;
-    // (c_max is the tile's in the clock of `decided`)
-    logic [23:0] d_max;
-    always_ff @(posedge clk) if (decided) d_max <= c_max;
-    assign done_we = deciding && d_v.info.hiz;
-    assign done_index = d_v.index;
-    assign done_state = {pack ? (d_fits5 ? SMALL : MEDIUM) : RAW, decided ? c_max[23:10] : d_max[23:10]};
+    for (genvar i = 0; i < 4; i++) begin : packed_quads
+        wire here = cv[3] && cq[3][1:0] == 2'(i);
+        g3d_table #(.W(20), .DEPTH(4)) low4 (.clk, .we(here && cq[3][2]), .wa(cb[3]), .d(c3_low), .ra(o_buffer), .q(o_low4[i]));
+        g3d_table #(.W(32), .DEPTH(8)) high (.clk, .we(here), .wa({cb[3], cq[3][2]}), .d(c3_high), .ra({o_buffer, o_line[0]}), .q(o_high[i]));
+    end
+    g3d_table #(.W(DW + 2), .DEPTH(4)) results (.clk, .we(cv[5]), .wa(cb[5]), .d({c5_fits5, c5_fits13, c5_max}), .ra(o_buffer), .q({o_fits5, o_fits13, o_max}));
+
+    // =============================================================== write
+    // A clock to decide on the form, then its lines
+    logic o_small;
+    logic [7:0] o_todo;                    // quads of a tile that goes as it is
+    logic [2:0] o_quad;
+    wire o_decide = o_waiting != 0 && !o_busy;
+    wire o_pack = o_v.info.hiz && !raw_only && o_fits13;
+    assign done_we = o_decide && o_v.info.hiz;
+    assign done_index = o_v.index;
+    assign done_state = {o_pack ? (o_fits5 ? SMALL : MEDIUM) : RAW, o_max};
     always_comb begin
-        raw_quad = '0;
-        for (int i = 7; i >= 0; i--) if (raw_todo[i]) raw_quad = 3'(i);
+        o_quad = '0;
+        for (int i = 7; i >= 0; i--) if (o_todo[i]) o_quad = 3'(i);
     end
-    wire [7:0] raw_rest = raw_todo & (raw_todo - 8'd1);
+    wire [7:0] o_rest = o_todo & (o_todo - 8'd1);
+    assign read_buffer = o_raw ? o_buffer : c_buffer;
+    assign read_quad = o_raw ? o_quad : c0_quad;
     wire wr_go = wr_valid && wr_ready;
-    assign wr_valid = pack_busy || raw_wait;
+    assign wr_valid = o_busy;
     assign wr_sel = '1;
-    assign wr_line = pack_busy ? {21'(pack_v.info.base + 21'(pack_v.index)), 1'b0, pack_line} : {21'(raw_v.info.base + 21'(raw_v.index)), raw_quad};
-    assign wr_data = pack_busy ? packed_lines[127:0] : buffer_row[raw_quad[1:0]];
-    assign tile_out = wr_go && wr_mark;
-    assign wr_mark = pack_busy ? pack_left == 3'd1 : raw_rest == 0;
-    assign buffer_freed = pack || (wr_go && !pack_busy && raw_rest == 0);
+    assign wr_line = {21'(o_v.info.base + 21'(o_v.index)), o_packed ? {1'b0, o_line} : o_quad};
+    assign wr_data = !o_packed ? buffer_quad : o_line[1] ? o_high : {6'b0, o_low, o_line[0] ? {2'b0, o_low4} : o_plane};
+    assign wr_mark = o_packed ? o_line == {!o_small, 1'b1} : o_rest == 0;
+    assign buffer_freed = wr_go && wr_mark;
     always_ff @(posedge clk) begin
-        if (wr_go && pack_busy) begin
-            packed_lines <= packed_lines >> 128;
-            pack_line <= pack_line + 1'b1;
-            pack_left <= pack_left - 1'b1;
-            if (pack_left == 3'd1) pack_busy <= 1'b0;
+        if (o_decide) begin
+            o_busy <= 1'b1;
+            o_packed <= o_pack;
+            o_small <= o_fits5;
+            o_line <= '0;
+            o_todo <= o_v.info.raw ? o_v.dirty : 8'hff;
+        end else if (wr_go) begin
+            o_line <= o_line + 1'b1;
+            o_todo <= o_rest;
+            if (wr_mark) begin
+                o_busy <= 1'b0;
+                o_buffer <= o_buffer + 1'b1;
+            end
         end
-        if (wr_go && !pack_busy) begin
-            raw_todo <= raw_rest;
-            if (raw_rest == 0) raw_wait <= 1'b0;
-        end
-        if (pack) begin
-            packed_lines <= {d_high, 14'b0, d_low, d_s, d_gy, d_gx, d_z0};
-            pack_line <= '0;
-            pack_left <= d_fits5 ? 3'd2 : 3'd4;
-            pack_busy <= 1'b1;
-            pack_v <= d_v;
-        end else if (deciding) begin
-            raw_v <= d_v;
-            raw_todo <= d_v.info.raw ? d_v.dirty : 8'hff;
-            raw_wait <= 1'b1;
-        end
-        if (reset) {pack_busy, raw_wait} <= '0;
+        o_waiting <= o_waiting + 3'(cv[5] && c_last[5]) - 3'(o_decide);
+        if (reset) {o_busy, o_buffer, o_waiting} <= '0;
     end
-    wire [$clog2(OUT)-1:0] marked_leave;
-    g3d_fifo #(.W($clog2(OUT)), .DEPTH(OUT)) written (
-        .clk, .reset, .push(wr_go && wr_mark), .din(pack_busy ? pack_v.leave : raw_v.leave), .pop(wr_marked), .dout(marked_leave), .valid(), .full(), .count()
+    g3d_fifo #(.W(SW), .DEPTH(OUT)) written (
+        .clk, .reset, .push(buffer_freed), .din(o_v.slot), .pop(wr_marked), .dout(marked_slot), .valid(), .full(), .count()
     );
-    always_comb begin
-        left = '0;
-        if (wr_marked) left[marked_leave] = 1'b1;
-        if (v_skip) left[jq.leave] = 1'b1;
-    end
-    assign drained = !mq_valid && ms == M_IDLE && !jq_valid && leaving == '0;
+    assign marked = wr_marked;
+    assign skipped = v_skip;
+    assign skipped_slot = jq.slot;
+    assign drained = !mq_valid && ms == M_IDLE && !jq_valid && leaving == 0;
 
     // ================================================================ fill
     typedef struct packed {
@@ -820,97 +796,92 @@ module g3d_z #(
         .clk, .reset, .push(jq_pop && jq.fill), .din(fill_t'{slot: jq.slot, state: jq.state, hiz: jq.hiz, base: jq.base}), .pop(fq_pop), .dout(fq),
         .valid(fq_valid), .full(fq_full), .count()
     );
-    // First the lines of a compressed tile
-    logic l_valid;
-    fill_t l;
-    logic [511:0] l_lines;
-    logic [1:0] l_count;
+    // A quad a clock. Of a compressed tile the first two lines are kept, the
+    // others stay in the queue while they are used.
     logic x_valid;                         // the tile that is being unpacked
-    fill_t x;
-    logic [511:0] x_lines;
-    logic [2:0] x_quad;                    // the first of this step
-    wire l_go;
-    wire l_room = !l_valid || l_go;
-    wire l_direct = fq.state == CLEARED || fq.state == RAW;
-    wire raw_owner = (x_valid && x.state == RAW) || (l_valid && l.state == RAW);      // the lines are its own
-    wire l_take = fq_valid && !l_direct && !l_valid && !raw_owner && line_valid;
-    wire l_last = l_count == (fq.state == SMALL ? 2'd1 : 2'd3);
-    assign fq_pop = (fq_valid && l_direct && !l_valid) || (l_take && l_last);
-    wire x_adv;                            // the unpacker's pipeline moves
-    wire x_step = x_valid && x_adv && (x.state != RAW || line_valid);
-    wire x_end = x_step && (x.state == RAW ? x_quad == 3'd7 : x.state == CLEARED ? x_quad[2] : x_quad == 3'd6);
-    assign l_go = l_valid && (!x_valid || x_end);
-    wire x_line = x_step && x.state == RAW;
-    assign line_pop = l_take || x_line;
-    always_ff @(posedge clk) begin
-        if (l_go) l_valid <= 1'b0;
-        if (l_take) begin
-            l_lines[128*l_count +: 128] <= line;
-            l_count <= l_last ? '0 : l_count + 1'b1;
-        end
-        if (fq_pop) begin
-            l_valid <= 1'b1;
-            l <= fq;
-        end
-        if (x_step) x_quad <= x_quad + (x.state == CLEARED ? 3'd4 : x.state == RAW ? 3'd1 : 3'd2);
-        if (x_end) x_valid <= 1'b0;
-        if (l_go) begin
-            x_valid <= 1'b1;
-            x <= l;
-            x_lines <= l_lines;
-            x_quad <= '0;
-        end
-        if (reset) {l_valid, l_count, x_valid} <= '0;
-    end
-    // 1 the plane at the quads   2 at the pixels   3 and the difference: to the banks.
-    // Lines that were not compressed are collected in pairs.
-    wire signed [24:0] xgx = x_lines[48:24], xgy = x_lines[73:49];
+    logic [SW-1:0] x_slot;
+    logic [1:0] x_state;
+    logic [2:0] x_quad;
+    logic [1:0] x_got;                     // lines it has
+    logic [81:0] x_plane;
+    logic [7:0][19:0] x_low;
     logic u1_valid, u2_valid;
+    wire x_adv = d_room;                   // the unpacker's pipeline moves
+    wire x_have = x_got[1] || (x_got[0] && x_quad[2:1] == 0);
+    logic x_ready, x_uses;                 // x_uses: the line at the queue's end
+    always_comb
+        case (x_state)
+            CLEARED: {x_ready, x_uses} = {!u1_valid && !u2_valid, 1'b0};
+            RAW: {x_ready, x_uses} = {!u1_valid && !u2_valid && line_valid, 1'b1};
+            SMALL: {x_ready, x_uses} = {x_have, 1'b0};
+            default: {x_ready, x_uses} = {x_got[1] && line_valid, 1'b1};
+        endcase
+    wire x_step = x_valid && x_adv && x_ready;
+    wire x_end = x_step && x_quad[2] && (x_state == CLEARED || x_quad[1:0] == 2'd3);
+    wire x_drop = x_step && x_uses && (x_state == RAW || x_quad[1:0] == 2'd3);
+    assign fq_pop = fq_valid && (!x_valid || x_end);
+    wire x_load = line_valid && x_valid && x_state[1] && !x_got[1];                       // a line for this tile
+    wire x_first = line_valid && fq_pop && fq.state[1] && !(x_valid && x_uses);           // and for the next one
+    assign line_pop = x_drop || x_load || x_first;
+    always_ff @(posedge clk) begin
+        if (x_first || (x_load && !x_got[0])) {x_low[1:0], x_plane} <= line[121:0];
+        if (x_load && x_got[0]) {x_low[3:2], x_low[7:4]} <= {line[121:82], line[79:0]};
+        if (x_step) x_quad <= x_quad + (x_state == CLEARED ? 3'd4 : 3'd1);
+        if (x_load) x_got <= {x_got[0], 1'b1};
+        if (x_end) x_valid <= 1'b0;
+        if (fq_pop) begin
+            x_valid <= 1'b1;
+            {x_slot, x_state} <= {fq.slot, fq.state};
+            x_got <= {1'b0, x_first};
+        end
+        if (reset) {x_valid, x_quad} <= '0;
+    end
+    assign info_we = fq_pop;
+    assign info_slot = fq.slot;
+    assign info_new = '{raw: fq.state == RAW, hiz: fq.hiz, base: fq.base};
+    // 1 the plane at the quad   2 at the pixels   3 and the difference: to the
+    // banks. Others go there at once.
+    wire signed [24:0] xgx = x_plane[48:24], xgy = x_plane[73:49];
     typedef struct packed {
-        fill_t f;
-        logic [1:0] pair;
-        logic last;
+        logic [SW-1:0] slot;
+        logic [2:0] quad;
     } unpack_t;
-    unpack_t u1, u2, u3;
-    pred_t u1_base [2];
-    pred_t u2_pred [8];
+    unpack_t u1, u2;
+    pred_t u1_base;
+    pred_t u2_pred [4];
     logic signed [24:0] u1_gx, u1_gy;
-    logic [7:0][12:0] u1_diff, u2_diff;
-    logic [1:0][127:0] u1_raw, u2_raw;
+    logic [3:0][12:0] u1_diff, u2_diff;
     logic [7:0] u1_s, u2_s;
-    logic [127:0] first_line;
-    assign x_adv = !d_valid || d_room;
-    assign d_all = u3.f.state == CLEARED;
-    assign d_pair = u3.pair;
-    assign d_slot = u3.f.slot;
+    wire [127:0] direct = x_state == RAW ? line : {4{clear_value}};
+    wire [31:0] x_high = line[32*x_quad[1:0] +: 32];
+    wire [19:0] x_low_q = x_low[x_quad];
     always_ff @(posedge clk) begin
         if (x_adv) begin
-            u1_valid <= x_step && (x.state != RAW || x_quad[0]);
-            u1 <= '{f: x, pair: x_quad[2:1], last: x_end};
-            for (int q = 0; q < 2; q++)
-                u1_base[q] <= pred_t'({3'b0, x_lines[23:0], 2'b0}) + times(xgx, {x_quad[1], 1'(q)}) + (x_quad[2] ? pred_t'(xgy) <<< 2 : '0);
-            {u1_gx, u1_gy, u1_s} <= {xgx, xgy, x_lines[81:74]};
-            if (x_step) first_line <= line;
-            u1_raw <= x.state == CLEARED ? {8{clear_value}} : {line, first_line};
-            for (int p = 0; p < 8; p++) begin
-                automatic logic [4:0] lo;
-                automatic logic [7:0] hi;
-                lo = x_lines[82 + 5*{x_quad[2:1], 3'(p)} +: 5];
-                hi = x_lines[256 + 8*{x_quad[2:1], 3'(p)} +: 8];
-                u1_diff[p] <= {x.state == MEDIUM ? hi : {8{lo[4]}}, lo};
+            u1_valid <= x_step && x_state[1];
+            u1 <= '{slot: x_slot, quad: x_quad};
+            u1_base <= pred_t'({3'b0, x_plane[23:0], 2'b0}) + times(xgx, x_quad[1:0]) + (x_quad[2] ? pred_t'(xgy) <<< 2 : '0);
+            {u1_gx, u1_gy, u1_s} <= {xgx, xgy, x_plane[81:74]};
+            for (int p = 0; p < 4; p++) u1_diff[p] <= {x_state == MEDIUM ? x_high[8*p +: 8] : {8{x_low_q[5*p + 4]}}, x_low_q[5*p +: 5]};
+            {u2_valid, u2, u2_diff, u2_s} <= {u1_valid, u1, u1_diff, u1_s};
+            for (int p = 0; p < 4; p++) begin
+                u2_pred[p] <= u1_base + (p[0] ? pred_t'(u1_gx) : '0) + (p[1] ? pred_t'(u1_gy) <<< 1 : '0);
+                d_data[32*p + 24 +: 8] <= u2_valid ? u2_s : direct[32*p + 24 +: 8];
+                d_data[32*p +: 24] <= (u2_valid ? 24'(u2_pred[p] >>> 2) : direct[32*p +: 24]) + (u2_valid ? 24'($signed(u2_diff[p])) : 24'd0);
             end
-            {u2_valid, u2, u2_diff, u2_raw, u2_s} <= {u1_valid, u1, u1_diff, u1_raw, u1_s};
-            for (int p = 0; p < 8; p++)
-                u2_pred[p] <= u1_base[p / 4] + (p[0] ? pred_t'(u1_gx) : '0) + (p[1] ? pred_t'(u1_gy) <<< 1 : '0);
-            {d_valid, u3} <= {u2_valid, u2};
-            for (int p = 0; p < 8; p++)
-                d_data[p / 4][32*(p % 4) +: 32] <= !u2.f.state[1] ? u2_raw[p / 4][32*(p % 4) +: 32] : {u2_s, 24'(u2_pred[p] >>> 2) + 24'($signed(u2_diff[p]))};
         end
-        if (reset) {u1_valid, u2_valid, d_valid} <= '0;
+        d_banks <= d_banks & w_bank;
+        if (x_adv) begin
+            if (u2_valid) begin
+                {d_slot, d_row, d_last} <= {u2.slot, u2.quad[2], &u2.quad};
+                d_banks <= 4'b0001 << u2.quad[1:0];
+            end else begin
+                {d_slot, d_row, d_last} <= {x_slot, x_quad[2], x_end};
+                d_banks <= !(x_step && !x_state[1]) ? '0 : x_state == CLEARED ? '1 : 4'b0001 << x_quad[1:0];
+            end
+        end
+        if (reset) {u1_valid, u2_valid, d_banks} <= '0;
     end
-    assign info_we = d_valid && d_room && u3.last;
-    assign info_slot = u3.f.slot;
-    assign info_new = '{raw: u3.f.state == RAW, hiz: u3.f.hiz, base: u3.f.base};
+    wire tile_filled = d_banks != 0 && d_room && d_last;
 
     // =============================================================== depth
     // Chooses the next quad of the tile in hand and works out its depths:
@@ -934,7 +905,7 @@ module g3d_z #(
     form_t q_form;
     logic [7:0] q_todo;
     logic [2:0] n;
-    logic [3:0][5:0] fills;                // that have arrived in each bank, but not been waited for
+    logic [5:0] fills;                     // tiles that have arrived, but not been waited for
     logic [7:0] tq_quads;
     always_comb begin
         for (int i = 0; i < 8; i++) tq_quads[i] = tq.t.cov[(i / 4) * 16 + (i % 4) * 2] || tq.t.cov[(i / 4) * 16 + (i % 4) * 2 + 1] ||
@@ -948,7 +919,7 @@ module g3d_z #(
     wire d_go = q_valid && iq_room;
     wire q_last = q_rest == 0;
     wire q_next = !q_valid || (d_go && q_last);
-    wire tile_there = tq_valid && (!tq.miss || (fills[0] != 0 && fills[1] != 0 && fills[2] != 0 && fills[3] != 0));
+    wire tile_there = tq_valid && (!tq.miss || fills != 0);
     wire dummy_pop = tile_there && tq.dummy;
     assign tq_pop = tile_there && (tq.dummy || q_next);
     localparam int G = 6;
@@ -1030,7 +1001,7 @@ module g3d_z #(
             q_form <= tq_form;
             q_todo <= tq_quads;
         end else if (d_go) q_todo <= q_rest;
-        for (int b = 0; b < 4; b++) fills[b] <= fills[b] + 6'(dq_last[b]) - 6'(tq_pop && tq.miss);
+        fills <= fills + 6'(tile_filled) - 6'(tq_pop && tq.miss);
         if (reset) {q_valid, fills} <= '0;
     end
 
@@ -1064,15 +1035,15 @@ module g3d_z #(
         hazard = 1'b0;
         for (int i = 1; i <= R; i++) hazard |= rv[i] && r[i].s.needs && r[i].s.slot == iq.slot && r[i].s.n == iq.n;
     end
-    (* ram_style = "distributed" *) logic [11:0] quad_late [512];
+    (* ram_style = "distributed" *) logic [NW-1:0] quad_late [512];
     wire [8:0] late_hash = {iq.slot[7:2] ^ {4'b0, iq.slot[1:0]}, iq.n};
-    wire [11:0] q_late_age = late_issued - quad_late[late_hash];
+    wire [NW-1:0] q_late_age = late_issued - quad_late[late_hash];
     wire locked = late_out != 0 && q_late_age < late_out;
     wire [4:0] oq_count;
     wire [2:0] r_flying = 3'(rv[1]) + 3'(rv[2]) + 3'(rv[3]) + 3'(rv[4]) + 3'(rv[5]);
     wire oq_room = oq_count + 5'(r_flying) < 5'd15;
     wire [4:0] ack_count;
-    wire late_room = late_out < 12'd500 && ack_count < 5'd4;
+    wire late_room = late_out < NW'(500) && ack_count < 5'd4;
     // The copying of victims gives way without waiting for `locked`, which comes late.
     assign test_wants = iq_valid && oq_room && late_room && iq.needs && !hazard;
     assign issue = iq_valid && oq_room && late_room && !(iq.needs && (hazard || locked));
@@ -1166,9 +1137,9 @@ module g3d_z #(
             quad_late[{r5.s.slot[7:2] ^ {4'b0, r5.s.slot[1:0]}, r5.s.n}] <= late_issued + 1'b1;
             slot_late[r5.s.slot] <= late_issued + 1'b1;
         end
-        late_issued <= late_issued + 12'(emit_late);
-        late_done <= late_done + 12'(late_go);
-        tile_done <= tile_done + 12'(rv[5] && r5.s.tile_end) + 12'(dummy_pop);
+        late_issued <= late_issued + NW'(emit_late);
+        late_done <= late_done + NW'(late_go);
+        tile_done <= tile_done + NW'(rv[5] && r5.s.tile_end) + NW'(dummy_pop);
         if (reset) {late_issued, late_done, tile_done} <= '0;
     end
     initial for (int i = 0; i < 256; i++) begin slot_late[i] = '0; last_use[i] = '0; end

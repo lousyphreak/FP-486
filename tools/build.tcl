@@ -77,19 +77,31 @@ if {$g3d} {
     create_clock -name counters_update -period 62.5 [get_pins -hier -filter {NAME =~ *counters/jtag/UPDATE}]
     set_clock_groups -asynchronous -group [get_clocks {counters_shift counters_update}]
 }
-opt_design
-
-place_design
-# The default directive left the CPU's cache hit path just short of 10 ns.
-phys_opt_design -directive AggressiveExplore
-route_design
-# No repairs from here on: they can take hours. A design that is short of time
-# after routing has to be changed.
-report_timing_summary -file timing.rpt
-report_utilization -file utilization.rpt
-foreach check {max min} {
-    if {[llength [get_timing_paths -quiet -delay_type $check -slack_lesser_than 0 -max_paths 1]]} {
-        error "The routed design failed timing. See timing.rpt."
+# ONE PASS ONLY. DO NOT ADD RETRIES, whatever a build misses:
+#   - no phys_opt_design, place_design or route_design after route_design
+#   - no loops over directives, seeds or strategies, no second attempt
+# They run for hours and hide the cause. The first pass has to work. If it
+# does not, the build stops with timing.rpt: find the slowest paths there and
+# change the design. (The project's owner has asked for this twice.)
+proc check_timing {step checks} {
+    foreach check $checks {
+        if {[llength [get_timing_paths -quiet -delay_type $check -slack_lesser_than 0 -max_paths 1]]} {
+            report_timing_summary -max_paths 20 -file timing.rpt
+            report_utilization -file utilization.rpt
+            error "The design is short of time after $step. See timing.rpt and change the design; do not add another pass."
+        }
     }
 }
+opt_design
+place_design
+# Part of the one pass, a few minutes: the default directive left the CPU's
+# cache hit path just short of 10 ns.
+phys_opt_design -directive AggressiveExplore
+# The router tries for a long time on a design that is short of time already.
+# Hold is its own job.
+check_timing placement max
+route_design
+check_timing routing {max min}
+report_timing_summary -file timing.rpt
+report_utilization -file utilization.rpt
 write_checkpoint -force routed.dcp
