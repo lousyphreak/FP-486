@@ -24,7 +24,14 @@
 // A triangle takes as many clocks as it has pairs of attributes, 4 at least.
 // The raster jobs overtake the arithmetic in their queue, but are only
 // released once all planes are written.
-module g3d_setup (
+//
+// Without FULL there are only triangles with gradients. They need no
+// division, and of the secondary colour, which is grey, only blue is worked
+// out.
+module g3d_setup #(
+    parameter bit FULL = 1,
+    parameter int UNITS = 2
+) (
     input  wire clk, reset,
     input  wire job_valid,
     input  wire g3d_pkg::sjob_t job,
@@ -132,9 +139,10 @@ module g3d_setup (
     logic out6, empty7;
     logic signed [1:0][17:0] f7;
     wire sjob_t j5, j7;
-    wire sctx_t sc5;
+    wire sctx_t sc5_q;
+    wire sctx_t sc5 = s_part(sc5_q, FULL, UNITS);
     wire [1:0] cull7;
-    g3d_table #(.W($bits(sctx_t)), .DEPTH(CTX)) contexts_a (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx_data), .ra(j5.ctx), .q(sc5));
+    g3d_table #(.W($bits(sctx_t)), .DEPTH(CTX)) contexts_a (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx_data), .ra(j5.ctx), .q(sc5_q));
     g3d_delay #(.W(2), .N(2)) cud (.clk, .d(sc5.cull), .q(cull7));
     wire [1:0][10:0] sc_first = {sc5.y0, sc5.x0}, sc_last = {sc5.y1, sc5.x1};
     g3d_delay #(.W($bits(sjob_t)), .N(1)) jd1 (.clk, .d(job), .q(j1));
@@ -178,7 +186,7 @@ module g3d_setup (
         // 8
         f_in.j <= j7;
         f_in.j.null_job <= j7.null_job || empty7 || area7 == 0 ||
-                              (!j7.grad && !j7.rect && ((cull7 == 2'd1 && !area7[36]) || (cull7 == 2'd2 && area7[36])));
+                              (FULL && !j7.grad && !j7.rect && ((cull7 == 2'd1 && !area7[36]) || (cull7 == 2'd2 && area7[36])));
         {f_in.py0, f_in.px0, f_in.py1, f_in.px1} <= box7;
         {f_in.dy1, f_in.dx1, f_in.dy2, f_in.dx2} <= d7;
         {f_in.fy, f_in.fx, f_in.area} <= {f7, area7};
@@ -206,10 +214,11 @@ module g3d_setup (
     wire start = can_start && !f.j.null_job && tris_live != (TRIW+1)'(TRIS);
     wire skip_job = can_start && f.j.null_job;
     wire sjob_t now = start ? f.j : fk.j;
-    wire sctx_t nc;
-    g3d_table #(.W($bits(sctx_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx_data), .ra(now.ctx), .q(nc));
-    wire gradients = now.grad || now.rect;
-    wire [9:0] all_beats = {nc.secondary && nc.flat && !gradients, {2{nc.secondary}}, {2{nc.primary}}, nc.rq[1], nc.tex[1], nc.rq[0], nc.tex[0], 1'b1};
+    wire sctx_t nc_q;
+    wire sctx_t nc = s_part(nc_q, FULL, UNITS);
+    g3d_table #(.W($bits(sctx_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx_data), .ra(now.ctx), .q(nc_q));
+    wire gradients = !FULL || now.grad || now.rect;
+    wire [9:0] all_beats = {nc.secondary && nc.flat && !gradients, nc.secondary, FULL && nc.secondary, {2{nc.primary}}, nc.rq[1], nc.tex[1], nc.rq[0], nc.tex[0], 1'b1};
     wire probe = start ? f.j.grad : probing;               // (pixels have no texture, and their 1/w does not change)
     wire [9:0] doing = start ? (f.j.grad ? all_beats & 10'h1f : all_beats) : beats;
     logic [3:0] pair;
@@ -253,7 +262,7 @@ module g3d_setup (
             P_RG, P_BA: vreg = 3'd2;
             default: vreg = 3'd3;
         endcase
-    wire use_prov = (flat_now && (pair == P_RG || pair == P_BA || pair == P_SRG)) || pair == P_SB;
+    wire use_prov = FULL && ((flat_now && (pair == P_RG || pair == P_BA || pair == P_SRG)) || pair == P_SB);
     wire [SLOTW-1:0] va = vb_take ? vb_slot : use_prov ? now.prov : now.a;
     wire [SLOTW-1:0] vb = use_prov ? now.prov : now.b;
     wire [SLOTW-1:0] vc = use_prov ? now.prov : now.c;
@@ -271,11 +280,19 @@ module g3d_setup (
     wire upper2 = pair2 == P_ZW || pair2 == P_RQ0 || pair2 == P_RQ1 || pair2 == P_BA || pair2 == P_SBF || pair2 == P_SB;
     logic [1:0][31:0] a0, a1, a2;          // clock 3, [0] the pair's first
     // Whether the triangle has gradients, and this is the first pass, some clocks after the beat
-    wire grad3, probe3, grad6, grad7, probe7, grad10, probe10;
-    g3d_delay #(.W(2), .N(3)) gd3 (.clk, .d({gradients, probe}), .q({grad3, probe3}));
-    g3d_delay #(.W(1), .N(3)) gd6 (.clk, .d(grad3), .q(grad6));
-    g3d_delay #(.W(2), .N(4)) gd7 (.clk, .d({grad3, probe3}), .q({grad7, probe7}));
-    g3d_delay #(.W(2), .N(3)) gd10 (.clk, .d({grad7, probe7}), .q({grad10, probe10}));
+    wire grad3, probe3, grad6, grad7, probe7, grad9, grad10, probe10;
+    g3d_delay #(.W(1), .N(3)) pbd3 (.clk, .d(probe), .q(probe3));
+    g3d_delay #(.W(1), .N(4)) pbd7 (.clk, .d(probe3), .q(probe7));
+    g3d_delay #(.W(1), .N(3)) pbd10 (.clk, .d(probe7), .q(probe10));
+    if (FULL) begin : kinds
+        g3d_delay #(.W(1), .N(3)) gd3 (.clk, .d(gradients), .q(grad3));
+        g3d_delay #(.W(1), .N(3)) gd6 (.clk, .d(grad3), .q(grad6));
+        g3d_delay #(.W(1), .N(1)) gd7 (.clk, .d(grad6), .q(grad7));
+        g3d_delay #(.W(1), .N(2)) gd9 (.clk, .d(grad7), .q(grad9));
+        g3d_delay #(.W(1), .N(1)) gd10 (.clk, .d(grad9), .q(grad10));
+    end else begin : kinds
+        assign {grad3, grad6, grad7, grad9, grad10} = '1;
+    end
     always_ff @(posedge clk) begin
         a0 <= upper2 ? qa[3:2] : qa[1:0];
         a1 <= upper2 ? qb[3:2] : qb[1:0];
@@ -335,22 +352,24 @@ module g3d_setup (
         fr <= probe10 ? dy2 : grad10 ? 18'sd1 : dx1;             // to 2 = d2 fr + d1 fs
         fs <= probe10 ? dx2 : grad10 ? 18'sd0 : -dx2;
     end
-    wire [31:0] farea4, inverse9;
-    g3d_i2f #(.W(37)) cva (.clk, .v(fk.area), .frac(5'd0), .q(farea4));
-    g3d_rcp reciprocal (.clk, .a(farea4), .q(inverse9));
-    wire grad9;
-    g3d_delay #(.W(1), .N(2)) gd9 (.clk, .d(grad7), .q(grad9));
-    logic signed [24:0] inverse10;
-    logic [5:0] shift10;                   // of the products by it: 16 more
-    always_ff @(posedge clk) begin
-        inverse10 <= inverse9[31] ? -$signed({2'b01, inverse9[22:0]}) : $signed({2'b01, inverse9[22:0]});
-        shift10 <= 6'(8'd127 - inverse9[30:23]);
-        if (grad9) {inverse10, shift10} <= {25'sh0800000, 6'd4};                          // (1/16: 1/16 pixels to pixels)
-    end
     wire signed [24:0] inverse17;
-    g3d_delay #(.W(25), .N(7)) ivd (.clk, .d(inverse10), .q(inverse17));
-    wire [5:0] shift22;
-    g3d_delay #(.W(6), .N(12)) shd (.clk, .d(shift10), .q(shift22));
+    wire [5:0] shift22;                    // of the products by it: 16 more
+    if (FULL) begin : division
+        wire [31:0] farea4, inverse9;
+        g3d_i2f #(.W(37)) cva (.clk, .v(fk.area), .frac(5'd0), .q(farea4));
+        g3d_rcp reciprocal (.clk, .a(farea4), .q(inverse9));
+        logic signed [24:0] inverse10;
+        logic [5:0] shift10;
+        always_ff @(posedge clk) begin
+            inverse10 <= inverse9[31] ? -$signed({2'b01, inverse9[22:0]}) : $signed({2'b01, inverse9[22:0]});
+            shift10 <= 6'(8'd127 - inverse9[30:23]);
+            if (grad9) {inverse10, shift10} <= {25'sh0800000, 6'd4};                      // (1/16: 1/16 pixels to pixels)
+        end
+        g3d_delay #(.W(25), .N(7)) ivd (.clk, .d(inverse10), .q(inverse17));
+        g3d_delay #(.W(6), .N(12)) shd (.clk, .d(shift10), .q(shift22));
+    end else begin : no_division
+        assign {inverse17, shift22} = {25'sh0800000, 6'd4};
+    end
     wire signed [17:0] fx24, fy24;
     g3d_delay #(.W(36), .N(23)) fd (.clk, .d({fk.fx, fk.fy}), .q({fx24, fy24}));
 
@@ -383,11 +402,18 @@ module g3d_setup (
         logic [1:0][51:0] part23;
         logic [1:0][3:0] over23, over24;
         logic [1:0][35:0] g24;
-        logic [3:0] shift23;
-        g3d_quotient m1 (.clk, .n(to1[k]), .v(inverse17), .r(product[0]));
-        g3d_quotient m2 (.clk, .n(to2[k]), .v(inverse17), .r(product[1]));
+        wire [3:0] shift23;
+        if (FULL) begin : quotients
+            g3d_quotient m1 (.clk, .n(to1[k]), .v(inverse17), .r(product[0]));
+            g3d_quotient m2 (.clk, .n(to2[k]), .v(inverse17), .r(product[1]));
+            g3d_delay #(.W(4), .N(1)) sh (.clk, .d(shift22[3:0]), .q(shift23));
+        end else begin : quotients         // times 2^23, without the last 16 bits
+            wire [1:0][50:0] to22;
+            g3d_delay #(.W(102), .N(5)) td (.clk, .d({to2[k], to1[k]}), .q(to22));
+            assign product = {{{2{to22[1][50]}}, to22[1], 7'b0}, {{2{to22[0][50]}}, to22[0], 7'b0}};
+            assign shift23 = shift22[3:0];
+        end
         always_ff @(posedge clk) begin
-            shift23 <= shift22[3:0];
             for (int i = 0; i < 2; i++) begin
                 part23[i] <= 52'($signed(product[i]) >>> {shift22[5:4], 4'b0});
                 g24[i] <= 36'(part23[i] >> shift23);
@@ -441,10 +467,10 @@ module g3d_setup (
     g3d_valid #(.N(T)) bv (.clk, .reset, .d(beat && !probe), .q(beat_out), .any(any_beat));
     g3d_valid #(.N(T + 1)) cv (.clk, .reset, .d(last_beat || (skip_job && f.j.marker)), .q(commit), .any(any_commit));
     g3d_delay #(.W(8), .N(T-8)) ed (.clk, .d(exp8), .q(plane_exp));
-    assign {flat_out, plane_tri} = side[9:4];
-    assign plane_pair = side[3:0] == P_SB ? P_SBF : side[3:0];
+    assign {flat_out, plane_tri} = {FULL && side[9], side[8:4]};
+    assign plane_pair = FULL && side[3:0] == P_SB ? P_SBF : side[3:0];
     assign plane_we_a = beat_out && !(flat_out && side[3:0] == P_SBF);
-    assign plane_we_b = beat_out && side[3:0] != P_SB;
+    assign plane_we_b = beat_out && !(FULL && side[3:0] == P_SB);
     assign plane_a = planes[0];
     assign plane_b = planes[1];
 

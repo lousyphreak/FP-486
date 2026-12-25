@@ -16,7 +16,11 @@
 // With the alpha test (`late` contexts), pixels that pass the depth test are
 // written when the colour unit knows whether they stay. Until then their
 // quad is locked.
+//
+// Without FULL there are neither Hi-Z nor stencil, tiles are always kept as
+// they are, and depths have 16 bits, in bits 23-8. The others are written as 0.
 module g3d_z #(
+    parameter bit FULL = 1,
     parameter int STORE_BITS = 15          // log2 of the tiles in the store
 ) (
     input  wire clk, reset,
@@ -79,8 +83,9 @@ module g3d_z #(
         planes_a[plane_tri] <= {plane_steep, plane};
         planes_b[plane_tri] <= {plane_steep, plane};
     end
-    wire zstate_t c0;
-    g3d_table #(.W($bits(zstate_t)), .DEPTH(CTX)) contexts_a (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(tile.ctx), .q(c0));
+    wire zstate_t c0_q;
+    wire zstate_t c0 = z_part(c0_q, FULL);
+    g3d_table #(.W($bits(zstate_t)), .DEPTH(CTX)) contexts_a (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(tile.ctx), .q(c0_q));
 
     // =============================================================== Hi-Z
     //   1 plane and state   2-3 products   4 sums   5 nearest depth, store   6 compared
@@ -151,7 +156,7 @@ module g3d_z #(
         steep5 <= steep4;
         // 6
         z6 <= z5;
-        behind6 <= c5.hiz && !c5.wide16 && c5.ztest && !c5.stencil && !c5.zfunc[2] && c5.zfunc[0] && !steep5 && !raised &&
+        behind6 <= FULL && c5.hiz && !c5.wide16 && c5.ztest && !c5.stencil && !c5.zfunc[2] && c5.zfunc[0] && !steep5 && !raised &&
                    near5[36:34] == 0 && near5[33:20] > store_q[13:0];      // (from 1 on it could overflow in the tile)
     end
     // Once a test lets depth grow, the store may be behind the cache until the next flush.
@@ -161,7 +166,7 @@ module g3d_z #(
         else if (hv[2] && c2_raises) raised <= 1'b1;
     always_ff @(posedge clk) c2_raises <= c1.ztest && c1.zwrite && c1.zfunc[2] && !h1.marker;
 
-    wire needs6 = (c6.ztest || c6.stencil) && !h6.marker && h6.cov != 0 && !behind6;
+    wire needs6 = (c6.ztest || (FULL && c6.stencil)) && !h6.marker && h6.cov != 0 && !behind6;
     hq_t hq_in;
     always_comb begin
         hq_in = '{t: h6, index: index6, z: z6, needs: needs6, hiz: c6.hiz, base: c6.base, late: c6.late};
@@ -176,19 +181,24 @@ module g3d_z #(
     // {state, 14 bits of the largest depth}. Port A reads for Hi-Z, port B
     // belongs to the miss unit.
     localparam logic [1:0] CLEARED = 2'd0, RAW = 2'd1, SMALL = 2'd2, MEDIUM = 2'd3;
-    (* ram_style = "block" *) logic [15:0] store [1 << STORE_BITS];
-    logic [15:0] sa1, sa2, sb1, sb2;
+    logic [15:0] sa2, sb2;
     logic sb_we;
     logic [STORE_BITS-1:0] sb_addr;
     logic [15:0] sb_data;
-    always_ff @(posedge clk) begin
-        sa1 <= store[i3[STORE_BITS-1:0]];
-        sa2 <= sa1;
-    end
-    always_ff @(posedge clk) begin
-        if (sb_we) store[sb_addr] <= sb_data;
-        sb1 <= store[sb_addr];
-        sb2 <= sb1;
+    if (FULL) begin : tile_store
+        (* ram_style = "block" *) logic [15:0] store [1 << STORE_BITS];
+        logic [15:0] sa1, sb1;
+        always_ff @(posedge clk) begin
+            sa1 <= store[i3[STORE_BITS-1:0]];
+            sa2 <= sa1;
+        end
+        always_ff @(posedge clk) begin
+            if (sb_we) store[sb_addr] <= sb_data;
+            sb1 <= store[sb_addr];
+            sb2 <= sb1;
+        end
+    end else begin : no_store
+        assign {sa2, sb2} = '0;
     end
     assign store_q = sa2;
     logic done_we;                         // an evicted tile's new state
@@ -211,7 +221,7 @@ module g3d_z #(
     logic [SW-1:0] f_slot;
     logic flush_early;                     // asked for while still in F_RESET
     logic raw_only;                        // no compression, from the expansion to the end of its flush
-    wire f_tile = fstate == F_LOAD;
+    wire f_tile = FULL && fstate == F_LOAD;
     wire drained;
     assign flushing = fstate != F_IDLE;
     assign flush_done = fstate == F_DRAIN && drained;
@@ -306,8 +316,8 @@ module g3d_z #(
             end
             F_IDLE: if (flush_start || flush_early) begin
                 flush_early <= 1'b0;
-                raw_only <= flush_expand;
-                fstate <= flush_expand && expand_x0 < expand_x1 && expand_y0 < expand_y1 ? F_LOAD : F_SLOTS;
+                raw_only <= FULL && flush_expand;
+                fstate <= FULL && flush_expand && expand_x0 < expand_x1 && expand_y0 < expand_y1 ? F_LOAD : F_SLOTS;
                 {fx, fy} <= {expand_x0, expand_y0};
                 f_row <= expand_y0 * expand_ctx.pitch;
                 f_slot <= '0;
@@ -349,8 +359,13 @@ module g3d_z #(
     } form_t;
     form_t form_in;
     assign form_in = '{wide16: ctx.wide16, float: ctx.float, bias: ctx.bias ? ctx.offset[15:0] : 16'd0};
-    wire form_t tq_form;
-    g3d_table #(.W($bits(form_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(form_in), .ra(tq.t.ctx), .q(tq_form));
+    wire form_t tq_form_q;
+    form_t tq_form;
+    always_comb begin
+        tq_form = tq_form_q;
+        if (!FULL) tq_form.wide16 = 1'b1;
+    end
+    g3d_table #(.W($bits(form_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(form_in), .ra(tq.t.ctx), .q(tq_form_q));
     logic tq_pop;
     assign tq_room = !tq_full;
     g3d_fifo #(.W($bits(tq_t)), .DEPTH(TD)) tile_queue (
@@ -406,7 +421,8 @@ module g3d_z #(
     } job_t;
     typedef enum logic [1:0] {M_IDLE, M_READ, M_STATE, M_ASK} mstate_t;
     mstate_t ms;
-    logic [1:0] m_state;
+    logic [1:0] m_read;
+    wire [1:0] m_state = FULL ? m_read : RAW;
     logic [5:0] line_room;                 // in the queue for lines from memory
     wire jq_full, jq_valid;
     wire job_t jq;
@@ -418,14 +434,14 @@ module g3d_z #(
         if (rd_ready) rd_valid <= 1'b0;
         case (ms)
             M_IDLE: begin
-                m_state <= RAW;
+                m_read <= RAW;
                 if (mq_valid && !conflict)
-                    if (!mq.fill || !mq.hiz) ms <= M_ASK;
+                    if (!FULL || !mq.fill || !mq.hiz) ms <= M_ASK;
                     else if (!sb_we) ms <= M_READ;
             end
             M_READ: ms <= M_STATE;
             M_STATE: begin
-                m_state <= sb2[15:14];
+                m_read <= sb2[15:14];
                 ms <= M_ASK;
             end
             default: if (m_ask) begin
@@ -471,8 +487,14 @@ module g3d_z #(
     for (genvar b = 0; b < 4; b++) begin : bank
         assign bank_test[b] = test_wants && test_quad[1:0] == 2'(b);
         wire [8:0] ra = bank_test[b] ? {test_slot, test_quad[2]} : {jq.slot, rb_y[b]};
-        for (genvar p = 0; p < 4; p++) begin : pixel
+        if (FULL) for (genvar p = 0; p < 4; p++) begin : pixel
             g3d_ram #(.W(32), .DEPTH(512)) ram (.clk, .we(bank_we[b][p]), .wa(bank_wa[b]), .d(bank_wd[b][32*p +: 32]), .ra, .q(bank_q[b][32*p +: 32]));
+        end else for (genvar p = 0; p < 4; p += 2) begin : pixels
+            wire [31:0] q;
+            g3d_lane_ram #(.LANES(4), .W(8), .DEPTH(512)) ram (
+                .clk, .we({{2{bank_we[b][p + 1]}}, {2{bank_we[b][p]}}}), .wa(bank_wa[b]), .d({bank_wd[b][32*p + 40 +: 16], bank_wd[b][32*p + 8 +: 16]}), .ra, .q
+            );
+            assign bank_q[b][32*p +: 64] = {8'h00, q[31:16], 8'h00, 8'h00, q[15:0], 8'h00};
         end
     end
     // The write bus of the test and the late writes
@@ -616,7 +638,8 @@ module g3d_z #(
             .clk, .we(rb2[b]), .wa({rbuf2, rby2[b]}), .d(bank_q[b]), .ra({read_buffer, read_quad[2]}), .q(buffer_q[b])
         );
     end
-    wire [127:0] buffer_quad = buffer_q[read_quad[1:0]];
+    localparam logic [127:0] KEPT = FULL ? '1 : {4{32'h00ffff00}};          // the bits that there are
+    wire [127:0] buffer_quad = buffer_q[read_quad[1:0]] & KEPT;
     wire [7:0] corners;
     wire [23:0] corner0, cornerx, cornery;
     g3d_table #(.W(32), .DEPTH(4)) corner_0 (.clk, .we(rb2[0] && !rby2[0]), .wa(rbuf2), .d(bank_q[0][31:0]), .ra(c_buffer), .q({corners, corner0}));
@@ -738,8 +761,8 @@ module g3d_z #(
     logic [7:0] o_todo;                    // quads of a tile that goes as it is
     logic [2:0] o_quad;
     wire o_decide = o_waiting != 0 && !o_busy;
-    wire o_pack = o_v.info.hiz && !raw_only && o_fits13;
-    assign done_we = o_decide && o_v.info.hiz;
+    wire o_pack = FULL && o_v.info.hiz && !raw_only && o_fits13;
+    assign done_we = FULL && o_decide && o_v.info.hiz;
     assign done_index = o_v.index;
     assign done_state = {o_pack ? (o_fits5 ? SMALL : MEDIUM) : RAW, o_max};
     always_comb begin
@@ -747,8 +770,8 @@ module g3d_z #(
         for (int i = 7; i >= 0; i--) if (o_todo[i]) o_quad = 3'(i);
     end
     wire [7:0] o_rest = o_todo & (o_todo - 8'd1);
-    assign read_buffer = o_raw ? o_buffer : c_buffer;
-    assign read_quad = o_raw ? o_quad : c0_quad;
+    assign read_buffer = !FULL || o_raw ? o_buffer : c_buffer;
+    assign read_quad = !FULL || o_raw ? o_quad : c0_quad;
     wire wr_go = wr_valid && wr_ready;
     assign wr_valid = o_busy;
     assign wr_sel = '1;
@@ -759,10 +782,10 @@ module g3d_z #(
     always_ff @(posedge clk) begin
         if (o_decide) begin
             o_busy <= 1'b1;
-            o_packed <= o_pack;
+            o_packed <= o_pack;                                                    // (0 without FULL)
             o_small <= o_fits5;
             o_line <= '0;
-            o_todo <= o_v.info.raw ? o_v.dirty : 8'hff;
+            o_todo <= !FULL || o_v.info.raw ? o_v.dirty : 8'hff;
         end else if (wr_go) begin
             o_line <= o_line + 1'b1;
             o_todo <= o_rest;
@@ -771,7 +794,7 @@ module g3d_z #(
                 o_buffer <= o_buffer + 1'b1;
             end
         end
-        o_waiting <= o_waiting + 3'(cv[5] && c_last[5]) - 3'(o_decide);
+        o_waiting <= o_waiting + 3'(FULL ? cv[5] && c_last[5] : copied_q) - 3'(o_decide);
         if (reset) {o_busy, o_buffer, o_waiting} <= '0;
     end
     g3d_fifo #(.W(SW), .DEPTH(OUT)) written (
@@ -800,7 +823,8 @@ module g3d_z #(
     // others stay in the queue while they are used.
     logic x_valid;                         // the tile that is being unpacked
     logic [SW-1:0] x_slot;
-    logic [1:0] x_state;
+    logic [1:0] x_state_q;
+    wire [1:0] x_state = FULL ? x_state_q : RAW;
     logic [2:0] x_quad;
     logic [1:0] x_got;                     // lines it has
     logic [81:0] x_plane;
@@ -821,7 +845,7 @@ module g3d_z #(
     wire x_drop = x_step && x_uses && (x_state == RAW || x_quad[1:0] == 2'd3);
     assign fq_pop = fq_valid && (!x_valid || x_end);
     wire x_load = line_valid && x_valid && x_state[1] && !x_got[1];                       // a line for this tile
-    wire x_first = line_valid && fq_pop && fq.state[1] && !(x_valid && x_uses);           // and for the next one
+    wire x_first = line_valid && fq_pop && FULL && fq.state[1] && !(x_valid && x_uses);           // and for the next one
     assign line_pop = x_drop || x_load || x_first;
     always_ff @(posedge clk) begin
         if (x_first || (x_load && !x_got[0])) {x_low[1:0], x_plane} <= line[121:0];
@@ -831,14 +855,14 @@ module g3d_z #(
         if (x_end) x_valid <= 1'b0;
         if (fq_pop) begin
             x_valid <= 1'b1;
-            {x_slot, x_state} <= {fq.slot, fq.state};
+            {x_slot, x_state_q} <= {fq.slot, fq.state};
             x_got <= {1'b0, x_first};
         end
         if (reset) {x_valid, x_quad} <= '0;
     end
     assign info_we = fq_pop;
     assign info_slot = fq.slot;
-    assign info_new = '{raw: fq.state == RAW, hiz: fq.hiz, base: fq.base};
+    assign info_new = '{raw: !FULL || fq.state == RAW, hiz: fq.hiz, base: fq.base};
     // 1 the plane at the quad   2 at the pixels   3 and the difference: to the
     // banks. Others go there at once.
     wire signed [24:0] xgx = x_plane[48:24], xgy = x_plane[73:49];
@@ -920,8 +944,8 @@ module g3d_z #(
     wire q_last = q_rest == 0;
     wire q_next = !q_valid || (d_go && q_last);
     wire tile_there = tq_valid && (!tq.miss || fills != 0);
-    wire dummy_pop = tile_there && tq.dummy;
-    assign tq_pop = tile_there && (tq.dummy || q_next);
+    wire dummy_pop = FULL && tile_there && tq.dummy;
+    assign tq_pop = tile_there && (dummy_pop || q_next);
     localparam int G = 6;
     wire gv, g_any;
     side_t g0;
@@ -966,25 +990,26 @@ module g3d_z #(
             {neg3, over3} <= {z2[35], z2[35:34] == 2'b01};
             zero3 <= z2[33:18] == 0;
             zeros3 <= zeros;
-            out3 <= z2[35:34] == 2'b01 && z2[33:16] != 0 && !form2.wide16;
+            out3 <= z2[35:34] == 2'b01 && z2[33:16] != 0 && FULL && !form2.wide16;
             z4 <= neg3 ? '0 : over3 ? '1 : z3[33:10];
             a4 <= neg3 ? '0 : over3 ? {16{!form3.float}} : !form3.float ? z3[33:18] : zero3 ? 16'hf000 : {zeros3, ~shifted[30:19]};
             below4 <= form3.float && !neg3 && !over3;
             z5 <= z4;
             s5 <= 18'(a4) + 18'(form4.bias) + 18'({1'b0, below4 && a4 != 16'hffff});
-            d6_z[i] <= !form5.wide16 ? z5 : {s5[17] ? 16'h0000 : s5[16] ? 16'hffff : s5[15:0], 8'h00};
+            d6_z[i] <= FULL && !form5.wide16 ? z5 : {s5[17] ? 16'h0000 : s5[16] ? 16'hffff : s5[15:0], 8'h00};
         end
     end
     wire iq_valid, issue;
     wire side_t iq;
-    wire [3:0][23:0] iq_z;
+    wire [3:0][23:0] iq_zq;
+    wire [3:0][23:0] iq_z = iq_zq & {4{KEPT[23:0]}};
     side_t iq_in;
     always_comb begin
         iq_in = g6;
         iq_in.cov = g6.cov & ~d6_out;
     end
     g3d_fifo #(.W($bits(side_t) + 96), .DEPTH(16)) depths (
-        .clk, .reset, .push(gv), .din({iq_in, d6_z}), .pop(issue), .dout({iq, iq_z}), .valid(iq_valid), .full(), .count()
+        .clk, .reset, .push(gv), .din({iq_in, d6_z}), .pop(issue), .dout({iq, iq_zq}), .valid(iq_valid), .full(), .count()
     );
     wire [4:0] iq_next = iq_left - 5'(d_go) + 5'(issue);
     always_ff @(posedge clk) begin
@@ -995,7 +1020,7 @@ module g3d_z #(
             iq_room <= 1'b0;
         end
         if (q_next) begin
-            q_valid <= tq_pop && !tq.dummy;
+            q_valid <= tq_pop && !dummy_pop;
             q0 <= tq;
             {q_dx, q_dy} <= planes_b[tq.t.tri_id][71:0];
             q_form <= tq_form;
@@ -1019,8 +1044,13 @@ module g3d_z #(
     rule_t rule_in;
     assign rule_in = '{ztest: ctx.ztest, zwrite: ctx.zwrite, zfunc: ctx.zfunc, stencil: ctx.stencil, sfunc: ctx.sfunc, sfail: ctx.sfail, zfail: ctx.zfail,
                        zpass: ctx.zpass, sref: ctx.sref, smask: ctx.smask, swmask: ctx.swmask, late: ctx.late, konst: ctx.konst, value: ctx.offset[31:16]};
-    wire rule_t iq_rule;
-    g3d_table #(.W($bits(rule_t)), .DEPTH(CTX)) contexts_c (.clk, .we(ctx_we), .wa(ctx_id), .d(rule_in), .ra(iq.ctx), .q(iq_rule));
+    wire rule_t iq_rule_q;
+    rule_t iq_rule;
+    always_comb begin
+        iq_rule = iq_rule_q;
+        if (!FULL) {iq_rule.stencil, iq_rule.sfunc, iq_rule.sfail, iq_rule.zfail, iq_rule.zpass, iq_rule.sref, iq_rule.smask, iq_rule.swmask} = '0;
+    end
+    g3d_table #(.W($bits(rule_t)), .DEPTH(CTX)) contexts_c (.clk, .we(ctx_we), .wa(ctx_id), .d(rule_in), .ra(iq.ctx), .q(iq_rule_q));
     localparam int R = 5;
     typedef struct packed {
         side_t s;
@@ -1129,7 +1159,7 @@ module g3d_z #(
         w_slot = test_writes ? r5.s.slot : late_q[142:135];
         w_quad = test_writes ? r5.s.n : late_q[134:132];
         w_mask = test_writes ? (r5.c.late ? r5_write & ~r5_pass : r5_write) : late_q[131:128] & ack_mask;
-        w_data = test_writes ? r5_new : late_q[127:0];
+        w_data = (test_writes ? r5_new : late_q[127:0]) & KEPT;
         w_valid = test_writes || (late_go && w_mask != 0);
     end
     always_ff @(posedge clk) begin

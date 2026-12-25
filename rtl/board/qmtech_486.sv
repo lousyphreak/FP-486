@@ -527,11 +527,22 @@ module qmtech_486 #(
     wire [31:16] g3d_bar0;
     wire [31:25] g3d_bar1;
     // The Voodoo (rtl/video/voodoo) draws with the G3D core, behind the same
-    // bus port. The ViRGE's display shows its picture.
+    // bus port. The ViRGE's display shows its picture. G3D_CORE: there is the
+    // core, G3D: all of it, with an interface of its own.
 `ifdef VOODOO
     localparam bit HAS_VOODOO = VIRGE;
 `else
     localparam bit HAS_VOODOO = 1'b0;
+`endif
+`ifdef G3D
+    localparam bit HAS_G3D = VIRGE;
+`else
+    localparam bit HAS_G3D = 1'b0;
+`endif
+`ifdef VOODOO_TWO_TMUS
+    localparam bit TWO_TMUS = 1'b1;
+`else
+    localparam bit TWO_TMUS = 1'b0;
 `endif
     wire voodoo_enable;
     wire [31:24] voodoo_bar;
@@ -550,7 +561,7 @@ module qmtech_486 #(
         wire [27:4] card_ddr_addr;
         wire [15:0] card_ddr_sel;
         wire [127:0] card_ddr_wdata;
-`ifdef G3D
+`ifdef G3D_CORE
         wire accel_claimed, accel_stall, accel_ack;
         wire [31:0] accel_rdata;
         // The bus has one access under way at most, but a posted write of the
@@ -567,7 +578,7 @@ module qmtech_486 #(
         g3d_counters_jtag counters (
             .clk(wb_clk), .ask(counters_ask), .busy(counters_busy), .index(counters_index), .value(counters_value)
         );
-        g3d_device #(.VOODOO(HAS_VOODOO)) accel (
+        g3d_device #(.FULL(HAS_G3D), .VOODOO(HAS_VOODOO), .VOODOO_TWO_TMUS(TWO_TMUS)) accel (
             .clk(wb_clk), .reset(cpu_reset), .enable(g3d_enable), .bar0(g3d_bar0), .bar1(g3d_bar1),
             .voodoo_enable, .voodoo_bar, .voodoo_init, .voodoo_display, .voodoo_display_base, .voodoo_display_width,
             .voodoo_display_height, .voodoo_gamma_we, .voodoo_gamma_addr, .voodoo_gamma_data, .voodoo_vblank,
@@ -675,11 +686,6 @@ module qmtech_486 #(
     );
     // The PCI configuration space (i440FX + PIIX3) and the PIIX3 IDE
     // function's bus master at BMIBA.
-`ifdef G3D
-    localparam bit HAS_G3D = VIRGE;
-`else
-    localparam bit HAS_G3D = 1'b0;
-`endif
     pci_config #(.VIDEO(VIRGE), .G3D(HAS_G3D), .VOODOO(HAS_VOODOO)) chipset (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pci_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[2]),
         .sel(io_sel), .wdata(io_wdata), .ack(pci_ack), .rdata(pci_rdata),

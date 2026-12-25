@@ -3,7 +3,7 @@
 # make perf       measurements with the DDR3 controller
 # make pictures   the scenes drawn by the model
 B ?= /tmp/g3d-sim
-RTL := $(addprefix ../,g3d_pkg.sv g3d_util.sv g3d_fp.sv g3d_cp.sv g3d_vfetch.sv g3d_vs.sv g3d_grad.sv g3d_prim.sv g3d_setup.sv g3d_raster.sv g3d_z.sv \
+RTL := $(addprefix ../,g3d_pkg.sv g3d_util.sv g3d_fp.sv g3d_cp.sv g3d_commands.sv g3d_vfetch.sv g3d_vs.sv g3d_grad.sv g3d_prim.sv g3d_setup.sv g3d_raster.sv g3d_z.sv \
        g3d_color.sv g3d_interp.sv g3d_tmu.sv g3d_combine.sv g3d_clear.sv g3d_mem.sv g3d.sv)
 TABLES := ../g3d_sfu.mem ../g3d_rcp.mem ../g3d_trc.mem
 TRACEFLAG ?=

@@ -56,7 +56,7 @@ module g3d_perf #(
                        "z miss queue empty", "z asks", "z waits lines", "z waits leaving", "z jobs empty", "z victim waits", "z victim late", "z victim buffers",
                        "z fill waits lines", "z fill empty", "z filler full", "z compress", "z pack waits", "z tile queue full", "z miss queue full", "z conflict",
                        "t part waits", "t parts full", "t miss room", "t order empty", "t line room", "t read waits", "t block in use", "t unpack", "t parts", "t samples empty"};
-    `define T core.texture[0].tmu
+    `define T core.texture[0].unit.tmu
     wire [E-1:0] e = {
         !`T.sample_valid, `T.a10_go, `T.d_valid, `T.fill_valid && `T.lines_there >= 7'(`T.fill.lines) && !`T.f_through, `T.rd_valid && !`T.rd_ready, `T.order_valid && `T.line_room < 7'(`T.m_lines), !`T.order_valid,
         `T.a10_valid && !(&(`T.hit | ~`T.on10 | `T.miss_room)), `T.parts_full, `T.parts_valid && !`T.part_go,
@@ -74,7 +74,7 @@ module g3d_perf #(
         core.interpolate.quad_valid && !(&core.tex_room), core.cquad_valid && !core.cquad_ready, core.colour.c2_valid && !core.colour.c2_go,
         core.quad_valid && !core.quad_ready, core.depth.issue, core.depth.tq_valid && !core.depth.tile_there, core.tile_valid && !core.tile_ready, !core.tile_valid,
         core.raster_valid && !core.raster_ready, !core.raster_valid, core.job_valid && !core.job_ready,
-        core.primitives.q_tri && !core.primitives.t0_ready && core.primitives.state == 0, !core.primitives.q_valid, core.engine.v[1], !cmd_valid
+        core.primitives.q_tri && !core.primitives.t0_ready && core.primitives.state == 0, !core.primitives.q_valid, core.vertices.engine.v[1], !cmd_valid
     };
     always_ff @(posedge clk) begin
         if (!count) begin

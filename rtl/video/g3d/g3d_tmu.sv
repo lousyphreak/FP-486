@@ -17,7 +17,11 @@
 // place of the texels: sim/g3d_voodoo_tex.h describes it. Their levels are not
 // blended; the level's fraction, or a factor for detail textures, goes along
 // with the texels instead.
+//
+// Without FULL there are only these, with the formats of the Voodoo: no
+// cubes, no compressed textures or 32 bits a texel, no trilinear filter.
 module g3d_tmu #(
+    parameter bit FULL = 1,
     parameter int UNIT = 0,
     parameter int SETB = 4                 // log2 of a bank's sets of two blocks
 ) (
@@ -56,10 +60,11 @@ module g3d_tmu #(
     typedef logic signed [31:0] coord_t;   // texels, 24.8
     // What the addresses need of one: textures have up to 2048 texels. Beyond
     // that it repeats, or is limited where the texture ends at its edge.
-    localparam int UW = 21;
+    localparam int UW = FULL ? 21 : 18;    // (a Voodoo's: 256)
 
-    wire tstate_t s0;
-    g3d_table #(.W($bits(tstate_t)), .DEPTH(CTX)) contexts_a (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(in_ctx), .q(s0));
+    wire tstate_t s0_q;
+    wire tstate_t s0 = t_part(s0_q, FULL);
+    g3d_table #(.W($bits(tstate_t)), .DEPTH(CTX)) contexts_a (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(in_ctx), .q(s0_q));
 
     // ======================================================== coordinates
     //   1 inputs      2 compared      3 divisor chosen   4 its top bit    5 normalized
@@ -81,12 +86,13 @@ module g3d_tmu #(
         de1 <= $signed({2'b0, in_exp}) - $signed({2'b0, in_exp_w});
         deq1 <= $signed({2'b0, in_exp}) - $signed({2'b0, in_exp_q});
     end
-    wire tstate_t s2, s5, s15, s21;
+    wire tstate_t s2_q, s5_q, s15_q, s21_q;
+    wire tstate_t s2 = t_part(s2_q, FULL), s5 = t_part(s5_q, FULL), s15 = t_part(s15_q, FULL), s21 = t_part(s21_q, FULL);
     tstate_t s22, s23, s24, s25;
-    g3d_delay #(.W($bits(tstate_t)), .N(1)) sd2 (.clk, .d(s1), .q(s2));
-    g3d_delay #(.W($bits(tstate_t)), .N(3)) sd5 (.clk, .d(s2), .q(s5));
-    g3d_delay #(.W($bits(tstate_t)), .N(10)) sd15 (.clk, .d(s5), .q(s15));
-    g3d_delay #(.W($bits(tstate_t)), .N(6)) sd21 (.clk, .d(s15), .q(s21));
+    g3d_delay #(.W($bits(tstate_t)), .N(1)) sd2 (.clk, .d(s1), .q(s2_q));
+    g3d_delay #(.W($bits(tstate_t)), .N(3)) sd5 (.clk, .d(s2), .q(s5_q));
+    g3d_delay #(.W($bits(tstate_t)), .N(10)) sd15 (.clk, .d(s5), .q(s15_q));
+    g3d_delay #(.W($bits(tstate_t)), .N(6)) sd21 (.clk, .d(s15), .q(s21_q));
     always_ff @(posedge clk) {s22, s23, s24, s25} <= {s21, s22, s23, s24};
     wire [CTXW-1:0] ctx_end;
     g3d_delay #(.W(CTXW), .N(CP)) xd (.clk, .d(in_ctx), .q(ctx_end));
@@ -113,7 +119,7 @@ module g3d_tmu #(
         logic signed [25:0] sc3, tc3;
         logic [24:0] den3, den4, m5;
         logic [4:0] top3, top4;
-        wire signed [25:0] q_or_w = s1.proj || s1.own_q ? $signed(a1[i][3]) : $signed(w1[i]);
+        wire signed [25:0] q_or_w = !FULL || s1.proj || s1.own_q ? $signed(a1[i][3]) : $signed(w1[i]);
         function automatic logic [24:0] magnitude(input logic signed [25:0] x);
             return x[24:0] ^ {25{x[25]}};
         endfunction
@@ -129,7 +135,7 @@ module g3d_tmu #(
             {s_2, t_2, r_2} <= {a1[i][0], a1[i][1], a1[i][2]};
             negative2 <= q_or_w[25];
             w_2 <= q_or_w[25] ? '0 : q_or_w[24:0];         // 0 is like 1 to what follows
-            de2 <= s1.own_q ? deq1 : s1.cube || s1.proj ? '0 : de1;
+            de2 <= !FULL || s1.own_q ? deq1 : s1.cube || s1.proj ? '0 : de1;
             // 3
             de3 <= de2;
             case ({on_s || on_t, on_s || on_r})
@@ -252,18 +258,18 @@ module g3d_tmu #(
         high22 <= s21.voodoo ? limit(s21.lodmax) : {s21.maxlevel, 8'b0};
         // 23
         lod23 <= below22 ? low22 : above22 ? high22 : lod22[11:0];
-        linear23 <= (s22.voodoo ? below22 : lod22 <= 0) ? s22.maglin : s22.minlin;
+        linear23 <= (!FULL || s22.voodoo ? below22 : lod22 <= 0) ? s22.maglin : s22.minlin;
         // 24
         linear24 <= linear23;
-        level24 <= s23.voodoo ? lod23[11:8] + 4'(missing23) : s23.mip == 2'd0 ? '0 : s23.mip == 2'd1 ? nearest23 : lod23[11:8];
-        two24 <= !s23.voodoo && s23.mip == 2'd2 && lod23[7:0] != 0;
+        level24 <= !FULL || s23.voodoo ? lod23[11:8] + 4'(missing23) : s23.mip == 2'd0 ? '0 : s23.mip == 2'd1 ? nearest23 : lod23[11:8];
+        two24 <= FULL && !s23.voodoo && s23.mip == 2'd2 && lod23[7:0] != 0;
         turn24 <= s23.flip && lod23[8];
-        frac24 <= s23.voodoo || s23.mip == 2'd2 ? lod23[7:0] : '0;
+        frac24 <= !FULL || s23.voodoo || s23.mip == 2'd2 ? lod23[7:0] : '0;
         near24 <= $signed({s23.tdetail[13], s23.tdetail[13:8], 8'b0}) - $signed({3'b0, lod23});
         // 25, 26
         near25 <= near24 < 0 ? '0 : 13'((20'(near24[12:0]) << s24.tdetail[16:14]) >> 8);
         {frac25, turn25} <= {frac24, turn24};
-        frac26 <= (!s25.voodoo || !s25.detail ? frac25 : near25 > 13'(s25.tdetail[7:0]) ? s25.tdetail[7:0] : near25[7:0]) ^ {8{s25.voodoo && turn25}};
+        frac26 <= ((FULL && !s25.voodoo) || !s25.detail ? frac25 : near25 > 13'(s25.tdetail[7:0]) ? s25.tdetail[7:0] : near25[7:0]) ^ {8{(!FULL || s25.voodoo) && turn25}};
         {side26, side25} <= {side25, level24, linear24, two24};
     end
 
@@ -281,7 +287,12 @@ module g3d_tmu #(
     } sample_t;
     localparam int QD = 64;
     sample_t sample_in;
-    wire sample_t sample;
+    wire sample_t sample_q;
+    sample_t sample;
+    always_comb begin
+        sample = sample_q;
+        if (!FULL) {sample.face, sample.two} = '0;
+    end
     wire sample_valid;
     logic sample_pop;
     logic [6:0] promised;
@@ -289,7 +300,7 @@ module g3d_tmu #(
     g3d_delay #(.W(8 * UW + 12), .N(CP - 16)) uvd (.clk, .d({u16, v16, face16}), .q({sample_in.u, sample_in.v, sample_in.face}));
     assign {sample_in.ctx, sample_in.cov, sample_in.level, sample_in.linear, sample_in.two, sample_in.frac} = {ctx_end, cov_end, side26, frac26};
     g3d_fifo #(.W($bits(sample_t)), .DEPTH(QD)) samples (
-        .clk, .reset, .push(cv[CP]), .din(sample_in), .pop(sample_pop), .dout(sample), .valid(sample_valid), .full(), .count()
+        .clk, .reset, .push(cv[CP]), .din(sample_in), .pop(sample_pop), .dout(sample_q), .valid(sample_valid), .full(), .count()
     );
     always_ff @(posedge clk)
         if (reset) promised <= '0;
@@ -349,6 +360,7 @@ module g3d_tmu #(
         logic [10:0] mask;
         logic [UW-8:0] top;
         mask = 11'((12'd1 << lg) - 12'd1);
+        if (!FULL) mask[10:8] = '0;
         top = c >>> lg;                    // what lies above the size
         if (how == 2'd1) return c < 0 ? 11'd0 : top != 0 ? mask : c[10:0];
         return (c[10:0] ^ {11{how == 2'd2 && top[0]}}) & mask;
@@ -363,8 +375,9 @@ module g3d_tmu #(
     logic [3:0][1:0][8:0] bx5, by5, bx6, by6;
     logic [3:0][3:0] use6;
     logic [3:0][3:0][3:0] same6;           // pixels i and j want the same block of a bank
-    wire tstate_t sample_ctx;
-    g3d_table #(.W($bits(tstate_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(sample.ctx), .q(sample_ctx));
+    wire tstate_t sample_ctx_q;
+    wire tstate_t sample_ctx = t_part(sample_ctx_q, FULL);
+    g3d_table #(.W($bits(tstate_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(sample.ctx), .q(sample_ctx_q));
     wire [4:0] level0 = 5'(sample.level) + 5'(second);
     always_ff @(posedge clk) if (adv) begin
         // 1
@@ -396,8 +409,8 @@ module g3d_tmu #(
         end
         {b3, t3, lw3, lh3} <= {b2, t2, lw2, lh2};
         start3 <= start_of2;
-        vl3.on <= t2.voodoo;
-        vl3.narrow <= t2.voodoo && lw2 < 4'd2;
+        vl3.on <= !FULL || t2.voodoo;
+        vl3.narrow <= (!FULL || t2.voodoo) && lw2 < 4'd2;
         vl3.size <= two_bytes(t2) ? 2'(lh2 >= 4'd2) + 2'(lw2 >= 4'd2) : 2'(lh2 >= 4'd2 && lw2 >= 4'd2);
         {vl3.half, vl3.first} <= '0;
         // 4
@@ -413,7 +426,7 @@ module g3d_tmu #(
         end
         {b4, t4} <= {b3, t3};
         vl4 <= vl3;
-        vl4.half <= vl3.on && !two_bytes(t3) && start3[2];
+        vl4.half <= (!FULL || vl3.on) && !two_bytes(t3) && start3[2];
         vl4.first <= 15'(start3 >> (two_bytes(t3) ? 3'd2 + 3'(vl3.size) : 3'd3 + 3'(vl3.size)));
         // 5
         for (int i = 0; i < 4; i++) begin
@@ -440,7 +453,7 @@ module g3d_tmu #(
         {col6, row6, bx6, by6, b6} <= {col5, row5, bx5, by5, b5};
         for (int i = 0; i < 4; i++) {fu6[i], fv6[i]} <= {odd_part(fu5[i], sx5[i]), odd_part(fv5[i], sy5[i])};
         vl6 <= vl5;
-        b6.first <= vl5.on ? 25'(vl5.first) : 25'd1 << (5'(b5.ba) + 5'(b5.bb));
+        b6.first <= !FULL || vl5.on ? 25'(vl5.first) : 25'd1 << (5'(b5.ba) + 5'(b5.bb));
     end
     always_ff @(posedge clk)
         if (reset) {av, second} <= '0;
@@ -488,8 +501,9 @@ module g3d_tmu #(
     logic [3:0][2:0] f8;
     side_t b8;
     tstate_t t8, t9;
-    wire tstate_t t7;
-    g3d_table #(.W($bits(tstate_t)), .DEPTH(CTX)) contexts_c (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(b6.ctx), .q(t7));
+    wire tstate_t t7_q;
+    wire tstate_t t7 = t_part(t7_q, FULL);
+    g3d_table #(.W($bits(tstate_t)), .DEPTH(CTX)) contexts_c (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(b6.ctx), .q(t7_q));
     logic [3:0][24:0] block9;
     logic [3:0][SETB-1:0] set8, set9, set10;
     localparam int TW = 32;
@@ -540,13 +554,13 @@ module g3d_tmu #(
             for (int b = 0; b < 4; b++)
                 block9[b] <= (25'(y8[b]) << b8.ba) | 25'(x8[b]) | b8.first | (25'(f8[b]) << (b8.top + 5'd1));
             fmt9 <= fmt_of(t8);
-            size9 <= vl8.on ? vl8.size : {t8.fmt4, t8.fmt} == 5'd0 ? 2'd3 : {t8.fmt4, t8.fmt} == 5'd8 ? 2'd0 : two_bytes(t8) ? 2'd2 : 2'd1;
+            size9 <= !FULL || vl8.on ? vl8.size : {t8.fmt4, t8.fmt} == 5'd0 ? 2'd3 : {t8.fmt4, t8.fmt} == 5'd8 ? 2'd0 : two_bytes(t8) ? 2'd2 : 2'd1;
             {narrow9, half9} <= {vl8.narrow, vl8.half};
             // 10: its address
             a10_valid <= a9_valid;
             {part10, on10, set10} <= {part9, on9, set9};
             for (int b = 0; b < 4; b++)
-                tag10[b] <= {fmt9, narrow9, half9, t9.voodoo ? t9.base[27:22] : at10[b][24:19], at10[b][18:0]};
+                tag10[b] <= {fmt9, narrow9, half9, !FULL || t9.voodoo ? t9.base[27:22] : at10[b][24:19], at10[b][18:0]};
         end
         if (reset) {a8_valid, a9_valid, a10_valid} <= '0;
     end
@@ -566,9 +580,9 @@ module g3d_tmu #(
     // Lines of a block. It may start in the middle of one, except with 32 bits a texel.
     function automatic logic [2:0] block_lines(input tag_t x);
         casez (x.fmt)
-            5'd0: return 3'd4;
+            5'd0: return FULL ? 3'd4 : 'x;
             5'd1, 5'd2, 5'd3, 5'd6, 5'd19, 5'b111??: return (x.narrow ? 3'd1 : 3'd2) + 3'(x.at[3]);
-            5'd8: return 3'd1;
+            5'd8: return FULL ? 3'd1 : 'x;
             default: return x.narrow ? 3'd1 : 3'd1 + 3'(x.at[3]);
         endcase
     endfunction
@@ -623,7 +637,12 @@ module g3d_tmu #(
         logic [3:0][SETB:0] block;         // {set, way}
     } wait_t;
     wire parts_valid, parts_full;
-    wire wait_t head;
+    wire wait_t head_q;
+    wait_t head;
+    always_comb begin
+        head = head_q;
+        if (!FULL) {head.p.two, head.p.second} = '0;
+    end
     logic part_go;
     wire [$clog2(PARTS):0] parts_count;
     logic parts_full_q;
@@ -637,7 +656,7 @@ module g3d_tmu #(
         for (int b = 0; b < 4; b++) wait_in.block[b] = {set10[b], way[b]};
     end
     g3d_bfifo #(.W($bits(wait_t)), .DEPTH(PARTS)) parts (
-        .clk, .reset, .push(a10_go), .din(wait_in), .pop(part_go), .dout(head), .valid(parts_valid), .count(parts_count)
+        .clk, .reset, .push(a10_go), .din(wait_in), .pop(part_go), .dout(head_q), .valid(parts_valid), .count(parts_count)
     );
 
     // =============================================================== misses
@@ -699,7 +718,7 @@ module g3d_tmu #(
     wire fill_t fill;
     wire fill_pop;
     g3d_fifo #(.W($bits(fill_t)), .DEPTH(32)) fills (
-        .clk, .reset, .push(ask), .din(fill_t'{bank: pick, fmt: m.tag.fmt, narrow: m.tag.narrow, half: m.tag.half, upper: m.tag.at[3] && m.tag.fmt != 0, lines: m.lines, set: m.set, way: m.way, unused: m.unused, after: m.after}),
+        .clk, .reset, .push(ask), .din(fill_t'{bank: pick, fmt: m.tag.fmt, narrow: m.tag.narrow, half: m.tag.half, upper: m.tag.at[3] && (!FULL || m.tag.fmt != 0), lines: m.lines, set: m.set, way: m.way, unused: m.unused, after: m.after}),
         .pop(fill_pop), .dout(fill), .valid(fill_valid), .full(fills_full), .count()
     );
     // The lines, the lower and upper halves in memories of their own. A block
@@ -715,7 +734,7 @@ module g3d_tmu #(
     wire f_go = f_step != 0 || (fill_valid && lines_there >= 7'(fill.lines) && f_through);
     assign fill_pop = f_go && f_step == 2'd3;
     assign lines_popped = fill_pop ? fill.lines : 3'd0;
-    wire f_wide = fill.fmt == 0, f_rows = two_byte_format(fill.fmt) && !fill.narrow;           // two halves for all, or for every two rows
+    wire f_wide = FULL && fill.fmt == 0, f_rows = two_byte_format(fill.fmt) && !fill.narrow;           // two halves for all, or for every two rows
     wire [5:0] lower_at = line_out + (f_wide ? 6'({f_step[1], f_step[0]}) : 6'(f_rows && f_step[1]) + 6'(fill.upper));
     wire [5:0] upper_at = line_out + (f_wide ? 6'({f_step[1], !f_step[0]}) : 6'(f_rows && f_step[1]));
     wire [63:0] lower, upper;
@@ -778,10 +797,10 @@ module g3d_tmu #(
             automatic logic [3:0] n;
             automatic logic half;
             n = d.narrow ? {1'b0, d_step[1] || d.half, k[1], k[0]} : {d_step[1], k[1], d_step[0], k[0]};
-            half = d.fmt == 0 ? d_step[0] ^ k[1] : n[2];
+            half = FULL && d.fmt == 0 ? d_step[0] ^ k[1] : n[2];
             raw1[k][31:16] <= code[64*(d_step[0] ^ k[1]) + 32*k[0] + 16 +: 16];
-            raw1[k][15:0] <= code[64*half + 16*(d.fmt == 0 ? {k[0], 1'b0} : n[1:0]) +: 16];
-            if (d.fmt != 0 && !two_byte_format(d.fmt)) raw1[k][7:0] <= d.fmt == 5'd9 ? {4'b0, code[4*n +: 4]} : code[8*n +: 8];
+            raw1[k][15:0] <= code[64*half + 16*(FULL && d.fmt == 0 ? {k[0], 1'b0} : n[1:0]) +: 16];
+            if ((!FULL || d.fmt != 0) && !two_byte_format(d.fmt)) raw1[k][7:0] <= FULL && d.fmt == 5'd9 ? {4'b0, code[4*n +: 4]} : code[8*n +: 8];
             ci1[k] <= color_half[32 + 2*n +: 2];
             ai1[k] <= code[16 + 3*n +: 3];
         end
@@ -824,7 +843,7 @@ module g3d_tmu #(
         end
         // 4
         {d4, st4} <= {d3, st3};
-        {wide2, wide3, wide4} <= {d1.fmt == 0, wide2, wide3};
+        {wide2, wide3, wide4} <= {FULL && d1.fmt == 0, wide2, wide3};
         for (int k = 0; k < 4; k++) begin
             automatic logic [31:0] r;
             automatic logic [23:0] mix;
@@ -836,12 +855,12 @@ module g3d_tmu #(
                 5'd2: texel4[k] <= {{8{r[15]}}, r[14:10], r[14:12], r[9:5], r[9:7], r[4:0], r[4:2]};
                 5'd3: texel4[k] <= {{2{r[15:12]}}, {2{r[11:8]}}, {2{r[7:4]}}, {2{r[3:0]}}};
                 5'd4: texel4[k] <= {8'hff, {3{r[7:0]}}};
-                5'd5: texel4[k] <= {r[7:0], 24'hffffff};
+                5'd5: texel4[k] <= FULL ? {r[7:0], 24'hffffff} : 'x;
                 5'd6: texel4[k] <= {r[15:8], {3{r[7:0]}}};
                 5'b11???: texel4[k] <= {d3.fmt[2] ? r[15:8] : pal3[k][31:24], pal3[k][23:0]};
-                5'd8: texel4[k] <= clear3 && ci3[k] == 2'd3 ? 32'd0 : {8'hff, mix};
-                5'd9: texel4[k] <= {{2{r[3:0]}}, mix};
-                5'd10: texel4[k] <= {alpha3[k], mix};
+                5'd8: texel4[k] <= !FULL ? 'x : clear3 && ci3[k] == 2'd3 ? 32'd0 : {8'hff, mix};
+                5'd9: texel4[k] <= FULL ? {{2{r[3:0]}}, mix} : 'x;
+                5'd10: texel4[k] <= FULL ? {alpha3[k], mix} : 'x;
                 default: texel4[k] <= {4{r[7:0]}};
             endcase
         end
@@ -928,7 +947,8 @@ module g3d_tmu #(
             g3d_lerp8 l1 (.clk, .a(tx4[i][2][8*c +: 8]), .b(tx4[i][3][8*c +: 8]), .f(fu4f[i]), .q(down6));
             g3d_lerp8 l2 (.clk, .a(up6), .b(down6), .f(fv6f[i]), .q(level8));
             always_ff @(posedge clk) if (v8 && !second8) first <= level8;
-            g3d_lerp8 l3 (.clk, .a(first), .b(level8), .f(part8f), .q(out10[i][8*c +: 8]));
+            if (FULL) g3d_lerp8 l3 (.clk, .a(first), .b(level8), .f(part8f), .q(out10[i][8*c +: 8]));
+            else g3d_delay #(.W(8), .N(2)) l3 (.clk, .d(level8), .q(out10[i][8*c +: 8]));
         end
     end
     g3d_fifo #(.W(136), .DEPTH(32)) results_queue (

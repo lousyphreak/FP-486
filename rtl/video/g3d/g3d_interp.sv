@@ -6,7 +6,13 @@
 //
 // Colours take two clocks less. They start 8 clocks after the coordinates:
 // so long takes the fog's alpha that comes from the table and the pixel's 1/w.
-module g3d_interp (
+//
+// Without FULL there is no r, the secondary colour is grey, and fog always
+// comes from the table.
+module g3d_interp #(
+    parameter bit FULL = 1,
+    parameter int UNITS = 2
+) (
     input  wire clk, reset,
     input  wire plane_we_a, plane_we_b,
     input  wire [g3d_pkg::TRIW-1:0] plane_tri,
@@ -45,6 +51,12 @@ module g3d_interp (
 
     // Every plane has a RAM of its own, 9 for textures and 8 for colours.
     // Wide ones: s0 t0 r0 q0 s1 t1 r1 q1 w
+    function automatic logic wide_there(input int i);
+        return i == 8 || (i / 4 < UNITS && (FULL || i % 4 != 2));
+    endfunction
+    function automatic logic color_there(input int i);
+        return FULL || i < 4 || i == 6;
+    endfunction
     plane_t wide_q [9];
     cplane_t color_q [8];
     logic [7:0] exp_q [5];                 // of s0 t0, s1 t1, w, q0, q1
@@ -58,7 +70,7 @@ module g3d_interp (
     wire go = quad_valid && out_room && &(tex_room | ~on);
     assign quad_ready = go;
     assign tex_accept = {2{go && pixels}} & on;
-    for (genvar i = 0; i < 9; i++) begin : wide
+    for (genvar i = 0; i < 9; i++) if (wide_there(i)) begin : wide
         (* ram_style = "distributed" *) logic [107:0] ram [TRIS];
         wire second = i == 8 || i % 2 == 1;
         localparam logic [3:0] PAIR = i == 8 ? P_ZW : i < 2 ? P_ST0 : i < 4 ? P_RQ0 : i < 6 ? P_ST1 : P_RQ1;
@@ -67,7 +79,7 @@ module g3d_interp (
             wide_q[i] <= ram[quad.q.tri_id];
         end
     end
-    for (genvar i = 0; i < 8; i++) begin : color
+    for (genvar i = 0; i < 8; i++) if (color_there(i)) begin : color
         (* ram_style = "distributed" *) logic [71:0] ram [TRIS];
         localparam logic [3:0] PAIR = i < 2 ? P_RG : i < 4 ? P_BA : i < 6 ? P_SRG : P_SBF;
         wire plane_t p = i % 2 == 1 ? plane_b : plane_a;
@@ -114,7 +126,11 @@ module g3d_interp (
 
     // From the quad's first pixel to the others with 4 bits of fraction
     logic [3:0][25:0] wide7 [9];
-    for (genvar i = 0; i < 9; i++) begin : wide_plane
+    for (genvar i = 0; i < 9; i++) if (!wide_there(i)) begin : no_wide_plane
+        for (genvar p = 0; p < 4; p++) begin : pixel
+            assign wide7[i][p] = '0;
+        end
+    end else begin : wide_plane
         (* use_dsp = "yes" *) logic signed [36:0] m2, m3, m4, m5;
         (* use_dsp = "yes" *) logic signed [47:0] s3, s4, s5, s6;
         logic signed [35:0] base2;
@@ -146,7 +162,11 @@ module g3d_interp (
         end
     end
     logic [15:0] color5 [8][4];            // 6 bits of fraction
-    for (genvar i = 0; i < 8; i++) begin : color_plane
+    for (genvar i = 0; i < 8; i++) if (!color_there(i)) begin : no_color_plane
+        for (genvar p = 0; p < 4; p++) begin : pixel
+            assign color5[i][p] = i == 7 ? '0 : color5[6][p];
+        end
+    end else begin : color_plane
         (* use_dsp = "yes" *) logic signed [35:0] m2, m3;
         (* use_dsp = "yes" *) logic signed [47:0] s3, s4;
         logic signed [23:0] base2, y2;
@@ -225,7 +245,7 @@ module g3d_interp (
         out_tex <= on_later;
         for (int i = 0; i < 8; i++) for (int p = 0; p < 4; p++)
             out_color[p][i] <= color5[i][p][15] ? 8'h00 : color5[i][p][14] ? 8'hff : color5[i][p][13:6];
-        if (from_table) for (int p = 0; p < 4; p++) out_color[p][7] <= fog14[p];
+        if (!FULL || from_table) for (int p = 0; p < 4; p++) out_color[p][7] <= fog14[p];
     end
     assign idle = !quad_valid && v == 0 && !out_valid;
 endmodule

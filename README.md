@@ -7,7 +7,7 @@ FP-486 is a Kintex-7 FPGA motherboard, PCI chipset, and peripheral suite for a r
 ## Features
 
 - **CPU, Memory & Chipset:** Real 3.3 V PGA-169 486 at 33.3 MHz, 224 MiB DDR3 RAM behind a 2-way 256 KiB cache with a write-combining buffer, dual AT 8237A ISA DMA with hardware cache snooping, Intel i440FX + PIIX3 PCI chipset, and SeaBIOS loaded from quad-SPI flash at reset. Press **Del** or **F2** for [BIOS Setup](docs/software.md#bios-setup).
-- **Video:** S3 ViRGE/DX (`86C375`) 2D/3D PCI accelerator (`VIDEO=virge`, default, runs S3's video BIOS) or standalone VGA/VESA (`VIDEO=vga`, SeaVGABIOS), scaled to HDMI at 1280×720, or any mode of the monitor up to 1920×1200 at 60 Hz.
+- **Video:** S3 ViRGE/DX (`86C375`) PCI accelerator (`VIDEO=virge`, default, runs S3's video BIOS; its 3D engine is optional) with a 3dfx Voodoo Graphics for 3D, or standalone VGA/VESA (`VIDEO=vga`, SeaVGABIOS), scaled to HDMI at 1280×720, or any mode of the monitor up to 1920×1200 at 60 Hz.
 - **Storage:** Up to two ATA-4 hard disks on primary IDE with SFF-8038i bus-master DMA (`HDD` and `HDD2` in `FP486.CFG`), secondary IDE ATAPI CD-ROM with streaming Red Book CD-DA audio (`CD.CUE`/`CD.ISO`, PicoRV32 firmware), and 82077AA floppy controller (`FDD.IMG`), all backed by contiguous images on a FAT32 microSD card.
 - **Sound & MIDI:** Switchable Sound Blaster 16 / Pro 2 / 2.0 DSP + CT1745 mixer + OPL3, intelligent-mode MPU-401, PC speaker, PS/2 keyboard volume keys, and cycle-accurate Roland SC-55 (Mk I/Mk II/ST) and MT-32 / CM-32L / LAPC-I synths (from user-supplied ROM dumps), resampled and mixed into 48 kHz HDMI audio.
 - **Network & I/O:** Realtek RTL8029AS (PCI NE2000) bridged over the Pico 2 W's 2.4 GHz Wi-Fi radio, COM1 16550 UART over USB CDC, dedicated SeaBIOS serial console, dual PS/2 + dual USB-A host (translated to PS/2), and RX8130CE RTC with CR2032 backup.
@@ -79,19 +79,24 @@ make win              # build/win/FP486W.EXE + build/win/FP486W.IMG
 make test
 ```
 
-To omit individual cores, pass `SC55=0`, `MT32=0`, or `VIRGE_3D=0` to
-`make bitstream` and use the same options with `make program` or `make flash`.
-All three default to enabled. Each combination has its own build directory.
-For example, `make -j24 program SC55=0 MT32=0 VIRGE_3D=0` builds and loads
-a board with Sound Blaster audio, OPL3 and ViRGE 2D. It uses the regular
-ViRGE BIOS. The PCI ID stays the same, so use software rendering for 3D.
-`VIRGE_FIFO=16` gives the ViRGE the original chip's 16-entry S3d FIFO instead
-of 4096, for software that depends on its pacing. It has its own build
-directory too.
-`G3D=1` adds the experimental [G3D core](rtl/video/g3d/README.md), a
-GeForce-class 3D pipeline with hardware transform and lighting, in place of the
-ViRGE's 3D engine. `G3D=1 VOODOO=1` also adds a
-[3dfx Voodoo Graphics](rtl/video/voodoo/README.md) that draws with this core.
+The default build has both synths, the ViRGE with its 2D engine, and a
+[3dfx Voodoo Graphics](rtl/video/voodoo/README.md) for 3D. Pass other choices to
+`make bitstream` and use the same ones with `make program` or `make flash`:
+
+| Option | Default | |
+| --- | --- | --- |
+| `SC55`, `MT32` | `1` | `0` omits the synth |
+| `VOODOO` | `1` | `0` omits the Voodoo |
+| `VOODOO_TMUS` | `1` | `2`: a second texture unit, tested only in simulation |
+| `VIRGE_3D` | `0` | `1`: the ViRGE's own 3D engine, which [DECELERATOR](demos/decelerator/README.md) needs |
+| `VIRGE_FIFO` | `16` | entries of the ViRGE's S3d FIFO, as on the original chip; `4096` is the default with `VIRGE_3D=1` |
+| `G3D` | `0` | `1`: all of the experimental [G3D core](rtl/video/g3d/README.md), a GeForce-class 3D pipeline with hardware transform and lighting. The Voodoo draws with a part of it. |
+| `VIDEO` | `virge` | `vga`: a VGA with a VESA extension instead of the ViRGE and the Voodoo |
+
+Each combination has its own build directory. For example,
+`make -j24 program SC55=0 MT32=0 VOODOO=0` builds and loads a board with Sound
+Blaster audio, OPL3 and ViRGE 2D. The ViRGE's BIOS and PCI ID are the same with
+and without its 3D engine, so use software rendering or the Voodoo for 3D.
 With both synths omitted, ports `530h–53Fh` report no synth host.
 With one omitted, FP486 rejects images for that family before uploading.
 

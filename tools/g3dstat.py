@@ -111,7 +111,7 @@ class Jtag:
         for i in range(len(NAMES)):
             word = self.register(i + 1)
             if word >> 56 != 0xc3 or word >> 48 & 0x7f != i:
-                sys.exit('g3dstat: no counters there: is it a bitstream with G3D=1?')
+                sys.exit('g3dstat: no counters there: is it a bitstream with VOODOO=1 or G3D=1?')
             values.append(word & (1 << 48) - 1)
         return values
 

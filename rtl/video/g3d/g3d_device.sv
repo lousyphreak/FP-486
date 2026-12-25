@@ -21,7 +21,11 @@
 // Neither the 486's caches nor the RAM cache know of the core: it must not
 // use memory below E000000h that the CPU writes. Its own writes are confined
 // to its memory and the ViRGE's.
+//
+// Without FULL the core is only there for the Voodoo Graphics (g3d.sv): there
+// is no function 00:04.0, and the counters are only read over JTAG.
 module g3d_device #(
+    parameter bit FULL = 1,
     parameter logic [27:0] MEMORY = 28'he400000,
     parameter logic [27:0] MEMORY_END = 28'hf7c0000,       // the ViRGE's memory is behind the VGA's, at f800000h
     parameter int FIFO = 2048,
@@ -75,8 +79,8 @@ module g3d_device #(
     // =============================================================== host
     typedef enum logic [2:0] {IDLE, REGISTER, SETTLE, READ, VOODOO_READ, COUNTER} state_t;
     state_t state;
-    wire hit0 = enable && addr[31:16] == bar0;
-    wire hit1 = enable && addr[31:25] == bar1;
+    wire hit0 = FULL && enable && addr[31:16] == bar0;
+    wire hit1 = FULL && enable && addr[31:25] == bar1;
     wire hit2 = VOODOO && voodoo_enable && addr[31:24] == voodoo_bar;
     assign claimed = hit0 || hit1 || hit2;
     logic [27:2] at;                       // of a read
@@ -121,32 +125,37 @@ module g3d_device #(
             .display_height(voodoo_display_height), .gamma_we(voodoo_gamma_we), .gamma_addr(voodoo_gamma_addr),
             .gamma_data(voodoo_gamma_data), .vblank(voodoo_vblank), .events(voodoo_events)
         );
-        logic [5:0] calm;                  // clocks without work for the one who has the core
-        logic leaving;
-        always_ff @(posedge clk) begin
-            voodoo_fresh <= 1'b0;
-            voodoo_reset <= 1'b0;
-            if (resetting != 0) calm <= '0;
-            else if (drives) begin
-                // Once it is not granted any more, the Voodoo starts nothing new
-                calm <= voodoo_wants || !core_idle || !leaving ? '0 : calm + 1'b1;
-                leaving <= cmd_valid && !voodoo_wants;
-                voodoo_granted <= !leaving;
-                if (calm == '1) begin
-                    drives <= 1'b0;
-                    voodoo_reset <= 1'b1;
+        if (FULL) begin : shared
+            logic [5:0] calm;                  // clocks without work for the one who has the core
+            logic leaving;
+            always_ff @(posedge clk) begin
+                voodoo_fresh <= 1'b0;
+                voodoo_reset <= 1'b0;
+                if (resetting != 0) calm <= '0;
+                else if (drives) begin
+                    // Once it is not granted any more, the Voodoo starts nothing new
+                    calm <= voodoo_wants || !core_idle || !leaving ? '0 : calm + 1'b1;
+                    leaving <= cmd_valid && !voodoo_wants;
+                    voodoo_granted <= !leaving;
+                    if (calm == '1) begin
+                        drives <= 1'b0;
+                        voodoo_reset <= 1'b1;
+                    end
+                end else begin
+                    voodoo_granted <= 1'b0;
+                    calm <= !voodoo_wants || cmd_valid || push || count != 0 || !core_idle || !settled ? '0 : calm + 1'b1;
+                    if (calm == '1) begin
+                        drives <= 1'b1;
+                        leaving <= 1'b1;       // grants when the core has been reset
+                        voodoo_reset <= 1'b1;
+                        voodoo_fresh <= 1'b1;
+                    end
                 end
-            end else begin
-                voodoo_granted <= 1'b0;
-                calm <= !voodoo_wants || cmd_valid || push || count != 0 || !core_idle || !settled ? '0 : calm + 1'b1;
-                if (calm == '1) begin
-                    drives <= 1'b1;
-                    leaving <= 1'b1;       // grants when the core has been reset
-                    voodoo_reset <= 1'b1;
-                    voodoo_fresh <= 1'b1;
-                end
+                if (reset) {drives, leaving, voodoo_granted, calm} <= '0;
             end
-            if (reset) {drives, leaving, voodoo_granted, calm} <= '0;
+        end else begin : alone
+            assign {drives, voodoo_fresh, voodoo_reset} = 3'b100;
+            always_ff @(posedge clk) voodoo_granted <= !reset && resetting == 0 && !core_reset && !core_deaf;
         end
     end else begin : no_voodoo
         assign {voodoo_display, voodoo_display_base, voodoo_display_width, voodoo_display_height} = '0;
@@ -190,9 +199,13 @@ module g3d_device #(
     end
     // (from the change of hands on: the reset comes two clocks later)
     wire cmd_goes = settled && !drives && !voodoo_reset && resetting == 0 && !core_reset && !core_deaf;
-    g3d_bfifo #(.W(32), .DEPTH(FIFO)) commands (
-        .clk, .reset(reset || clear || forget), .push, .din(dword), .pop(cmd_valid && cmd_ready && cmd_goes), .dout(cmd_data), .valid(cmd_valid), .count
-    );
+    if (FULL) begin : command_queue
+        g3d_bfifo #(.W(32), .DEPTH(FIFO)) commands (
+            .clk, .reset(reset || clear || forget), .push, .din(dword), .pop(cmd_valid && cmd_ready && cmd_goes), .dout(cmd_data), .valid(cmd_valid), .count
+        );
+    end else begin : no_command_queue
+        assign {cmd_valid, cmd_data, count} = '0;
+    end
 
     // Uploads: a line is sent when it is full, when another one is written
     // to, when a command or a read follows, or after a while
@@ -275,7 +288,7 @@ module g3d_device #(
                 if (we) ack <= 1'b1;
                 else state <= hit0 ? REGISTER : hit1 ? SETTLE : VOODOO_READ;
             end
-            REGISTER: begin
+            REGISTER: if (FULL) begin
                 case (at[15:2])
                     14'h0: rdata <= 32'h47334431;
                     14'h1: rdata <= {15'b0, all_idle, 4'b0, 12'(FIFO - 4) - 12'(count > ($clog2(FIFO)+1)'(FIFO - 4) ? FIFO - 4 : 32'(count))};
@@ -294,7 +307,7 @@ module g3d_device #(
                     state <= IDLE;
                 end
             end
-            COUNTER: begin                 // the index has gone to the counters
+            COUNTER: if (FULL) begin                 // the index has gone to the counters
                 counter_wait <= counter_wait - 1'b1;
                 rdata <= at[2] ? {16'b0, own_value[47:32]} : own_value[31:0];
                 if (counter_wait == 0) begin
@@ -302,7 +315,7 @@ module g3d_device #(
                     state <= IDLE;
                 end
             end
-            SETTLE: if (uploads_done) begin
+            SETTLE: if (FULL && uploads_done) begin
                 read_asked <= 1'b1;
                 state <= READ;
             end
@@ -311,7 +324,7 @@ module g3d_device #(
                 ack <= 1'b1;
                 state <= IDLE;
             end
-            READ: begin
+            READ: if (FULL) begin
                 if (read_take) read_asked <= 1'b0;
                 if (read_reply) begin
                     rdata <= ddr_rdata[32*at[3:2] +: 32];
@@ -333,7 +346,7 @@ module g3d_device #(
     wire [15:0] core_sel;
     wire [127:0] core_wdata;
     assign voodoo_cmd_ready = cmd_ready && drives;
-    g3d core (
+    g3d #(.FULL(FULL), .UNITS(FULL || VOODOO_TWO_TMUS ? 2 : 1)) core (
         .clk, .reset(core_reset || core_deaf), .cmd_valid(drives ? voodoo_cmd_valid : cmd_valid && cmd_goes),
         .cmd_data(drives ? voodoo_cmd : cmd_data), .cmd_ready, .fence, .idle(core_idle), .busy_units, .events(events[g3d_pkg::EVENTS-1:0]),
         .mem_cyc(core_cyc), .mem_stb(core_stb), .mem_we(core_we), .mem_addr(core_addr), .mem_sel(core_sel), .mem_wdata(core_wdata),
@@ -417,8 +430,8 @@ module g3d_device #(
     assign core_ack = ddr_ack && replying == CORE;
     assign upload_ack = ddr_ack && replying == UPLOAD && !replying_second;
     assign spill_ack = ddr_ack && replying == UPLOAD && replying_second;
-    assign read_reply = ddr_ack && replying == CPU && !replying_second && state == READ;
-    assign line_reply = ddr_ack && replying == CPU && !replying_second && state != READ;
+    assign read_reply = FULL && ddr_ack && replying == CPU && !replying_second && state == READ;
+    assign line_reply = ddr_ack && replying == CPU && !replying_second && !(FULL && state == READ);
     assign fill_reply = ddr_ack && replying == CPU && replying_second;
     assign ddr_cyc = ddr_stb || owners_valid || video_cyc || core_cyc;
     // The core's requests under way

@@ -9,7 +9,9 @@
 // in runs of up to 8 lines, as the rows lie in different pages of the DDR3.
 //
 //   quads from the depth test > tags > [texturing, combiners] > test, blend, write
-module g3d_color (
+module g3d_color #(
+    parameter bit FULL = 1                 // otherwise only 565, and the Voodoo's dither
+) (
     input  wire clk, reset,
     input  wire quad_valid,
     input  wire g3d_pkg::quad_t quad,
@@ -45,7 +47,8 @@ module g3d_color (
     localparam int SECTORS = 32;
 
     surface_t surface;                     // the same for all quads: it only changes after a flush
-    always_ff @(posedge clk) if (ctx_we) surface <= ctx.surface;
+    wire rstate_t ctx_in = r_part(ctx, FULL);
+    always_ff @(posedge clk) if (ctx_we) surface <= ctx_in.surface;
 
     // =============================================================== tags
     typedef struct packed {
@@ -66,8 +69,9 @@ module g3d_color (
     wire c1_room = !c1_valid || c2_room;
     logic flushing;
     assign quad_ready = c1_room && !flushing;
-    wire rstate_t qc;
-    g3d_table #(.W($bits(rstate_t)), .DEPTH(CTX)) contexts_a (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(quad.ctx), .q(qc));
+    wire rstate_t qc_q;
+    wire rstate_t qc = r_part(qc_q, FULL);
+    g3d_table #(.W($bits(rstate_t)), .DEPTH(CTX)) contexts_a (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(quad.ctx), .q(qc_q));
     wire allocate;
     wire [4:0] victim;
     always_ff @(posedge clk) begin
@@ -517,8 +521,9 @@ module g3d_color (
     pside_t ps [1:P];
     logic [3:0][3:0][7:0] p1_argb, p2_argb;
     logic [3:0] p1_kill;
-    wire rstate_t pc;
-    g3d_table #(.W($bits(rstate_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(pixel.c.q.ctx), .q(pc));
+    wire rstate_t pc_q;
+    wire rstate_t pc = r_part(pc_q, FULL);
+    g3d_table #(.W($bits(rstate_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(pixel.c.q.ctx), .q(pc_q));
     logic hazard;
     wire [NW-1:0] p_evict_gap = evicts_through - pixel.c.evict, p_fill_gap = fills_through - pixel.c.fill;
     wire p_ready = !pixel.c.color || (!p_evict_gap[NW-1] && (!pc.blend || (!p_fill_gap[NW-1] && !hazard)));

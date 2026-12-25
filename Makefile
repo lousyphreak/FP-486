@@ -9,44 +9,60 @@ VIDEO ?= virge
 ifeq ($(filter vga virge,$(VIDEO)),)
 $(error VIDEO must be vga or virge)
 endif
-# Optional cores. The display and 2D engine do not require ViRGE 3D.
+# The default has both synths, the ViRGE with its 2D engine, and the Voodoo.
+# Every other choice adds its name to the bitstream directory's.
 SC55 ?= 1
 MT32 ?= 1
-# The G3D core beside the ViRGE (rtl/video/g3d), experimental. It takes the
-# room of the ViRGE's own 3D engine.
+# A 3dfx Voodoo Graphics (rtl/video/voodoo) beside the ViRGE. It draws with
+# the G3D core (rtl/video/g3d), of which it needs a part.
+VOODOO ?= $(if $(filter virge,$(VIDEO)),1,0)
+# Its texture units: 1, or 2 (only tested in simulation).
+VOODOO_TMUS ?= 1
+ifeq ($(filter 1 2,$(VOODOO_TMUS)),)
+$(error VOODOO_TMUS must be 1 or 2)
+endif
+# All of the G3D core, with an interface of its own: experimental. It has
+# not been built together with the ViRGE's 3D engine.
 G3D ?= 0
-VIRGE_3D ?= $(if $(filter 1,$(G3D)),0,1)
-# A 3dfx Voodoo Graphics (rtl/video/voodoo) that draws with the G3D core.
-VOODOO ?= 0
-ifeq ($(VOODOO),1)
-ifneq ($(VIDEO)-$(G3D),virge-1)
-$(error VOODOO=1 needs G3D=1 and VIDEO=virge)
+# The ViRGE's own 3D engine.
+VIRGE_3D ?= 0
+ifneq ($(VIDEO),virge)
+ifneq ($(filter 1,$(VOODOO) $(G3D)),)
+$(error VOODOO=1 and G3D=1 need VIDEO=virge)
 endif
 endif
-OMITTED := $(if $(filter 0,$(SC55)),-no-sc55)$(if $(filter 0,$(MT32)),-no-mt32)
-ifeq ($(VIDEO)-$(VIRGE_3D),virge-0)
-OMITTED := $(OMITTED)-no-3d
+VARIANT := $(if $(filter 0,$(SC55)),-no-sc55)$(if $(filter 0,$(MT32)),-no-mt32)
+ifeq ($(VIDEO)-$(VIRGE_3D),virge-1)
+VARIANT := $(VARIANT)-virge-3d
 endif
-# Entries of the ViRGE's S3d FIFO: 4096, or 16 as on the original chip.
-VIRGE_FIFO ?= 4096
+# Entries of the ViRGE's S3d FIFO: 16 as on the original chip, or 4096, which
+# keeps its 3D engine busy.
+VIRGE_FIFO ?= $(if $(filter 1,$(VIRGE_3D)),4096,16)
 ifeq ($(filter 16 4096,$(VIRGE_FIFO)),)
 $(error VIRGE_FIFO must be 16 or 4096)
 endif
-ifeq ($(VIDEO)-$(VIRGE_FIFO),virge-16)
-OMITTED := $(OMITTED)-fifo16
+ifneq ($(VIRGE_FIFO),$(if $(filter 1,$(VIRGE_3D)),4096,16))
+VARIANT := $(VARIANT)-fifo$(VIRGE_FIFO)
 endif
-ifeq ($(VIDEO)-$(G3D),virge-1)
-OMITTED := $(OMITTED)-g3d
-G3D_RTL := $(addprefix rtl/video/g3d/,g3d_pkg.sv g3d_util.sv g3d_fp.sv g3d_cp.sv g3d_vfetch.sv g3d_vs.sv g3d_grad.sv g3d_prim.sv g3d_setup.sv g3d_raster.sv \
+ifeq ($(G3D),1)
+VARIANT := $(VARIANT)-g3d
+endif
+ifneq ($(filter 1,$(VOODOO) $(G3D)),)
+G3D_RTL := $(addprefix rtl/video/g3d/,g3d_pkg.sv g3d_util.sv g3d_fp.sv g3d_cp.sv g3d_commands.sv g3d_vfetch.sv g3d_vs.sv g3d_grad.sv g3d_prim.sv g3d_setup.sv g3d_raster.sv \
 	g3d_z.sv g3d_color.sv g3d_interp.sv g3d_tmu.sv g3d_combine.sv g3d_clear.sv g3d_mem.sv g3d_counters.sv g3d.sv g3d_device.sv) rtl/debug/g3d_counters_jtag.sv
 G3D_TABLES := $(addprefix rtl/video/g3d/,g3d_sfu.mem g3d_rcp.mem g3d_trc.mem)
 endif
+ifeq ($(VIDEO)-$(VOODOO),virge-0)
+VARIANT := $(VARIANT)-no-voodoo
+endif
+ifeq ($(VOODOO)-$(VOODOO_TMUS),1-2)
+VARIANT := $(VARIANT)-2tmu
+endif
 ifeq ($(VOODOO),1)
-OMITTED := $(OMITTED)-voodoo
 VOODOO_PKG := rtl/video/voodoo/voodoo_pkg.sv
 VOODOO_RTL := $(VOODOO_PKG) $(filter-out $(VOODOO_PKG),$(sort $(wildcard rtl/video/voodoo/*.sv)))
 endif
-BITSTREAM := build/qmtech_486$(if $(filter vga,$(VIDEO)),-vga)$(OMITTED)/qmtech_486.bit
+BITSTREAM := build/qmtech_486$(if $(filter vga,$(VIDEO)),-vga)$(VARIANT)/qmtech_486.bit
 OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
 RTL := $(OPL3_PKG) $(filter-out $(OPL3_PKG),$(sort $(wildcard rtl/audio/opl3/*.sv)))
 RTL += $(addprefix rtl/,board/memory_map_pkg.sv audio/mixer_pkg.sv board/qmtech_486.sv board/qmtech_clocks.sv \
@@ -101,10 +117,11 @@ help:
 		'Targets:' \
 		'  bios            Build SeaBIOS + video BIOS firmware image (VIDEO=virge|vga)' \
 		'  bitstream       Build CD-ROM firmware + Kintex-7 FPGA bitstream (Vivado)' \
-		'                   Set SC55=0, MT32=0 or VIRGE_3D=0 to omit individual cores,' \
-		'                   VIRGE_FIFO=16 for the original ViRGE FIFO depth,' \
-		'                   G3D=1 to add the experimental G3D core (without VIRGE_3D),' \
-		'                   G3D=1 VOODOO=1 for a Voodoo Graphics that draws with it' \
+		'                   Set SC55=0, MT32=0 or VOODOO=0 to omit individual cores,' \
+		'                   VIRGE_3D=1 for the 3D engine of the ViRGE,' \
+		'                   VIRGE_FIFO=16|4096 for the depth of its command FIFO,' \
+		'                   VOODOO_TMUS=2 for a second texture unit,' \
+		'                   G3D=1 for the whole experimental G3D core' \
 		'  pico            Build Raspberry Pi Pico 2 W firmware (build/pico/fp486.uf2)' \
 		'  dos             Build FP486.EXE DOS utility (Open Watcom)' \
 		'  rambench        Build RAMBENCH.EXE memory benchmark (Open Watcom + NASM)' \
@@ -886,5 +903,5 @@ $(ROUTED): $(RTL) $(DDR3_RTL) rtl/memory/uberddr3-100.patch constraints/pins.xdc
 	cp $(DDR3_RTL) "$(@D)/ddr3/"
 	patch -d "$(@D)/ddr3" -p1 --batch --fuzz=0 < rtl/memory/uberddr3-100.patch
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs \
-	    "$(VIDEO)" "$(SC55)" "$(MT32)" "$(VIRGE_3D)" "$(VIRGE_FIFO)" "$(G3D)" "$(VOODOO)" $(foreach file,$(RTL),"$(abspath $(file))") \
+	    "$(VIDEO)" "$(SC55)" "$(MT32)" "$(VIRGE_3D)" "$(VIRGE_FIFO)" "$(G3D)" "$(VOODOO)" "$(VOODOO_TMUS)" $(foreach file,$(RTL),"$(abspath $(file))") \
 	    $(addprefix ddr3/,$(notdir $(DDR3_RTL)))

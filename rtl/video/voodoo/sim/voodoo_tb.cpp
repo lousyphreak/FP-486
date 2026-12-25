@@ -211,20 +211,33 @@ struct Card {
     }
     // The counters (g3d_counters, g3d_pkg) against what has been written
     uint64_t host_writes = 0, host_reads = 0, host_triangles = 0, host_swaps = 0, host_texels = 0;
+    enum { CORE = 66, VOODOO = 87 };       // g3d_pkg::EVENTS, EV_VOODOO
     int counters(bool print) {
         std::vector<uint64_t> c;
         const uint64_t now = clocks;
+#ifdef VOODOO_ONLY                         // as g3d_counters_jtag reads them
+        const uint32_t n = CORE + 43;
+        top->counters_ask = 1;
+        clock();
+        top->counters_ask = 0;
+        do clock(); while (top->counters_busy);
+        for (uint32_t i = 0; i < n; i++) {
+            top->counters_index = i;
+            for (int k = 0; k < 9; k++) clock();
+            c.push_back(top->counters_value);
+        }
+#else
         bus(true, BAR0 + 0x1c, 15, 0);
         const uint32_t n = bus(false, BAR0 + 0x1c, 15, 0) >> 8 & 0xff;
         while (bus(false, BAR0 + 0x1c, 15, 0) & 1);
         for (uint32_t i = 0; i < n; i++) c.push_back(bus(false, BAR0 + 0x400 + 8 * i, 15, 0) | uint64_t(bus(false, BAR0 + 0x404 + 8 * i, 15, 0)) << 32);
+#endif
         if (print) for (uint32_t i = 0; i < n; i++) printf("counter %u %lu\n", i, c[i]);
         int wrong = 0;
         auto same = [&](const char *what, uint32_t i, uint64_t want, uint64_t slack = 0) {
             if (i >= n || c[i] > want || c[i] + slack < want) { printf("  counted %lu %s, not %lu\n", i < n ? c[i] : 0, what, want); wrong++; }
         };
         auto pixels = [&](uint32_t i) { return c[i] + 2 * c[i + 1] + 4 * c[i + 2]; };
-        enum { CORE = 66, VOODOO = 87 };   // g3d_pkg::EVENTS, EV_VOODOO
         same("clocks", CORE, now + 500, 600);
         same("writes", CORE + 7, host_writes);
         same("reads", CORE + 10, host_reads);

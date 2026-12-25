@@ -5,7 +5,10 @@
 //
 // Nothing here compares addresses. Who writes a line and wants to read it
 // again waits for the `marked` of the write, or until its queue is empty.
-module g3d_mem (
+module g3d_mem #(
+    parameter logic [g3d_pkg::READERS-1:0] READ = '1,      // the readers and writers that there are
+    parameter logic [g3d_pkg::WRITERS-1:0] WRITE = '1
+) (
     input  wire clk, reset,
     // Runs of 1 to 16 lines within 2 KiB. The reader has room for them.
     input  wire [g3d_pkg::READERS-1:0] rd_valid,
@@ -41,9 +44,11 @@ module g3d_mem (
         localparam int D = i == 2 ? WD / 2 : WD;                 // the clear unit's needs no patience
         wire [$clog2(D):0] count;
         assign wq_count[i] = (WA+1)'(count);
-        g3d_fifo #(.W($bits(write_t)), .DEPTH(D)) queue (
-            .clk, .reset, .push(wr_valid[i] && !wq_full[i]), .din(wr[i]), .pop(wq_pop[i]), .dout(wq[i]), .valid(wq_valid[i]), .full(wq_full[i]), .count
-        );
+        if (WRITE[i])
+            g3d_fifo #(.W($bits(write_t)), .DEPTH(D)) queue (
+                .clk, .reset, .push(wr_valid[i] && !wq_full[i]), .din(wr[i]), .pop(wq_pop[i]), .dout(wq[i]), .valid(wq_valid[i]), .full(wq_full[i]), .count
+            );
+        else assign {wq[i], wq_valid[i], wq_full[i], count} = '0;
         assign wr_ready[i] = !wq_full[i];
     end
 
@@ -84,10 +89,12 @@ module g3d_mem (
     wire [READERS-1:0][27:4] rq_line;
     wire [READERS-1:0][4:0] rq_count;
     for (genvar i = 0; i < READERS; i++) begin : readers
-        g3d_fifo #(.W(29), .DEPTH(RQ)) queue (
-            .clk, .reset, .push(rd_valid[i] && !rq_full[i]), .din({rd_line[i], rd_count[i]}), .pop(rq_pop[i]), .dout({rq_line[i], rq_count[i]}),
-            .valid(rq_valid[i]), .full(rq_full[i]), .count()
-        );
+        if (READ[i])
+            g3d_fifo #(.W(29), .DEPTH(RQ)) queue (
+                .clk, .reset, .push(rd_valid[i] && !rq_full[i]), .din({rd_line[i], rd_count[i]}), .pop(rq_pop[i]), .dout({rq_line[i], rq_count[i]}),
+                .valid(rq_valid[i]), .full(rq_full[i]), .count()
+            );
+        else assign {rq_line[i], rq_count[i], rq_valid[i], rq_full[i]} = '0;
         assign rd_ready[i] = !rq_full[i];
     end
     logic run_valid;

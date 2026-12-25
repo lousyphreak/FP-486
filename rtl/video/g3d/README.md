@@ -2,7 +2,14 @@
 
 G3D takes vertices and draws pixels. It does what the first GeForce cards took over from the CPU (transform, lighting, clipping, triangle setup) and has their pixel features. The registers are its own, not NVIDIA's. It sits beside the ViRGE as PCI function `00:04.0` and draws into the ViRGE's memory, which shows the picture.
 
-The core is experimental and off by default. On the board it passes `G3DTEST` (below). `make bitstream G3D=1` builds the board with it, in place of the ViRGE's own 3D engine (`VIRGE_3D=0`), in `build/qmtech_486-no-3d-g3d/`.
+The whole core is experimental and off by default. On the board it passes `G3DTEST` (below). `make bitstream G3D=1` builds the board with it in `build/qmtech_486-g3d/`.
+
+The default build has the part of it that the [Voodoo Graphics](../voodoo/README.md) draws with (`FULL=0` in [`g3d.sv`](g3d.sv)), and no function `00:04.0`. That leaves triangles given by gradients and pixels, 16 bits of colour and depth, one texture unit with the Voodoo's formats, and the combiner modes that the Voodoo's settings need. There are no vertices, display lists, clears, Hi-Z, stencil, cube maps, trilinear filter, compressed or 32-bit textures. With the Voodoo's own logic they take (the whole core from a routed board build, the part synthesized by itself):
+
+| | LUTs | Flip-flops | Block RAM (36 Kb) | DSP slices |
+| --- | ---: | ---: | ---: | ---: |
+| Whole core, two texture units | 66,411 | 60,093 | 92.5 | 447 |
+| The Voodoo's part, one texture unit | 39,405 | 36,310 | 39 | 229 |
 
 ## Features
 

@@ -19,7 +19,7 @@ The ViRGE was nicknamed the "3D decelerator", and the original is slow. This one
 
 ## Running it
 
-It needs an FP-486 build with the ViRGE's 3D unit (the default). For the music, load an MT-32 pack with `FP486 SYNTH SD:name.PAK`. Copy `build/DECEL.EXE` to the DOS drive and run `DECEL` from plain DOS, not from a Windows DOS box. `dos/DECEL.BAT` does the setting up: it loads `MT32.PAK` from the SD card, sets the mixer with `C:\SBPRO\SBP-SET` and starts `C:\DECEL\DECEL.EXE` with the same options.
+It needs an FP-486 build with the ViRGE's 3D unit (`make bitstream VIRGE_3D=1`). For the music, load an MT-32 pack with `FP486 SYNTH SD:name.PAK`. Copy `build/DECEL.EXE` to the DOS drive and run `DECEL` from plain DOS, not from a Windows DOS box. `dos/DECEL.BAT` does the setting up: it loads `MT32.PAK` from the SD card, sets the mixer with `C:\SBPRO\SBP-SET` and starts `C:\DECEL\DECEL.EXE` with the same options.
 
 | Option | |
 |---|---|
@@ -55,6 +55,8 @@ A triangle is one 3D command, so a rectangle counts as one too. Pixels are the v
 - **A clock without interrupts.** A write to a full FIFO can hold the bus for several milliseconds, long enough to lose timer interrupts. The time therefore comes from the timer's channel 2.
 
 ## Building
+
+The board's bitstream needs the ViRGE's 3D engine, which the default build leaves out: `make bitstream VIRGE_3D=1`.
 
 `make` builds `build/DECEL.EXE`. It needs a C compiler for the host, Open Watcom, NASM and Python with Pillow. If Open Watcom is not in `/opt/watcom`, use `make WATCOM=/path/to/watcom`. Programs compute all textures, shapes and letters. The textures and letters are made during the build and stored in the EXE, the other shapes when the demo starts. `tools/song.py` writes the music and the list of drum hits that the pictures follow.
 

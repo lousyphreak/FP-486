@@ -8,7 +8,15 @@
 // a half or a third of the rate. The final combiner takes 10 more. What the
 // four pixels have in common, all that follows from the state, is worked out
 // once and a clock ahead.
-module g3d_combine (
+//
+// Without FULL there is what the Voodoo's settings are translated to: only
+// the sum is written, as it is, to a texture's register or spare 0. There
+// are no dot products and no E * F, and the secondary colour is grey. With
+// one texture unit there are two stages at most.
+module g3d_combine #(
+    parameter bit FULL = 1,
+    parameter int UNITS = 2
+) (
     input  wire clk, reset,
     input  wire ctx_we,
     input  wire [g3d_pkg::CTXW-1:0] ctx_id,
@@ -37,9 +45,10 @@ module g3d_combine (
     val_t [3:0] fog1, fog11;
     wire back = p[ST].more;
     wire leaves = p[ST].valid && !back;
-    wire cstate_t c0, c10;
-    g3d_table #(.W($bits(cstate_t)), .DEPTH(CTX)) contexts (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(back ? quad11.q.ctx : in_quad.q.ctx), .q(c0));
-    g3d_table #(.W($bits(cstate_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(quad10.q.ctx), .q(c10));
+    wire cstate_t c0_q, c10_q;
+    wire cstate_t c0 = c_part(c0_q, FULL, UNITS), c10 = c_part(c10_q, FULL, UNITS);
+    g3d_table #(.W($bits(cstate_t)), .DEPTH(CTX)) contexts (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(back ? quad11.q.ctx : in_quad.q.ctx), .q(c0_q));
+    g3d_table #(.W($bits(cstate_t)), .DEPTH(CTX)) contexts_b (.clk, .we(ctx_we), .wa(ctx_id), .d(ctx), .ra(quad10.q.ctx), .q(c10_q));
     // A quad must not overtake one that has more rounds to go
     logic waiting, waiting2;
     always_comb begin
@@ -77,13 +86,14 @@ module g3d_combine (
                 r1[i].spare0 <= {up(t0[31:24]), 30'b0};
                 r1[i].spare1 <= {c0.factors && c0.tex[1] ? up(in_factor[1]) : 10'd0, 30'b0};
             end
+            if (UNITS == 1) {r1[i].tex1, r1[i].spare1} <= '0;
             if (c0.override && last && half) r1[i].primary[2:0] <= const0[2:0];
             fog1[i] <= back ? fog11[i] : up(in_color[i][7]);
         end
         if (reset) p <= '0;
     end
     g3d_delay #(.W($bits(cquad_t) + 40), .N(ST - 2)) round (.clk, .d({quad1, fog1}), .q({quad10, fog10}));
-    g3d_stage stage (.clk, .s(c0.stage[back ? p[ST].stage + 2'd1 : 2'd0]), .const0(c0.const0), .const1(c0.const1), .fogc(c0.fog), .fog(fog1), .r(r1), .q(r11));
+    g3d_stage #(.FULL(FULL)) stage (.clk, .s(c0.stage[back ? p[ST].stage + 2'd1 : 2'd0]), .const0(c0.const0), .const1(c0.const1), .fogc(c0.fog), .fog(fog1), .r(r1), .q(r11));
 
     // The colour key and the alpha mask look at what the last round starts with:
     //   1 registers   2 each channel compared   3 all of it
@@ -134,8 +144,8 @@ module g3d_combine (
         for (int k = 0; k < 4; k++) begin
             af19[k] <= decode({2'b0, c10.fin0[k][5:0]}, c10.const0, c10.const1, c10.fog);
             inv19[k] <= c10.fin0[k][5];
-            ef19[k] <= c10.fin0[k][4:0] == 5'd15;
-            sum19[k] <= c10.fin0[k][4:0] == 5'd14;
+            ef19[k] <= FULL && c10.fin0[k][4:0] == 5'd15;
+            sum19[k] <= FULL && c10.fin0[k][4:0] == 5'd14;
         end
         for (int k = 0; k < 3; k++) begin
             ag19[k] <= decode({2'b0, c10.fin1[k][5:0]}, c10.const0, c10.const1, c10.fog);
@@ -144,7 +154,9 @@ module g3d_combine (
         {af20, ag20, inv20, ef20, sum20} <= {af19, ag19, inv19, ef19, sum19};
     end
     wire [3:0] ef23, sum23, inv23;
-    g3d_delay #(.W(12), .N(3)) xd (.clk, .d({ef20, sum20, inv20[3:0]}), .q({ef23, sum23, inv23}));
+    wire [3:0] ef23_q, sum23_q;
+    assign {ef23, sum23} = {ef23_q & {4{FULL}}, sum23_q & {4{FULL}}};
+    g3d_delay #(.W(12), .N(3)) xd (.clk, .d({ef20, sum20, inv20[3:0]}), .q({ef23_q, sum23_q, inv23}));
     wire cquad_t q28;
     g3d_delay #(.W($bits(cquad_t)), .N(9)) qd (.clk, .d(quad11), .q(q28));
     // x or 256 - x, for 0 to 256: this, and `less` added by g3d_plus1
@@ -263,7 +275,9 @@ endmodule
 // A sum that is AB or CD, whichever spare 0's alpha chooses, is not worked
 // out: the register takes that product instead.
 // The state comes a clock before the registers.
-module g3d_stage (
+module g3d_stage #(
+    parameter bit FULL = 1
+) (
     input  wire clk,
     input  wire g3d_pkg::stage_t s,
     input  wire [31:0] const0, const1,
@@ -288,11 +302,17 @@ module g3d_stage (
         alpha1[4].offset <= alpha0[4].offset - {2'b0, ao0[14], 7'b0};
     end
     always_ff @(posedge clk) {ro0, ao0} <= {s.rgbout, s.aout};
+    localparam logic [39:0] KEPT = FULL ? '1 : {2{20'h00f00}};             // only the sum's register
+    wire [39:0] side3_q, side5_q, side6_q, side7_q;
     wire [19:0] ro3, ao3, ro5, ao5, ro6, ao6, ro7, ao7;
-    g3d_delay #(.W(40), .N(3)) side3 (.clk, .d({ro0, ao0}), .q({ro3, ao3}));
-    g3d_delay #(.W(40), .N(2)) side5 (.clk, .d({ro3, ao3}), .q({ro5, ao5}));
-    g3d_delay #(.W(40), .N(1)) side6 (.clk, .d({ro5, ao5}), .q({ro6, ao6}));
-    g3d_delay #(.W(40), .N(1)) side7 (.clk, .d({ro6, ao6}), .q({ro7, ao7}));
+    assign {ro3, ao3} = side3_q & KEPT;
+    assign {ro5, ao5} = side5_q & KEPT;
+    assign {ro6, ao6} = side6_q & KEPT;
+    assign {ro7, ao7} = side7_q & KEPT;
+    g3d_delay #(.W(40), .N(3)) side3 (.clk, .d({ro0, ao0}), .q(side3_q));
+    g3d_delay #(.W(40), .N(2)) side5 (.clk, .d({ro3, ao3}), .q(side5_q));
+    g3d_delay #(.W(40), .N(1)) side6 (.clk, .d({ro5, ao5}), .q(side6_q));
+    g3d_delay #(.W(40), .N(1)) side7 (.clk, .d({ro6, ao6}), .q(side7_q));
     // Which value a register takes: 0 its old one, 1 AB, 2 CD, 3 the sum
     localparam logic [5:0][3:0] NUMBER = {4'd13, 4'd12, 4'd9, 4'd8, 4'd5, 4'd4};
     logic [5:0][1:0] put_rgb8, put_alpha8;
@@ -304,6 +324,7 @@ module g3d_stage (
         for (int k = 0; k < 6; k++) begin
             put_rgb8[k] <= put(NUMBER[k], ro7);
             put_alpha8[k] <= put(NUMBER[k], ao7);
+            if (!FULL && (k < 2 || k == 5)) {put_rgb8[k], put_alpha8[k]} <= '0;
         end
         {either_rgb8, either_alpha8} <= {ro7[15], ao7[15]};
     end
@@ -326,7 +347,8 @@ module g3d_stage (
         val_t ab9 [4], cd9 [4], sum9 [4];
         wire regs_t r9;
         reg_t [5:0] q10;                   // in the order of NUMBER
-        wire reg_t [5:0] old9 = {r9.spare1, r9.spare0, r9.tex1, r9.tex0, r9.secondary, r9.primary};
+        wire reg_t secondary9 = FULL ? r9.secondary : {r9.secondary[3], {3{r9.secondary[0]}}};
+        wire reg_t [5:0] old9 = {r9.spare1, r9.spare0, r9.tex1, r9.tex0, secondary9, r9.primary};
         assign q[i] = '{primary: q10[0], secondary: q10[1], tex0: q10[2], tex1: q10[3], spare0: q10[4], spare1: q10[5]};
         wire cd_instead8;                  // where spare 0's alpha is below a half
         logic [5:0][1:0] put_rgb, put_alpha;

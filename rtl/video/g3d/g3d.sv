@@ -6,7 +6,15 @@
 //
 //   commands > indices > vertices > vertex engine > clipper > setup > raster
 //   > depth > colour tags > interpolation > textures > combiners > blending
+//
+// Without FULL there is only what the Voodoo Graphics (../voodoo) uses:
+// triangles with gradients and pixels, 16 bits of colour and of depth, and
+// the Voodoo's textures and combiner settings. What is missing are vertices,
+// lists, clears, Hi-Z and stencil, all other formats and modes, and with one
+// of the two texture units also the third combiner stage.
 module g3d #(
+    parameter bit FULL = 1,
+    parameter int UNITS = 2,               // texture units
     parameter int STORE_BITS = 15          // log2 of the depth tiles with fast clear, compression and Hi-Z
 ) (
     input  wire clk, reset,
@@ -35,7 +43,7 @@ module g3d #(
     wire wr_urgent;
     wire write_t [WRITERS-1:0] wr;
     wire mem_idle;
-    g3d_mem memory (
+    g3d_mem #(.READ(FULL ? 6'h3f : UNITS == 2 ? 6'h3c : 6'h34), .WRITE(FULL ? 3'h7 : 3'h3)) memory (
         .clk, .reset, .rd_valid, .rd_ready, .rd_line, .rd_count, .rsp_valid, .rsp_data, .wr_valid, .wr_ready, .wr, .wr_marked, .wr_empty, .wr_urgent,
         .mem_cyc, .mem_stb, .mem_we, .mem_addr, .mem_sel, .mem_wdata, .mem_stall, .mem_ack, .mem_rdata, .idle(mem_idle)
     );
@@ -65,18 +73,6 @@ module g3d #(
     wire grad_valid, grad_ready, grad_last, grad_idle, grad_free;
     wire [31:0] grad_word;
     wire prim_quiet;                       // the clipper may still want its program
-    g3d_cp commands (
-        .clk, .reset, .host_valid(cmd_valid), .host_data(cmd_data), .host_pop(cmd_ready),
-        .rd_valid(rd_valid[RD_CP]), .rd_ready(rd_ready[RD_CP]), .rd_line(rd_line[RD_CP]), .rd_count(rd_count[RD_CP]),
-        .rsp_valid(rsp_valid[RD_CP]), .rsp_data(rsp_data[RD_CP]),
-        .state_valid, .state_addr, .state_data, .state_ready,
-        .draw_valid, .draw_prim, .draw_immediate, .draw_indexed, .draw_count, .draw_first, .draw_last_vertex, .draw_busy,
-        .index_valid, .index_data, .index_pop, .vertex_valid, .vertex_data, .vertex_pop,
-        .version, .version_used, .vtx, .clip_pc, .fetch_idle, .vs_idle(vs_idle && prim_quiet),
-        .ucode_we, .ucode_addr, .ucode_data, .const_we, .const_addr, .const_data,
-        .grad_valid, .grad_word, .grad_ready, .grad_last, .grad_idle, .grad_free, .idle(cp_idle)
-    );
-
     wire tri_valid, tri_ready, tri_grad, tri_rect, alloc_valid, slots_released, vs_done;
     wire fetch_tri_valid, fetch_released, fetch_done;
     wire [4*SLOTW-1:0] fetch_tri_slots;
@@ -95,17 +91,6 @@ module g3d #(
     wire [3:0][31:0] in_data;
     wire [8:0] start_pc;
     wire [5:0] start_present;
-    g3d_vfetch fetch (
-        .clk, .reset, .draw_valid, .draw_prim, .draw_immediate, .draw_indexed, .draw_count, .draw_first, .draw_last_vertex, .draw_busy,
-        .index_valid, .index_data, .index_pop, .vertex_valid, .vertex_data, .vertex_pop,
-        .draw_version(version), .vtx, .clip_pc, .version_used, .idle(fetch_idle),
-        .tri_valid(fetch_tri_valid), .tri_slots(fetch_tri_slots), .tri_version, .tri_left, .tri_left_version, .tri_ready, .vs_done(fetch_done), .vs_done_slot, .tri_consumed(fetch_released), .alloc_valid, .alloc_slot,
-        .rd_valid(rd_valid[RD_VTX]), .rd_ready(rd_ready[RD_VTX]), .rd_line(rd_line[RD_VTX]), .rd_count(rd_count[RD_VTX]),
-        .rsp_valid(rsp_valid[RD_VTX]), .rsp_data(rsp_data[RD_VTX]),
-        .clip_valid, .clip_take, .clip_slot, .clip_plane, .clip_version, .clip_data_valid, .clip_data_second, .clip_data_last, .clip_data_reg, .clip_data,
-        .clip_data_ready, .free_valid, .free_thread, .free_take, .in_we, .in_thread, .in_reg, .in_data, .tmp_we, .tmp_ready,
-        .start(vs_start), .start_ready(vs_start_ready), .start_thread, .start_pc, .start_rel, .start_slot, .start_present, .start_version
-    );
     wire vs_valid;
     wire [SLOTW-1:0] vs_slot;
     wire [2:0] vs_reg;
@@ -116,13 +101,48 @@ module g3d #(
     wire [2:0] eng_reg;
     wire [3:0] eng_mask;
     wire [3:0][31:0] eng_data;
-    g3d_vs engine (
-        .clk, .reset, .ucode_we, .ucode_addr, .ucode_data, .const_we, .const_addr, .const_data, .free_valid, .free_thread, .free_take,
-        .in_we, .in_thread, .in_reg, .in_data, .tmp_we, .tmp_ready, .tmp_reg(in_reg), .start(vs_start), .start_ready(vs_start_ready),
-        .start_thread, .start_pc, .start_rel, .start_slot, .start_present, .start_version,
-        .out_valid(eng_valid), .out_slot(eng_slot), .out_reg(eng_reg), .out_mask(eng_mask), .out_data(eng_data), .done(eng_done),
-        .done_slot(eng_done_slot), .idle(vs_idle)
-    );
+    if (FULL) begin : vertices
+        g3d_cp commands (
+            .clk, .reset, .host_valid(cmd_valid), .host_data(cmd_data), .host_pop(cmd_ready),
+            .rd_valid(rd_valid[RD_CP]), .rd_ready(rd_ready[RD_CP]), .rd_line(rd_line[RD_CP]), .rd_count(rd_count[RD_CP]),
+            .rsp_valid(rsp_valid[RD_CP]), .rsp_data(rsp_data[RD_CP]),
+            .state_valid, .state_addr, .state_data, .state_ready,
+            .draw_valid, .draw_prim, .draw_immediate, .draw_indexed, .draw_count, .draw_first, .draw_last_vertex, .draw_busy,
+            .index_valid, .index_data, .index_pop, .vertex_valid, .vertex_data, .vertex_pop,
+            .version, .version_used, .vtx, .clip_pc, .fetch_idle, .vs_idle(vs_idle && prim_quiet),
+            .ucode_we, .ucode_addr, .ucode_data, .const_we, .const_addr, .const_data,
+            .grad_valid, .grad_word, .grad_ready, .grad_last, .grad_idle, .grad_free, .idle(cp_idle)
+        );
+        g3d_vfetch fetch (
+            .clk, .reset, .draw_valid, .draw_prim, .draw_immediate, .draw_indexed, .draw_count, .draw_first, .draw_last_vertex, .draw_busy,
+            .index_valid, .index_data, .index_pop, .vertex_valid, .vertex_data, .vertex_pop,
+            .draw_version(version), .vtx, .clip_pc, .version_used, .idle(fetch_idle),
+            .tri_valid(fetch_tri_valid), .tri_slots(fetch_tri_slots), .tri_version, .tri_left, .tri_left_version, .tri_ready, .vs_done(fetch_done), .vs_done_slot, .tri_consumed(fetch_released), .alloc_valid, .alloc_slot,
+            .rd_valid(rd_valid[RD_VTX]), .rd_ready(rd_ready[RD_VTX]), .rd_line(rd_line[RD_VTX]), .rd_count(rd_count[RD_VTX]),
+            .rsp_valid(rsp_valid[RD_VTX]), .rsp_data(rsp_data[RD_VTX]),
+            .clip_valid, .clip_take, .clip_slot, .clip_plane, .clip_version, .clip_data_valid, .clip_data_second, .clip_data_last, .clip_data_reg, .clip_data,
+            .clip_data_ready, .free_valid, .free_thread, .free_take, .in_we, .in_thread, .in_reg, .in_data, .tmp_we, .tmp_ready,
+            .start(vs_start), .start_ready(vs_start_ready), .start_thread, .start_pc, .start_rel, .start_slot, .start_present, .start_version
+        );
+        g3d_vs engine (
+            .clk, .reset, .ucode_we, .ucode_addr, .ucode_data, .const_we, .const_addr, .const_data, .free_valid, .free_thread, .free_take,
+            .in_we, .in_thread, .in_reg, .in_data, .tmp_we, .tmp_ready, .tmp_reg(in_reg), .start(vs_start), .start_ready(vs_start_ready),
+            .start_thread, .start_pc, .start_rel, .start_slot, .start_present, .start_version,
+            .out_valid(eng_valid), .out_slot(eng_slot), .out_reg(eng_reg), .out_mask(eng_mask), .out_data(eng_data), .done(eng_done),
+            .done_slot(eng_done_slot), .idle(vs_idle)
+        );
+    end else begin : no_vertices
+        g3d_commands commands (
+            .clk, .reset, .host_valid(cmd_valid), .host_data(cmd_data), .host_pop(cmd_ready), .state_valid, .state_addr, .state_data, .state_ready,
+            .grad_valid, .grad_ready, .grad_last, .grad_idle, .idle(cp_idle)
+        );
+        assign grad_word = cmd_data;
+        assign {draw_valid, draw_busy, vs_start, vs_start_ready} = '0;
+        assign {eng_valid, eng_slot, eng_reg, eng_mask, eng_data, eng_done, eng_done_slot} = '0;
+        assign {fetch_tri_valid, fetch_tri_slots, tri_version, alloc_valid, alloc_slot, clip_take, clip_data_ready} = '0;
+        assign {vs_idle, fetch_idle} = '1;
+        assign {rd_valid[RD_CP], rd_line[RD_CP], rd_count[RD_CP], rd_valid[RD_VTX], rd_line[RD_VTX], rd_count[RD_VTX]} = '0;
+    end
     // Triangles with gradients, beside the vertices
     g3d_grad gradients (
         .clk, .reset, .word_valid(grad_valid), .word(grad_word), .word_ready(grad_ready), .word_last(grad_last), .idle(grad_idle), .free(grad_free),
@@ -149,7 +169,7 @@ module g3d #(
     wire [3:0] clear_what;
     wire [31:0] clear_from, clear_to, clear_color, clear_z, palette_data;
     wire [9:0] palette_addr;
-    g3d_prim primitives (
+    g3d_prim #(.FULL(FULL), .UNITS(UNITS)) primitives (
         .clk, .reset, .state_valid, .state_addr, .state_data, .state_ready, .tri_valid, .tri_slots, .tri_grad, .tri_rect, .tri_version, .tri_left, .tri_left_version, .tri_ready, .alloc_valid, .alloc_slot,
         .vs_valid, .vs_slot, .vs_reg, .vs_mask, .vs_data, .vs_done, .vs_done_slot,
         .clip_valid, .clip_take, .clip_slot, .clip_plane, .clip_version, .clip_data_valid, .clip_data_second, .clip_data_last, .clip_data_reg, .clip_data,
@@ -178,7 +198,7 @@ module g3d #(
     wire plane_t plane_a, plane_b;
     wire [7:0] plane_exp;
     wire rjob_t raster_job;
-    g3d_setup setup (
+    g3d_setup #(.FULL(FULL), .UNITS(UNITS)) setup (
         .clk, .reset, .job_valid, .job, .job_ready, .slots_released, .ctx_we, .ctx_id, .ctx_data(sctx),
         .vs_valid, .vs_slot, .vs_reg, .vs_mask, .vs_data, .vb_take, .vb_slot, .vb_reg, .vb_data,
         .plane_we_a, .plane_we_b, .plane_tri, .plane_pair, .plane_a, .plane_b, .plane_exp, .plane_steep, .tri_free,
@@ -204,7 +224,7 @@ module g3d #(
     assign z_state = ctx.z;
     assign surface = ctx.r.surface;
     wire [11:0] x1_up = 12'(clear_to[11:0]) + 12'd7, y1_up = 12'(clear_to[27:16]) + 12'd3;
-    g3d_z #(.STORE_BITS(STORE_BITS)) depth (
+    g3d_z #(.FULL(FULL), .STORE_BITS(STORE_BITS)) depth (
         .clk, .reset, .tile_valid, .tile, .tile_ready, .plane_we(plane_we_a && plane_pair == P_ZW), .plane_tri, .plane(plane_a), .plane_steep,
         .ctx_we, .ctx_id, .ctx(ctx.z), .quad_valid, .quad, .quad_ready, .late_valid, .late_mask,
         .flush_start, .flush_expand(clear_what[3]), .expand_x0(clear_from[11:3]), .expand_x1(x1_up[11:3]), .expand_y0(clear_from[27:18]),
@@ -214,15 +234,19 @@ module g3d #(
         .wr_valid(wr_valid[0]), .wr_ready(wr_ready[0]), .wr_line(wr[0].line), .wr_sel(wr[0].sel), .wr_data(wr[0].data), .wr_mark(wr[0].mark),
         .wr_marked(wr_marked[0]), .tile_kept, .looked_up(z_looked), .missed(z_missed), .tested, .tested_cov, .idle(z_idle)
     );
-    g3d_clear clear (
-        .clk, .reset, .start(clear_start), .what(clear_what[2:0]), .from(clear_from), .to(clear_to), .color(clear_color), .z(clear_z),
-        .surface, .zs(z_state), .done(clear_done), .clear_value, .store_we, .store_index, .store_data,
-        .wr_valid(wr_valid[2]), .wr_ready(wr_ready[2]), .wr(wr[2]), .wr_empty(wr_empty[2]), .wr_urgent
-    );
+    if (FULL) begin : clears
+        g3d_clear clear (
+            .clk, .reset, .start(clear_start), .what(clear_what[2:0]), .from(clear_from), .to(clear_to), .color(clear_color), .z(clear_z),
+            .surface, .zs(z_state), .done(clear_done), .clear_value, .store_we, .store_index, .store_data,
+            .wr_valid(wr_valid[2]), .wr_ready(wr_ready[2]), .wr(wr[2]), .wr_empty(wr_empty[2]), .wr_urgent
+        );
+    end else begin : no_clears
+        assign {clear_done, clear_value, store_we, store_index, store_data, wr_valid[2], wr[2], wr_urgent} = '0;
+    end
     wire cquad_valid, cquad_ready, pixel_valid, pixel_ready, color_idle;
     wire cquad_t cquad;
     wire pixel_t pixel;
-    g3d_color colour (
+    g3d_color #(.FULL(FULL)) colour (
         .clk, .reset, .quad_valid, .quad, .quad_ready, .cquad_valid, .cquad, .cquad_ready, .pixel_valid, .pixel, .pixel_ready,
         .ctx_we(pctx_we), .ctx_id(pctx_id), .ctx(pctx.r), .ctx_free, .late_valid, .late_mask, .flush_start, .flush_done(color_flushed),
         .rd_valid(rd_valid[RD_C]), .rd_ready(rd_ready[RD_C]), .rd_line(rd_line[RD_C]), .rd_count(rd_count[RD_C]), .rsp_valid(rsp_valid[RD_C]), .rsp_data(rsp_data[RD_C]),
@@ -244,20 +268,26 @@ module g3d #(
     wire [1:0] side_in_tex;
     wire [3:0][7:0][7:0] side_in_color;
     wire [9:0] side_count;
-    g3d_interp interpolate (
+    g3d_interp #(.FULL(FULL), .UNITS(UNITS)) interpolate (
         .clk, .reset, .plane_we_a, .plane_we_b, .plane_tri, .plane_pair, .plane_a, .plane_b, .plane_exp, .ctx_we(pctx_we), .ctx_id(pctx_id), .ctx(pctx), .tri_free,
         .fog_we, .fog_addr(palette_addr[5:0]), .fog_data(palette_data[15:0]), .quad_valid(cquad_valid), .quad(cquad), .quad_ready(cquad_ready),
         .tex_valid, .tex_ctx, .tex_cov, .tex_coord, .tex_w, .tex_exp, .tex_exp_q, .tex_exp_w, .tex_room, .tex_accept,
         .out_valid(side_in_valid), .out_quad(side_in_quad), .out_tex(side_in_tex), .out_color(side_in_color), .out_room(side_count < 10'd490), .idle(interp_idle)
     );
     for (genvar k = 0; k < 2; k++) begin : texture
-        g3d_tmu #(.UNIT(k)) tmu (
-            .clk, .reset, .ctx_we(pctx_we), .ctx_id(pctx_id), .ctx(pctx.t[k]), .palette_we(palette_we[k]), .palette_addr, .palette_data, .invalidate(texture_invalidate),
-            .in_room(tex_room[k]), .in_accept(tex_accept[k]), .in_valid(tex_valid[k]), .in_ctx(tex_ctx), .in_cov(tex_cov), .in_coord(tex_coord[k]),
-            .in_w(tex_w), .in_exp(tex_exp[k]), .in_exp_q(tex_exp_q[k]), .in_exp_w(tex_exp_w), .out_valid(texel_valid[k]), .out_texel(texel[k]), .out_factor(tex_factor[k]), .out_pop(texel_pop[k]),
-            .rd_valid(rd_valid[RD_T0 + k]), .rd_ready(rd_ready[RD_T0 + k]), .rd_line(rd_line[RD_T0 + k]), .rd_count(rd_count[RD_T0 + k]),
-            .rsp_valid(rsp_valid[RD_T0 + k]), .rsp_data(rsp_data[RD_T0 + k]), .looked_up(tex_looked[k]), .missed(tex_missed[k]), .idle(tmu_idle[k])
-        );
+        if (k < UNITS) begin : unit
+            g3d_tmu #(.FULL(FULL), .UNIT(k)) tmu (
+                .clk, .reset, .ctx_we(pctx_we), .ctx_id(pctx_id), .ctx(pctx.t[k]), .palette_we(palette_we[k]), .palette_addr, .palette_data, .invalidate(texture_invalidate),
+                .in_room(tex_room[k]), .in_accept(tex_accept[k]), .in_valid(tex_valid[k]), .in_ctx(tex_ctx), .in_cov(tex_cov), .in_coord(tex_coord[k]),
+                .in_w(tex_w), .in_exp(tex_exp[k]), .in_exp_q(tex_exp_q[k]), .in_exp_w(tex_exp_w), .out_valid(texel_valid[k]), .out_texel(texel[k]), .out_factor(tex_factor[k]), .out_pop(texel_pop[k]),
+                .rd_valid(rd_valid[RD_T0 + k]), .rd_ready(rd_ready[RD_T0 + k]), .rd_line(rd_line[RD_T0 + k]), .rd_count(rd_count[RD_T0 + k]),
+                .rsp_valid(rsp_valid[RD_T0 + k]), .rsp_data(rsp_data[RD_T0 + k]), .looked_up(tex_looked[k]), .missed(tex_missed[k]), .idle(tmu_idle[k])
+            );
+        end else begin : no_unit
+            assign {tex_room[k], texel_valid[k], texel[k], tex_factor[k], tex_looked[k], tex_missed[k]} = '0;
+            assign {rd_valid[RD_T0 + k], rd_line[RD_T0 + k], rd_count[RD_T0 + k]} = '0;
+            assign tmu_idle[k] = 1'b1;
+        end
     end
     // Colours wait for the texels.
     wire side_valid;
@@ -269,13 +299,24 @@ module g3d #(
     wire combine_ready;
     wire combine = side_valid && &(texel_valid | ~side_tex) && pixels_out < 7'd64 && combine_ready;
     assign texel_pop = {2{combine}} & side_tex;
-    g3d_bfifo #(.W($bits(cquad_t) + 2 + 256), .DEPTH(512)) side (
-        .clk, .reset, .push(side_in_valid), .din({side_in_quad, side_in_tex, side_in_color}), .pop(combine), .dout({side_quad, side_tex, side_color}),
+    // Without FULL the secondary colour is grey: it is stored once
+    localparam int CB = FULL ? 256 : 192;
+    logic [CB-1:0] side_in_bits;
+    wire [CB-1:0] side_bits;
+    if (FULL) begin : colours
+        assign side_in_bits = side_in_color;
+        assign side_color = side_bits;
+    end else for (genvar p = 0; p < 4; p++) begin : colours
+        assign side_in_bits[48*p +: 48] = {side_in_color[p][7:6], side_in_color[p][3:0]};
+        assign side_color[p] = {side_bits[48*p + 40 +: 8], {3{side_bits[48*p + 32 +: 8]}}, side_bits[48*p +: 32]};
+    end
+    g3d_bfifo #(.W($bits(cquad_t) + 2 + CB), .DEPTH(512)) side (
+        .clk, .reset, .push(side_in_valid), .din({side_in_quad, side_in_tex, side_in_bits}), .pop(combine), .dout({side_quad, side_tex, side_bits}),
         .valid(side_valid), .count(side_count)
     );
     wire combined_valid, combine_idle;
     wire pixel_t combined;
-    g3d_combine combiners (
+    g3d_combine #(.FULL(FULL), .UNITS(UNITS)) combiners (
         .clk, .reset, .ctx_we(pctx_we), .ctx_id(pctx_id), .ctx(pctx.c), .in_valid(combine), .in_ready(combine_ready), .in_quad(side_quad), .in_color(side_color), .in_texel(texel), .in_factor(tex_factor),
         .out_valid(combined_valid), .out(combined), .idle(combine_idle)
     );

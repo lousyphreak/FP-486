@@ -131,6 +131,58 @@ package g3d_pkg;
         logic [23:0] zoffset;
         logic [10:0] x0, y0, x1, y1;       // scissor, inclusive
     } sctx_t;
+    // ---------------------------------------------------- the Voodoo's part
+    // Without FULL (g3d.sv) the core has only what a Voodoo Graphics uses. All
+    // else in the state has a fixed value then. These functions stand behind
+    // every table that holds state, so that synthesis sees it and drops the
+    // logic. `units` is how many texture units there are.
+    function automatic zstate_t z_part(input zstate_t s, input logic full);
+        z_part = s;
+        if (!full) begin
+            {z_part.hiz, z_part.stencil, z_part.sfunc, z_part.sfail, z_part.zfail, z_part.zpass, z_part.sref, z_part.smask, z_part.swmask} = '0;
+            z_part.wide16 = 1'b1;
+        end
+    endfunction
+    function automatic tstate_t t_part(input tstate_t s, input logic full);
+        t_part = s;
+        if (!full) begin
+            {t_part.cube, t_part.proj, t_part.mip, t_part.maxlevel, t_part.wraps[1], t_part.wrapt[1]} = '0;
+            {t_part.voodoo, t_part.own_q} = '1;
+        end
+    endfunction
+    function automatic logic [7:0] arg_part(input logic [7:0] a);          // mapped: not at all, 1 - x, or -x with its sign
+        return {a[7], a[7], a[5:0]};
+    endfunction
+    function automatic cstate_t c_part(input cstate_t s, input logic full, input int units);
+        c_part = s;
+        if (!full) begin
+            for (int k = 0; k < 3; k++) begin
+                for (int j = 0; j < 4; j++) begin
+                    c_part.stage[k].rgbin[j] = arg_part(s.stage[k].rgbin[j]);
+                    c_part.stage[k].ain[j] = arg_part(s.stage[k].ain[j]);
+                end
+                {c_part.stage[k].rgbplus[7:5], c_part.stage[k].aplus[7:5]} = '0;
+                {c_part.stage[k].rgbout[19:12], c_part.stage[k].rgbout[7:0]} = '0;         // only the sum, as it is
+                {c_part.stage[k].aout[19:12], c_part.stage[k].aout[7:0]} = '0;
+            end
+            c_part.fin1[1:0] = '0;
+            c_part.factors = 1'b1;
+        end
+        if (units == 1) {c_part.stage[2], c_part.stages[1], c_part.tex[1]} = '0;
+    endfunction
+    function automatic rstate_t r_part(input rstate_t s, input logic full);
+        r_part = s;
+        if (!full) begin
+            {r_part.surface.wide, r_part.surface.rgb555} = '0;
+            {r_part.mask, r_part.matrix} = {{4{s.mask[0]}}, 1'b1};
+        end
+    endfunction
+    function automatic sctx_t s_part(input sctx_t s, input logic full, input int units);
+        s_part = s;
+        if (!full) {s_part.cull, s_part.flat, s_part.zoffset, s_part.rq} = {27'b0, s.tex};
+        if (units == 1) {s_part.tex[1], s_part.rq[1]} = '0;
+    endfunction
+
     typedef struct packed {                // work for the setup unit
         logic null_job;                    // no triangle, or a rejected one
         logic marker;                      // ends the context

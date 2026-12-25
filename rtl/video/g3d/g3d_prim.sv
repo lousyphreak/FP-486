@@ -13,7 +13,13 @@
 // The clipper cuts the polygon by one plane after the other
 // (Sutherland-Hodgman). New vertices are made by the vertex engine, with the
 // program at CLIP_PC, in ten slots of the vertex buffer kept for them.
-module g3d_prim (
+//
+// Without FULL all triangles are g3d_grad's: they are complete when they
+// come, and nothing is clipped or cleared.
+module g3d_prim #(
+    parameter bit FULL = 1,
+    parameter int UNITS = 2
+) (
     input  wire clk, reset,
     // State changes from the command processor, triangles from the index stage
     input  wire state_valid,
@@ -107,18 +113,19 @@ module g3d_prim (
 
     // ===================================================== vertex buffer
     // Of a vertex that is done the position is looked at once.
-    logic [(1 << SLOTW)-1:0] ready;
+    logic [(1 << SLOTW)-1:0] made;
+    wire [(1 << SLOTW)-1:0] ready = FULL ? made : '1;
     logic coded;
     logic [SLOTW-1:0] coded_slot;
     logic clip_alloc;
     logic [SLOTW-1:0] clip_alloc_slot;
     always_ff @(posedge clk)
-        if (reset) {ready, coded} <= '0;
+        if (reset) {made, coded} <= '0;
         else begin
             coded <= vs_done;
-            if (coded) ready[coded_slot] <= 1'b1;
-            if (alloc_valid) ready[alloc_slot] <= 1'b0;
-            if (clip_alloc) ready[clip_alloc_slot] <= 1'b0;
+            if (coded) made[coded_slot] <= 1'b1;
+            if (alloc_valid) made[alloc_slot] <= 1'b0;
+            if (clip_alloc) made[clip_alloc_slot] <= 1'b0;
         end
 
     // Outcodes: 4-0 clipping planes, 9-5 outside the view itself
@@ -155,7 +162,7 @@ module g3d_prim (
     logic [SLOTW-1:0] poly [10], fresh [10];     // the polygon, and the one being made
     logic [3:0] n, m, i;
     wire [SLOTW-1:0] pu = poly[i], pv = i + 4'd1 == n ? poly[0] : poly[i + 4'd1];
-    wire clipping = state >= C_WAIT;
+    wire clipping = FULL && state >= C_WAIT;
     wire [SLOTW-1:0] ra = clipping ? pu : qa, rb = clipping ? pv : qb;
     logic [9:0] oa, ob, oc;                // of the triangle in stage 1, or the edge
     wire t0_take;
@@ -220,7 +227,7 @@ module g3d_prim (
         // Which colours do the combiners read?
         next_sctx = '0;
         for (int k = 0; k < 3; k++)
-            if (2'(k) <= stages) begin
+            if (2'(k) <= stages && (k < 2 || UNITS == 2)) begin
                 b0 = r[k == 2 ? R_COMB2[5:0] : 6'h20 + 6'(4 * k)];
                 b1 = r[(k == 2 ? R_COMB2[5:0] : 6'h20 + 6'(4 * k)) + 6'd1];
                 for (int j = 2; j < 4; j++) begin
@@ -273,7 +280,7 @@ module g3d_prim (
     wire t0_ready = q_tri && ready[qa] && ready[qb] && ready[qc] && state == RUN;
     wire t1_done;
     assign t0_take = t0_ready && (!t1_valid || t1_done);
-    wire whole = no_clip || grad1 || rect1;
+    wire whole = !FULL || no_clip || grad1 || rect1;
     wire reject = !whole && (oa[9:5] & ob[9:5] & oc[9:5]) != 0;
     wire [4:0] planes1 = oa[4:0] | ob[4:0] | oc[4:0];
     wire clip = !whole && !reject && planes1 != 0;
@@ -301,7 +308,7 @@ module g3d_prim (
                                    prov: p1, c: poly[i + 4'd1], b: poly[i], a: poly[0]};
     end
     // (the last corners may still be in the vertex engine)
-    assign emit = state == C_EMIT && out_room && (n < 4'd3 || (ready[poly[0]] && ready[pu] && ready[pv]));
+    assign emit = clipping && state == C_EMIT && out_room && (n < 4'd3 || (ready[poly[0]] && ready[pu] && ready[pv]));
     g3d_fifo #(.W($bits(sjob_t)), .DEPTH(8)) out_queue (
         .clk, .reset, .push(send_marker || emit || issue), .din(out_job), .pop(job_ready), .dout(job), .valid(job_valid),
         .full(job_full), .count()
@@ -313,7 +320,7 @@ module g3d_prim (
     wire is_table = qr[SAW-1:8] != K_REG;
     // The caches only know tiles of the current surfaces: they are emptied
     // when one moves, or when its depth enters or leaves the tile store.
-    wire moves = !is_table && ((qr[5:0] < 6'd4 && r[qr[5:0]] != q[31:0]) || (qr[5:0] == R_RASTER[5:0] && q[5] != r[R_RASTER[5:0]][5]));
+    wire moves = !is_table && ((qr[5:0] < 6'd4 && r[qr[5:0]] != q[31:0]) || (FULL && qr[5:0] == R_RASTER[5:0] && q[5] != r[R_RASTER[5:0]][5]));
     logic clean, is_fence;                 // nothing drawn since the last flush
     wire special = is_table || qr[5:0] >= 6'h34 || moves;
     wire drained = !open && live == 0;
@@ -345,7 +352,7 @@ module g3d_prim (
     logic [1:0] lat;
     wire [2:0] vec = beat[3:1];
     wire [SLOTW-1:0] beat_slot = beat[0] ? src_out : src_in;
-    assign vb_take = state == C_JOB || state == C_DATA;
+    assign vb_take = clipping && (state == C_JOB || state == C_DATA);
     assign vb_slot = beat_slot;
     assign vb_reg = vec == 0 ? 3'd0 : vec + 3'd1;
     assign clip_data = vb_data;
@@ -411,7 +418,7 @@ module g3d_prim (
                     flush_start <= !clean;
                     clear_what <= '0;
                     state <= clean ? RUN : FLUSH;
-                end else if (qr[5:0] == 6'h34) begin
+                end else if (FULL && qr[5:0] == 6'h34) begin
                     clear_what <= q[3:0];
                     flush_start <= 1'b1;
                     state <= FLUSH;
@@ -426,7 +433,7 @@ module g3d_prim (
             // The caches are written back and emptied.
             FLUSH: if (flush_done && !flush_start) begin
                 texture_invalidate <= 1'b1;
-                if (clear_what[1:0] != 0) begin
+                if (FULL && clear_what[1:0] != 0) begin
                     clear_start <= 1'b1;
                     state <= CLEAR;
                 end else begin
@@ -436,7 +443,7 @@ module g3d_prim (
                 clean <= 1'b1;
             end
             CLEAR: if (clear_done && !clear_start) state <= RUN;
-
+            default: if (FULL) case (state)
             // The clip slots are free once the setup unit is through.
             C_WAIT: if (waiting == 0) begin
                 poly[0] <= a1;
@@ -510,6 +517,7 @@ module g3d_prim (
                 end
             end
             default: state <= RUN;
+            endcase
         endcase
         planes1_q <= state == RUN ? planes1 : planes1_q;
         if (reset) begin

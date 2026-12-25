@@ -2,13 +2,13 @@
 
 A 3dfx Voodoo Graphics (SST-1) for DOS and Windows programs that bring their own Glide. The registers, the frame buffer and the texture memory are those of the card. Behind them the [G3D core](../g3d/README.md) draws: this directory turns the card's register writes into the core's commands. The core has the Voodoo's own features for that, such as triangles given by gradients, the 16-bit depth formats, the fog table, its texture layout and formats, and its dither.
 
-Build it with `make bitstream G3D=1 VOODOO=1` and flash the BIOS of the same tree, which places the card. On the board, the 30 test programs of 3dfx's Glide, Tomb Raider (3dfx version) and Descent II (3dfx version 1.2) run and look right.
+It is part of the default build (`VOODOO=0` leaves it out), with only the part of the G3D core that it needs. Flash the BIOS of the same tree, which places the card. On the board, the 30 test programs of 3dfx's Glide, Tomb Raider (3dfx version) and Descent II (3dfx version 1.2) run and look right.
 
 | | |
 | --- | --- |
 | PCI | `00:05.0`, `121A:0001`, revision 2; 16 MiB at `E5000000h`; no interrupt |
 | Frame buffer | 4 MB: three colour buffers of up to 1024×768 and a depth buffer, 16 bits each |
-| Texture unit | one, with 4 MB (`TWO_TMUS` for two, tested only in simulation) |
+| Texture unit | one, with 4 MB (`VOODOO_TMUS=2` for two, tested only in simulation) |
 | FIFO | 65,536 writes: 512 in block RAM, the others in DDR3 |
 | Picture | through the ViRGE's display and scaler while the card is on, with the gamma table |
 
@@ -20,7 +20,7 @@ Build it with `make bitstream G3D=1 VOODOO=1` and flash the BIOS of the same tre
 | `voodoo_state.sv` | the core's registers for the Voodoo's modes; only those that changed are sent |
 | `voodoo_lfb.sv`, `voodoo_texture.sv`, `voodoo_ncc.sv`, `voodoo_float.sv` | pixel formats, texel addresses, NCC tables, number conversion |
 
-The Voodoo and the core's own interface ([`g3d_device.sv`](../g3d/g3d_device.sv)) share the core by turns. It is reset in between, so a program that uses the core directly has to set its registers again after the Voodoo has drawn.
+In builds with the whole core (`G3D=1`), the Voodoo and the core's own interface ([`g3d_device.sv`](../g3d/g3d_device.sv)) share the core by turns. It is reset in between, so a program that uses the core directly has to set its registers again after the Voodoo has drawn.
 
 ## What differs from the card
 
