@@ -14,7 +14,13 @@ module pci_tb (
     output wire         bm_selected, cd_selected, nic_selected, bm_io_enable, bm_master_enable, nic_io_enable,
     output wire [15:4]  bmiba,
     output wire [15:5]  nic_base,
-    output wire [7:0]   nic_irq_route, video_irq_route
+    output wire [7:0]   nic_irq_route, video_irq_route,
+    output wire         g3d_enable,
+    output wire [31:16] g3d_bar0,
+    output wire [31:25] g3d_bar1,
+    output wire         voodoo_enable,
+    output wire [31:24] voodoo_bar,
+    output wire [31:0]  voodoo_init
 );
     wire pci_cyc, pci_ack, bm_cyc;
     wire [31:0] pci_rdata;
@@ -86,10 +92,11 @@ module pci_tb (
             end
         end
     end
-    pci_config #(.VIDEO(1'b1)) chipset (
+    pci_config #(.VIDEO(1'b1), .G3D(1'b1), .VOODOO(1'b1)) chipset (
         .clk, .reset, .cyc(pci_cyc), .stb, .we, .addr(addr[2]), .sel, .wdata, .ack(pci_ack), .rdata(pci_rdata),
         .bmiba, .bm_io_enable, .bm_master_enable, .nic_base, .nic_io_enable, .nic_irq_route,
         .video_cfg_req, .video_cfg_we, .video_cfg_reg, .video_cfg_sel, .video_cfg_wdata,
-        .video_cfg_ack, .video_cfg_rdata, .video_irq_route
+        .video_cfg_ack, .video_cfg_rdata, .video_irq_route, .g3d_enable, .g3d_bar0, .g3d_bar1,
+        .voodoo_enable, .voodoo_bar, .voodoo_init
     );
 endmodule

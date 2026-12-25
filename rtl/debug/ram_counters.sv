@@ -14,7 +14,8 @@ module ram_counters #(
     input  wire         ram_stalled, ram_we,
     input  wire         perf_hit, perf_fill, perf_read_drain, perf_write_drain,
     input  wire         ddr_stb, ddr_offer, ddr_we, ddr_stall, ddr_ack, ddr_full_write,
-    input  wire         ddr_reply_we
+    input  wire         ddr_reply_we,
+    output wire [2:0]   cpu_cycles         // under way: RAM write, RAM read, to a device
 );
     // Count events one clock after they occur, so the counters add no logic
     // to the paths that produce them.
@@ -37,6 +38,7 @@ module ram_counters #(
     cpu_cycle_t cpu_cycle;
     wire cpu_cycle_t start_cycle = !ram_data_q ? OTHER : cpu_write_q ? RAM_WRITE : RAM_READ;
     wire cpu_cycle_t sampled_cycle = cycle_start_q ? start_cycle : cpu_cycle;
+    assign cpu_cycles = {cpu_cycle == RAM_WRITE, cpu_cycle == RAM_READ, cpu_cycle == OTHER};
     logic first_beat, bursting;
     logic [31:0] beat_clocks;
 

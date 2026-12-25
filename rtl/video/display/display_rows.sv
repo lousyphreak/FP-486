@@ -6,7 +6,7 @@
 module display_rows
     import display_pkg::*, view_pkg::*;
 #(
-    parameter bit WITH_HQ4X = 1, WITH_CRT = 1
+    parameter bit WITH_HQ4X = 1, WITH_CRT = 1, WITH_VOODOO = 0
 ) (
     input  wire clk, restart,
     input  wire hdmi_pkg::video_mode_t mode,
@@ -32,6 +32,7 @@ module display_rows
     input  wire request_ready,
     output logic [22:4] request_address,
     output wire [4:0] request_count,
+    output wire read_voodoo,
     input  wire reply,
     output wire [9:0] fill_address      // Where a reply goes in the line buffers
 );
@@ -141,6 +142,9 @@ module display_rows
     wire [7:0] run_left = blocks < 16 ? blocks[7:0] : 8'd16;
     assign request_count = to_border < run_left ? to_border[4:0] : run_left[4:0];
     assign request = blocks != 0 && !restart;
+    // The pointer's pattern is read before the settings are taken, when the
+    // picture before may still be the Voodoo's.
+    assign read_voodoo = WITH_VOODOO && active.voodoo && state != PATTERN;
     assign fill_address = state == PATTERN ? {returned[5], 4'b1111, returned[4:0]} : {buffer, returned};
 
     always_ff @(posedge clk) begin
@@ -212,7 +216,7 @@ module display_rows
                 row.cursor_on <= active.cursor_on && cursor_offset < 1024 &&
                                  scan >= active.cursor_start && scan <= active.cursor_end;
                 row.cursor_column <= cursor_offset[9:0];
-                row.pointer_on <= pointer.enable && packed_pixels && pointer_y < 64 && pointer_row < 64;
+                row.pointer_on <= pointer.enable && packed_pixels && !(WITH_VOODOO && active.voodoo) && pointer_y < 64 && pointer_row < 64;
                 row.pointer_row <= pointer_row[5:0];
                 state <= DONE;
                 // Scan lines of text and repeated rows are already there.

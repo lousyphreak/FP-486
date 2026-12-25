@@ -1,5 +1,5 @@
 set project_dir [file normalize [file join [file dirname [info script]] ..]]
-set rtl [lassign $argv video sc55 mt32 virge_3d virge_fifo]
+set rtl [lassign $argv video sc55 mt32 virge_3d virge_fifo g3d voodoo]
 
 foreach file $rtl {
     if {[file extension $file] eq ".v"} {
@@ -25,6 +25,8 @@ if {!$sc55} { lappend core_options -verilog_define NO_SC55 }
 if {!$mt32} { lappend core_options -verilog_define NO_MT32 }
 if {!$sc55 && !$mt32} { lappend core_options -verilog_define NO_SYNTH }
 if {!$virge_3d} { lappend core_options -verilog_define NO_VIRGE_3D }
+if {$g3d} { lappend core_options -verilog_define G3D }
+if {$voodoo} { lappend core_options -verilog_define VOODOO }
 synth_design -top qmtech_486 -part xc7k325tffg676-1 -generic VIRGE=[expr {$video eq "virge"}] -generic VIRGE_FIFO=$virge_fifo {*}$core_options
 reset_param general.maxThreads
 set_false_path -from [get_ports {pico_data[*]}]
@@ -69,6 +71,12 @@ set_max_delay -datapath_only $wb_period -from $opl_clock -to $wb_clock
 set ref_clock [get_clocks -of_objects [get_pins clocks/ref_clock_buffer/O]]
 set_max_delay -datapath_only $wb_period -from $ref_clock -to $wb_clock
 set_max_delay -datapath_only [get_property PERIOD $ref_clock] -from $wb_clock -to $ref_clock
+if {$g3d} {
+    # The counters' JTAG register (rtl/debug/g3d_counters_jtag.sv)
+    create_clock -name counters_shift -period 62.5 [get_pins -hier -filter {NAME =~ *counters/jtag/DRCK}]
+    create_clock -name counters_update -period 62.5 [get_pins -hier -filter {NAME =~ *counters/jtag/UPDATE}]
+    set_clock_groups -asynchronous -group [get_clocks {counters_shift counters_update}]
+}
 opt_design
 
 place_design

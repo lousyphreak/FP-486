@@ -13,6 +13,9 @@
 #define QMTECH_BMIBA 0xc000
 // The RTL8029AS (00:03.0): its I/O block and IRQ, through PIIX3 PIRQC.
 #define QMTECH_NIC_BASE 0xc100
+#define QMTECH_G3D_BASE0 0xe4000000 // behind the ViRGE's 64 MiB
+#define QMTECH_VOODOO_BASE 0xe5000000 // the Voodoo's 16 MiB
+#define QMTECH_G3D_BASE1 0xe6000000
 #define QMTECH_NIC_IRQ 11
 #define QMTECH_PIIX_PIRQC 0x62
 // The S3 ViRGE/DX (00:02.0) when the bitstream has it: BAR0's 64 MiB window

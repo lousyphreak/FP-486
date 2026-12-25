@@ -12,7 +12,17 @@ endif
 # Optional cores. The display and 2D engine do not require ViRGE 3D.
 SC55 ?= 1
 MT32 ?= 1
-VIRGE_3D ?= 1
+# The G3D core beside the ViRGE (rtl/video/g3d), experimental. It takes the
+# room of the ViRGE's own 3D engine.
+G3D ?= 0
+VIRGE_3D ?= $(if $(filter 1,$(G3D)),0,1)
+# A 3dfx Voodoo Graphics (rtl/video/voodoo) that draws with the G3D core.
+VOODOO ?= 0
+ifeq ($(VOODOO),1)
+ifneq ($(VIDEO)-$(G3D),virge-1)
+$(error VOODOO=1 needs G3D=1 and VIDEO=virge)
+endif
+endif
 OMITTED := $(if $(filter 0,$(SC55)),-no-sc55)$(if $(filter 0,$(MT32)),-no-mt32)
 ifeq ($(VIDEO)-$(VIRGE_3D),virge-0)
 OMITTED := $(OMITTED)-no-3d
@@ -24,6 +34,17 @@ $(error VIRGE_FIFO must be 16 or 4096)
 endif
 ifeq ($(VIDEO)-$(VIRGE_FIFO),virge-16)
 OMITTED := $(OMITTED)-fifo16
+endif
+ifeq ($(VIDEO)-$(G3D),virge-1)
+OMITTED := $(OMITTED)-g3d
+G3D_RTL := $(addprefix rtl/video/g3d/,g3d_pkg.sv g3d_util.sv g3d_fp.sv g3d_cp.sv g3d_vfetch.sv g3d_vs.sv g3d_grad.sv g3d_prim.sv g3d_setup.sv g3d_raster.sv \
+	g3d_z.sv g3d_color.sv g3d_interp.sv g3d_tmu.sv g3d_combine.sv g3d_clear.sv g3d_mem.sv g3d_counters.sv g3d.sv g3d_device.sv) rtl/debug/g3d_counters_jtag.sv
+G3D_TABLES := $(addprefix rtl/video/g3d/,g3d_sfu.mem g3d_rcp.mem g3d_trc.mem)
+endif
+ifeq ($(VOODOO),1)
+OMITTED := $(OMITTED)-voodoo
+VOODOO_PKG := rtl/video/voodoo/voodoo_pkg.sv
+VOODOO_RTL := $(VOODOO_PKG) $(filter-out $(VOODOO_PKG),$(sort $(wildcard rtl/video/voodoo/*.sv)))
 endif
 BITSTREAM := build/qmtech_486$(if $(filter vga,$(VIDEO)),-vga)$(OMITTED)/qmtech_486.bit
 OPL3_PKG := rtl/audio/opl3/opl3_pkg.sv
@@ -58,7 +79,7 @@ VIRGE_RTL := $(addprefix rtl/video/virge/,virge_pkg.sv virge_cdc.sv virge_fifo.s
 	virge_regs.sv virge_status.sv virge_cmd_dma.sv virge_s3d_regs.sv virge_s2d.sv \
 	$(if $(filter 1,$(VIRGE_3D)),virge_s3d_comb.sv virge_s3d_tags.sv virge_s3d_tex.sv virge_s3d.sv) \
 	virge_vga_regs.sv virge_vga_mem.sv virge_display.sv virge.sv)
-RTL += $(VIRGE_RTL)
+RTL += $(VIRGE_RTL) $(G3D_RTL) $(VOODOO_RTL)
 DDR3_RTL := $(addprefix UberDDR3/rtl/,ddr3_top.v ddr3_controller.v ddr3_phy.v)
 SEABIOS := firmware/seabios
 SEABIOS_OUT := $(abspath build/seabios)
@@ -70,7 +91,7 @@ FIRMWARE_IMAGE := build/bios/firmware$(if $(filter vga,$(VIDEO)),-vga).bin
 VIRGE_BIOS ?= rtl/video/virge/bios/virgedxdiamond.vbi
 FIRMWARE_OFFSET := 0xc00000
 
-.PHONY: all help clean test bios bitstream pico dos os2 win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate ring-test ring-mutate sb-test sb-mutate cache-test loader-test arbiter-test display-bandwidth-test vga-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
+.PHONY: all help clean test bios bitstream pico dos os2 win win-sim fp486-test midi-test mpu-test mpu-mutate dma-test dma-mutate ring-test ring-mutate sb-test sb-mutate cache-test loader-test arbiter-test display-bandwidth-test vga-test voodoo-display-test resampler-test sb-resampler-test mixer-test media-keys-test pci-test pic-test net-test synth-test ide-test ide-mutate sd-host-test fdc-test fdc-mutate
 .PHONY: pico-link program flash flash-firmware FORCE
 
 all: bios
@@ -81,10 +102,14 @@ help:
 		'  bios            Build SeaBIOS + video BIOS firmware image (VIDEO=virge|vga)' \
 		'  bitstream       Build CD-ROM firmware + Kintex-7 FPGA bitstream (Vivado)' \
 		'                   Set SC55=0, MT32=0 or VIRGE_3D=0 to omit individual cores,' \
-		'                   VIRGE_FIFO=16 for the original ViRGE FIFO depth' \
+		'                   VIRGE_FIFO=16 for the original ViRGE FIFO depth,' \
+		'                   G3D=1 to add the experimental G3D core (without VIRGE_3D),' \
+		'                   G3D=1 VOODOO=1 for a Voodoo Graphics that draws with it' \
 		'  pico            Build Raspberry Pi Pico 2 W firmware (build/pico/fp486.uf2)' \
 		'  dos             Build FP486.EXE DOS utility (Open Watcom)' \
 		'  rambench        Build RAMBENCH.EXE memory benchmark (Open Watcom + NASM)' \
+		'  g3dtest         Build G3DTEST.EXE and G3DTEST.DAT, the board test of the G3D core' \
+		'  g3d-test        Test the G3D core against its model' \
 		'  os2             Build FP486PM.EXE + FP486PM.IMG OS/2 Warp utility (Open Watcom)' \
 		'  win             Build FP486W.EXE + FP486W.IMG Windows 95/98 utility (Open Watcom)' \
 		'  program         Load bitstream into FPGA SRAM via openFPGALoader' \
@@ -97,7 +122,7 @@ help:
 clean:
 	rm -rf build
 
-test: loader-test dma-test ring-test arbiter-test display-bandwidth-test vga-test cache-test pci-test pic-test net-test midi-test mpu-test sb-test \
+test: loader-test dma-test ring-test arbiter-test display-bandwidth-test vga-test voodoo-display-test cache-test pci-test pic-test net-test midi-test mpu-test sb-test \
       resampler-test sb-resampler-test mixer-test media-keys-test ide-test sd-host-test fdc-test \
       cd-fw-native-test cd-test fp486-test
 
@@ -109,7 +134,7 @@ bitstream: $(BITSTREAM)
 WATCOM ?= /opt/watcom
 dos: build/dos/FP486.EXE
 
-.PHONY: rambench
+.PHONY: rambench g3d-test g3dtest
 rambench: build/dos/RAMBENCH.EXE
 
 build/dos/RAMBENCH.EXE: firmware/dos/rambench.c firmware/dos/ramloops.asm
@@ -651,8 +676,20 @@ $(DISPLAY_TB)/obj/display_bandwidth: $(DISPLAY_TB_RTL) $(DDR3_RTL) rtl/memory/ub
 
 # The board's VGA and the HDMI output with its port. The ViRGE's display is the reference.
 VGA_TB_RTL := rtl/board/memory_map_pkg.sv rtl/memory/ddr_write_buffer.sv \
-	$(filter rtl/video/%,$(filter-out $(VIRGE_RTL) rtl/video/vga_pacer.sv rtl/video/video_virge.sv,$(RTL))) \
+	$(filter rtl/video/%,$(filter-out $(VIRGE_RTL) $(G3D_RTL) $(VOODOO_RTL) rtl/video/vga_pacer.sv rtl/video/video_virge.sv,$(RTL))) \
 	rtl/video/virge/virge_pkg.sv rtl/video/virge/virge_display.sv
+
+# The Voodoo's picture on the HDMI output, in place of the ViRGE's
+VOODOO_DISPLAY_TB_RTL := $(HDMI_PKG) $(DISPLAY_PKG) rtl/video/virge/virge_pkg.sv $(filter rtl/video/%,$(filter-out $(HDMI_PKG) $(DISPLAY_PKG) \
+	rtl/video/virge/virge_pkg.sv $(G3D_RTL) $(VOODOO_RTL) rtl/video/vga_display.sv rtl/video/vga_memory.sv \
+	rtl/video/vga_registers.sv rtl/video/vesa_registers.sv rtl/video/vga_pacer.sv,$(RTL)))
+voodoo-display-test: build/voodoo-display-tb/voodoo_display
+	printf "+part=%s\n" 1 2 3 4 5 6 | xargs -P $(JOBS) -L 1 $<
+
+build/voodoo-display-tb/voodoo_display: $(VOODOO_DISPLAY_TB_RTL) rtl/video/sim/voodoo_display_tb.sv
+	mkdir -p $(@D)
+	+verilator --binary -j $(JOBS) -O3 --timescale 1ns/1ps -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN -Wno-BLKANDNBLK -CFLAGS -O2 -MAKEFLAGS OPT_FAST=-O2 \
+	    --top-module voodoo_display_tb --Mdir $(@D) -o $(@F) $^
 
 vga-test: build/vga-tb/vga_display
 	$<
@@ -699,6 +736,14 @@ build/net-tb/Vnet_tb: $(NET_TB_RTL) rtl/io/sim/net_tb.cpp
 	@mkdir -p $(@D)
 	+verilator --cc --exe --build -j $(JOBS) --top-module net_tb --Mdir $(@D) -Wno-fatal -Wno-lint -Wno-style \
 	    -CFLAGS "-O2 -std=c++20" $(NET_TB_RTL) $(abspath rtl/io/sim/net_tb.cpp)
+
+# The G3D core against its model, a few minutes; and what tests it on the
+# board: G3DTEST.EXE (Open Watcom) with the recording it replays
+g3d-test:
+	$(MAKE) -C rtl/video/g3d/sim B=$(abspath build/g3d) test
+
+g3dtest:
+	$(MAKE) -C rtl/video/g3d/sim B=$(abspath build/g3d) WATCOM=$(WATCOM) board
 
 pci-test: build/pci-tb/Vpci_tb
 	printf "%s 200000\n" 1 2 3 4 | xargs -P 4 -L 1 $<
@@ -835,11 +880,11 @@ ROUTED := $(dir $(BITSTREAM))routed.dcp
 $(BITSTREAM): $(ROUTED) tools/bitstream.tcl
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/bitstream.tcl
 
-$(ROUTED): $(RTL) $(DDR3_RTL) rtl/memory/uberddr3-100.patch constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/messages.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem
+$(ROUTED): $(RTL) $(DDR3_RTL) rtl/memory/uberddr3-100.patch constraints/pins.xdc constraints/ddr3_pins.xdc constraints/hdmi_pins_pico.xdc constraints/pico_link.xdc constraints/cpu_timing.tcl constraints/cpu_placement.tcl tools/build.tcl tools/messages.tcl Makefile rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem $(G3D_TABLES)
 	mkdir -p "$(@D)/ddr3"
-	cp rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem "$(@D)/"
+	cp rtl/audio/synth_resampler.mem rtl/audio/sb_resampler.mem build/cdrom/cdrom_firmware.mem $(G3D_TABLES) "$(@D)/"
 	cp $(DDR3_RTL) "$(@D)/ddr3/"
 	patch -d "$(@D)/ddr3" -p1 --batch --fuzz=0 < rtl/memory/uberddr3-100.patch
 	cd "$(@D)" && $(VIVADO) -mode batch -source ../../tools/build.tcl -tclargs \
-	    "$(VIDEO)" "$(SC55)" "$(MT32)" "$(VIRGE_3D)" "$(VIRGE_FIFO)" $(foreach file,$(RTL),"$(abspath $(file))") \
+	    "$(VIDEO)" "$(SC55)" "$(MT32)" "$(VIRGE_3D)" "$(VIRGE_FIFO)" "$(G3D)" "$(VOODOO)" $(foreach file,$(RTL),"$(abspath $(file))") \
 	    $(addprefix ddr3/,$(notdir $(DDR3_RTL)))

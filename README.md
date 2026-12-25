@@ -88,6 +88,10 @@ ViRGE BIOS. The PCI ID stays the same, so use software rendering for 3D.
 `VIRGE_FIFO=16` gives the ViRGE the original chip's 16-entry S3d FIFO instead
 of 4096, for software that depends on its pacing. It has its own build
 directory too.
+`G3D=1` adds the experimental [G3D core](rtl/video/g3d/README.md), a
+GeForce-class 3D pipeline with hardware transform and lighting, in place of the
+ViRGE's 3D engine. `G3D=1 VOODOO=1` also adds a
+[3dfx Voodoo Graphics](rtl/video/voodoo/README.md) that draws with this core.
 With both synths omitted, ports `530h–53Fh` report no synth host.
 With one omitted, FP486 rejects images for that family before uploading.
 

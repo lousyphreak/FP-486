@@ -10,6 +10,8 @@
 // the NIC's 32-byte block at BAR0, below the bus master's. Accesses to the
 // ViRGE (00:02.0) go to the testbench's stand-in for its configuration
 // space, whose replies come late; PIRQB (61h) must reach video_irq_route.
+// The G3D core (00:04.0) has a header, command bits and two memory BARs, the
+// Voodoo (00:05.0) one command bit, one memory BAR and initEnable at 40h.
 #include "Vpci_tb.h"
 #include <cinttypes>
 #include <cstdint>
@@ -26,13 +28,17 @@ static unsigned rnd(unsigned n) { return rng() % n; }
 static bool chance(int percent) { return (int)rnd(100) < percent; }
 
 // The model.
-enum { HOST, ISA, IDE, NIC, NONE, VGA };
+enum { HOST, ISA, IDE, NIC, NONE, VGA, ACCEL, VOODOO };
 static bool enable;
 static uint32_t caddr;  // bits 23:2 of the address register, in place
 static uint8_t ide_command;
 static uint16_t bar;    // bits 15:4, in place
 static uint8_t nic_command, nic_line;
 static uint16_t nic_bar;  // bits 15:5, in place
+static uint8_t g3d_command, g3d_line;
+static uint32_t g3d_bar0, g3d_bar1;
+static uint8_t voodoo_command;
+static uint32_t voodoo_bar, voodoo_init;
 static uint32_t scratch[4][16];
 static uint32_t video_space[64];
 
@@ -50,6 +56,10 @@ static void model_reset() {
     bar = 0;
     nic_command = nic_line = 0;
     nic_bar = 0;
+    g3d_command = g3d_line = 0;
+    g3d_bar0 = g3d_bar1 = 0;
+    voodoo_command = 0;
+    voodoo_bar = voodoo_init = 0;
     for (int f = 0; f < 4; f++)
         for (int r = 0; r < 16; r++) scratch[f][r] = scratch_default(f, r);
     for (int r = 0; r < 64; r++) video_space[r] = 0x53330000u | r;
@@ -63,6 +73,8 @@ static int target() {
     if (dev == 1 && fn == 1) return IDE;
     if (dev == 3 && fn == 0) return NIC;
     if (dev == 2 && fn == 0) return VGA;
+    if (dev == 4 && fn == 0) return ACCEL;
+    if (dev == 5 && fn == 0) return VOODOO;
     return NONE;
 }
 
@@ -71,6 +83,17 @@ static uint32_t config_read() {
     unsigned r = caddr >> 2 & 63;
     if (f == NONE) return ~0u;
     if (f == VGA) return video_space[r];
+    if (f == ACCEL) {
+        if (r == 0 || r == 0xb) return 0x473310ee;
+        if (r == 1) return 0x02800000u | g3d_command;
+        if (r == 2) return 0x03800001;
+        if (r == 4) return g3d_bar0;
+        if (r == 5) return g3d_bar1;
+        if (r == 0xf) return g3d_line;
+        return 0;
+    }
+    if (f == VOODOO)
+        return r == 0 ? 0x0001121a : r == 1 ? voodoo_command : r == 2 ? 0x04000002 : r == 4 ? voodoo_bar : r == 0x10 ? voodoo_init : 0;
     if (r >= 0x10 && r < 0x20) return scratch[f][r & 15];
     static const uint32_t host[] = {0x12378086, 0x02800006, 0x06000002, 0};
     static const uint32_t isa[] = {0x70008086, 0x02800007, 0x06010000, 0x00800000};
@@ -101,6 +124,19 @@ static void config_write(unsigned sel, uint32_t value) {
                 video_space[r] &= ~(0xffu << 8 * lane);
                 video_space[r] |= value & 0xffu << 8 * lane;
             }
+    } else if (f == ACCEL) {
+        uint32_t lanes = 0;
+        for (int lane = 0; lane < 4; lane++) if (sel >> lane & 1) lanes |= 0xffu << 8 * lane;
+        if (r == 1 && (sel & 1)) g3d_command = value & 3;
+        if (r == 4) g3d_bar0 = ((g3d_bar0 & ~lanes) | (value & lanes)) & 0xffff0000;
+        if (r == 5) g3d_bar1 = ((g3d_bar1 & ~lanes) | (value & lanes)) & 0xfe000000;
+        if (r == 0xf && (sel & 1)) g3d_line = value;
+    } else if (f == VOODOO) {
+        uint32_t lanes = 0;
+        for (int lane = 0; lane < 4; lane++) if (sel >> lane & 1) lanes |= 0xffu << 8 * lane;
+        if (r == 1 && (sel & 1)) voodoo_command = value & 2;
+        if (r == 4) voodoo_bar = ((voodoo_bar & ~lanes) | (value & lanes)) & 0xff000000;
+        if (r == 0x10) voodoo_init = ((voodoo_init & ~lanes) | (value & lanes)) & 0xffff0fff;
     } else if (r >= 0x10 && r < 0x20) {
         for (int lane = 0; lane < 4; lane++)
             if (sel >> lane & 1) {
@@ -204,6 +240,10 @@ static void access(uint16_t port, unsigned sel, bool we, uint32_t value) {
           t.nic_irq_route == (scratch[ISA][8] >> 16 & 0xff) && t.video_irq_route == (scratch[ISA][8] >> 8 & 0xff),
           "NIC outputs: base %03x io %d route %02x, model %03x %d %02x", t.nic_base, t.nic_io_enable,
           t.nic_irq_route, nic_bar >> 5, nic_command & 1, scratch[ISA][8] >> 16 & 0xff);
+    CHECK(t.g3d_enable == (g3d_command >> 1) && t.g3d_bar0 == g3d_bar0 >> 16 && t.g3d_bar1 == g3d_bar1 >> 25,
+          "G3D outputs: %d %04x %02x", t.g3d_enable, t.g3d_bar0, t.g3d_bar1);
+    CHECK(t.voodoo_enable == (voodoo_command >> 1) && t.voodoo_bar == voodoo_bar >> 24 && t.voodoo_init == voodoo_init,
+          "Voodoo outputs: %d %02x %08x", t.voodoo_enable, t.voodoo_bar, t.voodoo_init);
 }
 
 static unsigned random_lanes() {
@@ -213,7 +253,7 @@ static unsigned random_lanes() {
 
 static uint32_t random_address() {
     uint32_t bus = chance(90) ? 0 : rnd(256);
-    uint32_t dev = chance(80) ? (chance(70) ? rnd(2) : 2 + rnd(2)) : rnd(32);
+    uint32_t dev = chance(80) ? (chance(70) ? rnd(2) : 2 + rnd(4)) : rnd(32);
     uint32_t fn = chance(80) ? rnd(2) : rnd(8);
     uint32_t reg = chance(30) ? rnd(4) : chance(30) ? 8 : chance(60) ? 0x10 + rnd(16) : rnd(64);
     return (chance(90) ? 0x80000000u : 0) | (uint32_t)rnd(128) << 24 * chance(10) | bus << 16 | dev << 11 | fn << 8 |

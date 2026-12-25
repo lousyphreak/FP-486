@@ -35,8 +35,19 @@
 // port, held until video_cfg_ack, and the reply waits for it. Its INTA
 // reaches the PIC through PIRQB (61h), as on the i440FX boards' slot 2:
 // video_irq_route.
+//
+// With G3D, 00:04.0 is the G3D core (g3d_device), a display controller of
+// class 038000 without I/O or an interrupt: command bit 1 enables its memory,
+// BAR0 is 64 KiB, BAR1 32 MiB.
+//
+// With VOODOO, 00:05.0 is a 3dfx Voodoo Graphics (IDs 121A:0001, revision 2,
+// class 040000) without an interrupt: command bit 1 enables its memory, BAR0
+// is 16 MiB, and 40h is initEnable, whose bits 15-12 read as 0. Everything
+// else reads 0, as in 86Box; bus snooping and cfgStatus are not there.
 module pci_config #(
-    parameter bit VIDEO = 1'b0
+    parameter bit VIDEO = 1'b0,
+    parameter bit G3D = 1'b0,
+    parameter bit VOODOO = 1'b0
 ) (
     input  wire         clk, reset,
     input  wire         cyc, stb, we,
@@ -57,9 +68,15 @@ module pci_config #(
     output wire [31:0]  video_cfg_wdata,
     input  wire         video_cfg_ack,
     input  wire [31:0]  video_cfg_rdata,
-    output wire [7:0]   video_irq_route
+    output wire [7:0]   video_irq_route,
+    output wire         g3d_enable,
+    output wire [31:16] g3d_bar0,
+    output wire [31:25] g3d_bar1,
+    output wire         voodoo_enable,
+    output wire [31:24] voodoo_bar,
+    output wire [31:0]  voodoo_init
 );
-    localparam logic [2:0] HOST = 0, ISA = 1, IDE = 2, NIC = 3, NONE = 4, VGA = 5;
+    localparam logic [2:0] HOST = 0, ISA = 1, IDE = 2, NIC = 3, NONE = 4, VGA = 5, ACCEL = 6, GLIDE = 7;
 
     logic config_enable = 1'b0;
     logic [23:2] config_addr = '0;
@@ -68,6 +85,13 @@ module pci_config #(
     logic [1:0] nic_command = '0;
     logic [15:5] bar0 = '0;
     logic [7:0] nic_line = '0;
+    logic [1:0] g3d_command = '0;
+    logic [31:16] g3d_base0 = '0;
+    logic [31:25] g3d_base1 = '0;
+    logic [7:0] g3d_line = '0;
+    logic voodoo_command = 1'b0;
+    logic [31:24] voodoo_base = '0;
+    logic [31:0] init_enable = '0;
     // 40h-7Fh of the four functions in distributed RAM, which has no reset:
     // a dword not written since reset reads its reset value, and its first
     // write fills the lanes it leaves with that value.
@@ -82,6 +106,12 @@ module pci_config #(
     assign nic_io_enable = nic_command[0];
     assign nic_irq_route = pirqc;
     assign video_irq_route = pirqb;
+    assign g3d_enable = G3D && g3d_command[1];
+    assign g3d_bar0 = g3d_base0;
+    assign g3d_bar1 = g3d_base1;
+    assign voodoo_enable = VOODOO && voodoo_command;
+    assign voodoo_bar = voodoo_base;
+    assign voodoo_init = init_enable;
 
     // Reset values of 40h-7Fh, per function and dword.
     function automatic logic [31:0] scratch_default(input logic [2:0] f, input logic [3:0] r);
@@ -117,7 +147,9 @@ module pci_config #(
                         device == 1 && func == 0 ? ISA :
                         device == 1 && func == 1 ? IDE :
                         device == 3 && func == 0 ? NIC :
-                        VIDEO && device == 2 && func == 0 ? VGA : NONE;
+                        VIDEO && device == 2 && func == 0 ? VGA :
+                        G3D && device == 4 && func == 0 ? ACCEL :
+                        VOODOO && device == 5 && func == 0 ? GLIDE : NONE;
 
     function automatic logic [31:0] header(input logic [2:0] t, input logic [5:0] r);
         case (t)
@@ -149,11 +181,28 @@ module pci_config #(
                 6'h0f: return {16'h0000, 8'h01, nic_line};
                 default: return '0;
             endcase
+            ACCEL: case (r)
+                6'h00, 6'h0b: return 32'h4733_10ee;
+                6'h01: return {16'h0280, 14'h0, g3d_command};
+                6'h02: return 32'h0380_0001;
+                6'h04: return {g3d_base0, 16'h0};
+                6'h05: return {g3d_base1, 25'h0};
+                6'h0f: return {24'h0, g3d_line};
+                default: return '0;
+            endcase
+            GLIDE: case (r)
+                6'h00: return 32'h0001_121a;
+                6'h01: return {30'h0, voodoo_command, 1'b0};
+                6'h02: return 32'h0400_0002;
+                6'h04: return {voodoo_base, 24'h0};
+                6'h10: return init_enable;
+                default: return '0;
+            endcase
             default: return '1;
         endcase
     endfunction
 
-    wire in_scratch = register[5:4] == 2'b01 && target != VGA;
+    wire in_scratch = register[5:4] == 2'b01 && target < NONE;
     wire [5:0] scratch_index = {target[1:0], register[3:0]};
     wire [31:0] scratch_reset = scratch_default(target, register[3:0]);
     wire [31:0] scratch_word = written[scratch_index] ? scratch[scratch_index] : scratch_reset;
@@ -183,6 +232,8 @@ module pci_config #(
             nic_command <= '0;
             bar0 <= '0;
             nic_line <= '0;
+            {g3d_command, g3d_base0, g3d_base1, g3d_line} <= '0;
+            {voodoo_command, voodoo_base, init_enable} <= '0;
             written <= '0;
             pirqc <= 8'h80;
             pirqb <= 8'h80;
@@ -226,6 +277,23 @@ module pci_config #(
                         end
                         if (register == 6'h0f && sel[0])
                             nic_line <= wdata[7:0];
+                    end else if (target == ACCEL) begin
+                        if (register == 6'h01 && sel[0]) g3d_command <= wdata[1:0];
+                        if (register == 6'h04) begin
+                            if (sel[2]) g3d_base0[23:16] <= wdata[23:16];
+                            if (sel[3]) g3d_base0[31:24] <= wdata[31:24];
+                        end
+                        if (register == 6'h05 && sel[3]) g3d_base1 <= wdata[31:25];
+                        if (register == 6'h0f && sel[0]) g3d_line <= wdata[7:0];
+                    end else if (VOODOO && target == GLIDE) begin
+                        if (register == 6'h01 && sel[0]) voodoo_command <= wdata[1];
+                        if (register == 6'h04 && sel[3]) voodoo_base <= wdata[31:24];
+                        if (register == 6'h10) begin
+                            if (sel[0]) init_enable[7:0] <= wdata[7:0];
+                            if (sel[1]) init_enable[11:8] <= wdata[11:8];
+                            if (sel[2]) init_enable[23:16] <= wdata[23:16];
+                            if (sel[3]) init_enable[31:24] <= wdata[31:24];
+                        end
                     end
                 end
             end

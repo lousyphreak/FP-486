@@ -187,6 +187,7 @@ module vga_display #(
         .font_select({ddr_sel[14], ddr_sel[10], ddr_sel[6], ddr_sel[2]}),
         .font_data({ddr_wdata[112 +: 8], ddr_wdata[80 +: 8], ddr_wdata[48 +: 8], ddr_wdata[16 +: 8]}),
         .crt_write, .crt_address, .crt_data,
+        .taken(), .read_voodoo(), .gamma_write(1'b0), .gamma_address('0), .gamma_data('0),
         .pixel_clk, .pixel_reset, .cx, .cy, .rgb(core_rgb), .frame(),
         .palette_index(pixel_index), .palette_color(pixel_color)
     );

@@ -32,7 +32,7 @@ Each controller buffers one 16-byte line. Reads from memory are served from a fe
 
 ## PCI Chipset
 
-Software sees an Intel i440FX host bridge (`00:00.0`), PIIX3 ISA bridge (`00:01.0`) and IDE controller (`00:01.1`), the ViRGE/DX (`00:02.0`), and the RTL8029AS network card (`00:03.0`) via configuration mechanism #1 at `CF8h`/`CFCh` ([`rtl/bus/pci_config.sv`](../rtl/bus/pci_config.sv))—the same chipset layout QEMU and 86Box present.
+Software sees an Intel i440FX host bridge (`00:00.0`), PIIX3 ISA bridge (`00:01.0`) and IDE controller (`00:01.1`), the ViRGE/DX (`00:02.0`), and the RTL8029AS network card (`00:03.0`; builds with `G3D=1` add the [G3D core](../rtl/video/g3d/README.md) as `00:04.0`, and with `VOODOO=1` a Voodoo Graphics as `00:05.0`) via configuration mechanism #1 at `CF8h`/`CFCh` ([`rtl/bus/pci_config.sv`](../rtl/bus/pci_config.sv))—the same chipset layout QEMU and 86Box present.
 
 - The IDE function's BAR4 places the 16-byte SFF-8038i bus-master block (`C000h` under SeaBIOS), enabled via its command register (bit 0 I/O, bit 2 bus master). SeaBIOS enables both primary (`40h`) and secondary (`42h`) IDE decode bits in PIIX3 config, programs PIIX3's Edge/Level Control Registers (`4D0h`/`4D1h`, implemented in [`rtl/io/dual_pic.sv`](../rtl/io/dual_pic.sv)) for routed PCI IRQs, exposes the PCI BIOS (`INT 1Ah B1xxh`), uses DMA for its own disk I/O outside V86 mode (Windows/EMM386), and issues `SET FEATURES` for the highest Ultra DMA mode so DOS drivers like `UIDE` / `UHDD` accept the drive. Legacy IDE ports remain decoded regardless of timing registers; registers `40h–7Fh` are plain read/write storage with chip reset values.
 - The IDE bus master shares the 16-byte line port with ISA DMA line by line, snooping the 486's cache once per line. Its PRD table and buffers may lie anywhere in the 4 GiB space (memory past RAM reads as `FFh` and drops writes).
@@ -48,6 +48,10 @@ The default build instantiates an S3 ViRGE/DX (86C375) PCI 2D/3D accelerator at 
 The ViRGE's command DMA reads its ring straight from DDR3, past the CPU's caches. [`rtl/bus/ring_guard.sv`](../rtl/bus/ring_guard.sv) makes the ring write-through in the 486's L1, snoops out lines the L1 held before and empties the RAM cache's write buffer before the ViRGE reads up to a new write pointer.
 
 Programs see vertical retrace synchronized to HDMI in every mode so page-flipping games do not tear. For DOS games paced to VGA's 70 Hz text/320×200 retrace, `FP486 VIDEO /70` (bit 0 of port `528h`) gives faster modes their native retrace rate until `FP486 VIDEO /60` or reset. Modes at least 1280 pixels wide have square pixels on the HDMI frame, and a mode of its size displays 1:1. All others are shown as 4:3.
+
+### Voodoo Graphics (`G3D=1 VOODOO=1`)
+
+SeaBIOS maps the 16 MiB of the Voodoo (`121A:0001`, `00:05.0`) at `E5000000`. It has no interrupt. Its picture goes through the ViRGE's display ([`rtl/video/video_virge.sv`](../rtl/video/video_virge.sv)): while the Voodoo is on, the output shows its 16-bit buffer as 4:3 in the current HDMI mode, with the same filters. The colours go through the Voodoo's gamma table of 33 entries before they are scaled. The switch between the two cards and the picture's size take effect with the next frame, so no frame shows parts of both. A new buffer address counts from the next row that is read: in the blanking, that is a new frame, and otherwise the picture tears at that row, as on the card.
 
 ### Legacy VGA/VESA (`VIDEO=vga`)
 

@@ -59,6 +59,17 @@ qmtech_pci_setup(void)
             virge = 1;
             continue;
         }
+        if (pci->vendor == 0x10ee && pci->device == 0x4733) { // the G3D core
+            pci_config_writel(pci->bdf, PCI_BASE_ADDRESS_0, QMTECH_G3D_BASE0);
+            pci_config_writel(pci->bdf, PCI_BASE_ADDRESS_1, QMTECH_G3D_BASE1);
+            pci_config_writew(pci->bdf, PCI_COMMAND, PCI_COMMAND_MEMORY);
+            continue;
+        }
+        if (pci->vendor == 0x121a && pci->device == 0x0001) { // the Voodoo
+            pci_config_writel(pci->bdf, PCI_BASE_ADDRESS_0, QMTECH_VOODOO_BASE);
+            pci_config_writew(pci->bdf, PCI_COMMAND, PCI_COMMAND_MEMORY);
+            continue;
+        }
         if (pci->vendor == PCI_VENDOR_ID_REALTEK) {
             pci_config_writel(pci->bdf, PCI_BASE_ADDRESS_0
                               , QMTECH_NIC_BASE | PCI_BASE_ADDRESS_SPACE_IO);

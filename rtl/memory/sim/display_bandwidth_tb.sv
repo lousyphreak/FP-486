@@ -82,6 +82,7 @@ module display_bandwidth_tb;
         .reply(display_ack), .reply_data('0), .urgent,
         .font_write(1'b0), .font_address('0), .font_select('0), .font_data('0),
         .crt_write(1'b0), .crt_address('0), .crt_data('0),
+        .taken(), .read_voodoo(), .gamma_write(1'b0), .gamma_address('0), .gamma_data('0),
         .pixel_clk, .pixel_reset(restart), .cx, .cy, .rgb(), .frame(), .palette_index(), .palette_color('0)
     );
     display_port port (

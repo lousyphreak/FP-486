@@ -21,10 +21,17 @@
 // Port 528h is the board's, as in vga_display: bit 0 clear, the vertical
 // retrace is HDMI's 60 Hz in every mode; set, modes faster than that keep
 // their own rate (70 Hz in VGA's text and 320x200 modes). A reset clears it.
+//
+// With WITH_VOODOO, the HDMI output shows the Voodoo's picture while voodoo_on
+// is set, as if its cable went through that card. The ViRGE goes on as usual,
+// but nobody sees its picture. The switch and the size count from the next
+// frame. A new voodoo_base (a multiple of 2 KiB) counts at once, from the next
+// row on: outside voodoo_vblank, the picture tears there as on the card.
 module video_virge #(
     parameter int WB_HZ = 100_000_000,
     parameter logic [27:22] VRAM_BASE = 6'h3e,
-    parameter int S3D_FIFO = 4096
+    parameter int S3D_FIFO = 4096,
+    parameter bit WITH_VOODOO = 0
 ) (
     input  wire clk, clock_ready, cpu_reset,
     output wire [7:0] crtc_start_high,
@@ -75,7 +82,14 @@ module video_virge #(
     input  wire [12:0] cx,
     input  wire [11:0] cy,
     output wire [23:0] rgb,
-    output wire underrun
+    output wire underrun,
+    input  wire voodoo_on,
+    input  wire [27:4] voodoo_base,
+    input  wire [10:0] voodoo_width, voodoo_height,
+    input  wire gamma_write,
+    input  wire [5:0] gamma_address,
+    input  wire [23:0] gamma_data,
+    output wire voodoo_vblank           // No row is read until it ends
 );
     import virge_pkg::*;
 
@@ -152,14 +166,17 @@ module video_virge #(
 
     // ================================================================= core
     virge_pkg::line_t display_line;
-    wire display_request, display_ready;
+    wire display_request, display_ready, display_voodoo;
+    // Both bases are multiples of 2 KiB, 128 lines of 16 bytes.
+    wire [27:11] display_base = WITH_VOODOO && display_voodoo ? voodoo_base[27:11] : {VRAM_BASE, 11'b0};
+    wire [27:11] display_row = display_base + 17'(display_line[17:7]);
     wire [4:0] display_count;
     display_port display_reads (
         .clk, .reset(!clock_ready), .request(display_request), .request_ready(display_ready),
-        .request_address({VRAM_BASE, display_line}), .request_count(display_count),
+        .request_address({display_row, display_line[6:0]}), .request_count(display_count),
         .cyc(display_cyc), .stb(display_stb), .addr(display_addr), .stall(display_stall), .ack(display_ack)
     );
-    virge #(.CLK_HZ(WB_HZ), .S3D_FIFO(S3D_FIFO), .VRAM_PAGE(VRAM_BASE)) core (
+    virge #(.CLK_HZ(WB_HZ), .S3D_FIFO(S3D_FIFO), .VRAM_PAGE(VRAM_BASE), .WITH_VOODOO(WITH_VOODOO)) core (
         .clk, .reset(cpu_reset),
         .host_valid(state == ISSUE), .host_ready, .host_space(space), .host_we(we), .host_addr(addr),
         .host_sel(sel), .host_wdata(wdata), .host_rvalid, .host_rdata, .host_hit(),
@@ -168,7 +185,8 @@ module video_virge #(
         .mem_wdata(ddr_wdata), .mem_stall(ddr_stall), .mem_ack(ddr_ack), .mem_rdata(ddr_rdata),
         .ring_base, .ring_large(ring_64k), .ring_sync, .ring_synced, .ring_fault, .crtc_start_high, .irq, .config_out(),
         .display_request, .display_ready, .display_line, .display_count, .display_reply(display_ack),
-        .display_data(display_rdata), .display_urgent, .display_restart, .video_mode,
+        .display_data(display_rdata), .display_urgent, .display_voodoo, .voodoo_on, .voodoo_width, .voodoo_height,
+        .gamma_write, .gamma_address, .gamma_data, .voodoo_vblank, .display_restart, .video_mode,
         .filter, .crt, .crt_write, .crt_address, .crt_data,
         .pixel_clk, .pixel_reset, .cx, .cy, .rgb, .underrun, .emulate_refresh
     );

@@ -7,7 +7,7 @@
 module display_pixels
     import display_pkg::*, view_pkg::*;
 #(
-    parameter bit WITH_HQ4X = 1, WITH_CRT = 1
+    parameter bit WITH_HQ4X = 1, WITH_CRT = 1, WITH_VOODOO = 0
 ) (
     input  wire hdmi_pkg::video_mode_t mode,
 
@@ -35,6 +35,9 @@ module display_pixels
     input  wire crt_write,
     input  wire [4:0] crt_address,
     input  wire [15:0] crt_data,
+    input  wire gamma_write,
+    input  wire [5:0] gamma_address,
+    input  wire [23:0] gamma_data,
 
     input  wire pixel_clk, pixel_reset,
     input  wire [12:0] cx,
@@ -338,7 +341,16 @@ module display_pixels
     wire [23:0] color13, color15;
     display_delay #(.WIDTH(14)) text_delay (.clk(pixel_clk), .in(color10[13:0]), .out(text11));
     display_delay #(.WIDTH(24), .CYCLES(3)) color_delay (.clk(pixel_clk), .in(color10), .out(color13));
-    display_delay #(.WIDTH(24), .CYCLES(2)) direct_delay (.clk(pixel_clk), .in(color13), .out(color15));
+    if (WITH_VOODOO) begin : with_gamma         // Takes as long as the palette
+        wire [23:0] color14;
+        display_delay #(.WIDTH(24)) direct_delay (.clk(pixel_clk), .in(color13), .out(color14));
+        voodoo_gamma gamma (
+            .write_clk(clk), .write(gamma_write), .write_address(gamma_address), .write_data(gamma_data),
+            .clk(pixel_clk), .enabled(active.voodoo), .rgb_in(color10), .plain(color14), .rgb(color15)
+        );
+    end else begin : without_gamma
+        display_delay #(.WIDTH(24), .CYCLES(2)) direct_delay (.clk(pixel_clk), .in(color13), .out(color15));
+    end
     wire [3:0] dot11 = text11[11:8];
     wire [7:0] glyph11 = glyphs11[8*glyph_lane11 +: 8];
     logic ink12, cursor12;

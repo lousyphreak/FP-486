@@ -522,22 +522,89 @@ module qmtech_486 #(
     wire [31:12] ring_base;
     wire ring_64k, ring_sync, ring_synced, ring_fault, ring_mem_req, ring_mem_ack;
     wire [31:4] ring_mem_addr;
+    wire [2:0] cpu_cycles;
+    wire g3d_enable;
+    wire [31:16] g3d_bar0;
+    wire [31:25] g3d_bar1;
+    // The Voodoo (rtl/video/voodoo) draws with the G3D core, behind the same
+    // bus port. The ViRGE's display shows its picture.
+`ifdef VOODOO
+    localparam bit HAS_VOODOO = VIRGE;
+`else
+    localparam bit HAS_VOODOO = 1'b0;
+`endif
+    wire voodoo_enable;
+    wire [31:24] voodoo_bar;
+    wire [31:0] voodoo_init;
+    wire voodoo_display, voodoo_gamma_we, voodoo_vblank;
+    wire [27:4] voodoo_display_base;
+    wire [10:0] voodoo_display_width, voodoo_display_height;
+    wire [5:0] voodoo_gamma_addr;
+    wire [23:0] voodoo_gamma_data;
     if (VIRGE) begin : virge
-        video_virge #(.WB_HZ(WB_HZ), .VRAM_BASE(VESA_VRAM_BASE[27:22]), .S3D_FIFO(VIRGE_FIFO)) device (
+        // The ViRGE's side of the memory bus and of the DDR3 port. With the
+        // G3D core (rtl/video/g3d) both pass through g3d_device.
+        wire card_stb, card_stall, card_ack;
+        wire [31:0] card_rdata;
+        wire card_ddr_cyc, card_ddr_stb, card_ddr_we, card_ddr_stall, card_ddr_ack;
+        wire [27:4] card_ddr_addr;
+        wire [15:0] card_ddr_sel;
+        wire [127:0] card_ddr_wdata;
+`ifdef G3D
+        wire accel_claimed, accel_stall, accel_ack;
+        wire [31:0] accel_rdata;
+        // The bus has one access under way at most, but a posted write of the
+        // ViRGE may hold it: only one of the two answers at a time.
+        assign card_stb = device_stb && !accel_claimed;
+        assign device_stall = accel_claimed ? accel_stall || card_stall : card_stall || accel_stall;
+        assign vga_mem_ack = card_ack || accel_ack;
+        logic accel_replies;
+        always_ff @(posedge wb_clk) if (vga_mem_cyc && device_stb && !device_stall) accel_replies <= accel_claimed;
+        assign vga_mem_rdata = accel_replies ? accel_rdata : card_rdata;
+        wire counters_ask, counters_busy;
+        wire [6:0] counters_index;
+        wire [47:0] counters_value;
+        g3d_counters_jtag counters (
+            .clk(wb_clk), .ask(counters_ask), .busy(counters_busy), .index(counters_index), .value(counters_value)
+        );
+        g3d_device #(.VOODOO(HAS_VOODOO)) accel (
+            .clk(wb_clk), .reset(cpu_reset), .enable(g3d_enable), .bar0(g3d_bar0), .bar1(g3d_bar1),
+            .voodoo_enable, .voodoo_bar, .voodoo_init, .voodoo_display, .voodoo_display_base, .voodoo_display_width,
+            .voodoo_display_height, .voodoo_gamma_we, .voodoo_gamma_addr, .voodoo_gamma_data, .voodoo_vblank,
+            .cpu_cycle(cpu_cycles), .counters_ask, .counters_busy, .counters_index, .counters_value,
+            .cyc(vga_mem_cyc), .stb(device_stb && accel_claimed && !card_stall), .we(mem_we), .addr(mem_addr), .sel(mem_sel), .wdata(mem_wdata),
+            .claimed(accel_claimed), .stall(accel_stall), .ack(accel_ack), .rdata(accel_rdata),
+            .video_cyc(card_ddr_cyc), .video_stb(card_ddr_stb), .video_we(card_ddr_we), .video_addr(card_ddr_addr), .video_sel(card_ddr_sel),
+            .video_wdata(card_ddr_wdata), .video_stall(card_ddr_stall), .video_ack(card_ddr_ack),
+            .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr), .ddr_sel(video_sel), .ddr_wdata(video_wdata),
+            .ddr_stall(video_stall), .ddr_ack(video_ack), .ddr_rdata(video_rdata)
+        );
+`else
+        assign {card_stb, device_stall, vga_mem_ack, vga_mem_rdata} = {device_stb, card_stall, card_ack, card_rdata};
+        assign {video_cyc, video_stb, video_we, video_addr, video_sel, video_wdata} =
+               {card_ddr_cyc, card_ddr_stb, card_ddr_we, card_ddr_addr, card_ddr_sel, card_ddr_wdata};
+        assign {card_ddr_stall, card_ddr_ack} = {video_stall, video_ack};
+        assign {voodoo_display, voodoo_display_base, voodoo_display_width, voodoo_display_height} = '0;
+        assign {voodoo_gamma_we, voodoo_gamma_addr, voodoo_gamma_data} = '0;
+`endif
+        video_virge #(.WB_HZ(WB_HZ), .VRAM_BASE(VESA_VRAM_BASE[27:22]), .S3D_FIFO(VIRGE_FIFO), .WITH_VOODOO(HAS_VOODOO)) device (
             .clk(wb_clk), .clock_ready, .cpu_reset,
             .io_cyc(vga_io_cyc), .io_stb, .io_we, .io_addr, .io_sel, .io_wdata,
             .io_ack(vga_io_ack), .io_stall(vga_io_stall), .io_rdata(vga_io_rdata),
-            .crtc_start_high, .mem_cyc(vga_mem_cyc), .mem_stb(device_stb), .mem_we, .mem_lock, .mem_addr, .mem_sel, .mem_wdata,
-            .mem_stall(device_stall), .mem_ack(vga_mem_ack), .mem_rdata(vga_mem_rdata),
+            .crtc_start_high, .mem_cyc(vga_mem_cyc), .mem_stb(card_stb), .mem_we, .mem_lock, .mem_addr, .mem_sel, .mem_wdata,
+            .mem_stall(card_stall), .mem_ack(card_ack), .mem_rdata(card_rdata),
             .cfg_req(video_cfg_req), .cfg_we(video_cfg_we), .cfg_reg(video_cfg_reg), .cfg_sel(video_cfg_sel),
             .cfg_wdata(video_cfg_wdata), .cfg_ack(video_cfg_ack), .cfg_rdata(video_cfg_rdata), .irq(video_irq),
             .ring_base, .ring_64k, .ring_sync, .ring_synced, .ring_fault,
-            .ddr_cyc(video_cyc), .ddr_stb(video_stb), .ddr_we(video_we), .ddr_addr(video_addr),
-            .ddr_sel(video_sel), .ddr_wdata(video_wdata), .ddr_stall(video_stall),
-            .ddr_ack(video_ack), .ddr_rdata(video_rdata),
+            .ddr_cyc(card_ddr_cyc), .ddr_stb(card_ddr_stb), .ddr_we(card_ddr_we), .ddr_addr(card_ddr_addr),
+            .ddr_sel(card_ddr_sel), .ddr_wdata(card_ddr_wdata), .ddr_stall(card_ddr_stall),
+            .ddr_ack(card_ddr_ack), .ddr_rdata(video_rdata),
             .display_cyc, .display_stb, .display_urgent, .display_addr, .display_stall, .display_ack, .display_rdata,
             .pixel_clk, .pixel_reset, .display_restart, .video_mode, .filter, .crt, .crt_write, .crt_address, .crt_data,
-            .cx, .cy, .rgb, .underrun(vga_underrun)
+            .cx, .cy, .rgb, .underrun(vga_underrun),
+            .voodoo_on(voodoo_display), .voodoo_base(voodoo_display_base), .voodoo_width(voodoo_display_width),
+            .voodoo_height(voodoo_display_height), .gamma_write(voodoo_gamma_we), .gamma_address(voodoo_gamma_addr),
+            .gamma_data(voodoo_gamma_data), .voodoo_vblank
         );
         assign vga_frame_visible = 1'b1;
         ring_guard ring (
@@ -575,7 +642,8 @@ module qmtech_486 #(
         .read_wait_slot, .read_reply_held, .post_wait_slot,
         .ram_stalled(ram_cyc && mem_stb && ram_stall), .ram_we(mem_we),
         .perf_hit, .perf_fill, .perf_read_drain, .perf_write_drain,
-        .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_reply_we
+        .ddr_stb, .ddr_offer, .ddr_we, .ddr_stall, .ddr_ack, .ddr_full_write, .ddr_reply_we,
+        .cpu_cycles
     );
     sd_disk #(.WB_HZ(WB_HZ)) storage (
         .clk(wb_clk), .reset(cpu_reset), .power_reset(!clock_ready), .cyc(sd_cyc), .stb(io_stb), .we(io_we),
@@ -607,12 +675,18 @@ module qmtech_486 #(
     );
     // The PCI configuration space (i440FX + PIIX3) and the PIIX3 IDE
     // function's bus master at BMIBA.
-    pci_config #(.VIDEO(VIRGE)) chipset (
+`ifdef G3D
+    localparam bit HAS_G3D = VIRGE;
+`else
+    localparam bit HAS_G3D = 1'b0;
+`endif
+    pci_config #(.VIDEO(VIRGE), .G3D(HAS_G3D), .VOODOO(HAS_VOODOO)) chipset (
         .clk(wb_clk), .reset(cpu_reset), .cyc(pci_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[2]),
         .sel(io_sel), .wdata(io_wdata), .ack(pci_ack), .rdata(pci_rdata),
         .bmiba, .bm_io_enable, .bm_master_enable, .nic_base, .nic_io_enable, .nic_irq_route,
         .video_cfg_req, .video_cfg_we, .video_cfg_reg, .video_cfg_sel, .video_cfg_wdata,
-        .video_cfg_ack, .video_cfg_rdata, .video_irq_route
+        .video_cfg_ack, .video_cfg_rdata, .video_irq_route, .g3d_enable, .g3d_bar0, .g3d_bar1,
+        .voodoo_enable, .voodoo_bar, .voodoo_init
     );
     ide_busmaster ide_dma (
         .clk(wb_clk), .reset(cpu_reset), .cyc(bm_cyc), .stb(io_stb), .we(io_we), .addr(io_addr[3:2]),

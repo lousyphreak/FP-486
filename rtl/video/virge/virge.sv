@@ -38,7 +38,9 @@ module virge #(
     // Entries of the S3d FIFO, a power of two from 16.
     parameter int S3D_FIFO = 4096,
     // The 4 MiB of the memory port that are video memory.
-    parameter logic [27:22] VRAM_PAGE = 6'h3e
+    parameter logic [27:22] VRAM_PAGE = 6'h3e,
+    // The display can show the Voodoo's picture instead.
+    parameter bit WITH_VOODOO = 0
 ) (
     input  wire clk, reset,
     // Host.
@@ -81,6 +83,14 @@ module virge #(
     input  wire display_reply,
     input  wire [127:0] display_data,
     output wire display_urgent,
+    // The Voodoo's picture, see video_virge.sv
+    output wire display_voodoo,            // display_line is an offset in the Voodoo's picture
+    input  wire voodoo_on,
+    input  wire [10:0] voodoo_width, voodoo_height,
+    input  wire gamma_write,
+    input  wire [5:0] gamma_address,
+    input  wire [23:0] gamma_data,
+    output wire voodoo_vblank,
     // The video mode only changes during display_restart. See display.sv.
     input  wire display_restart,
     input  hdmi_pkg::video_mode_t video_mode,
@@ -521,7 +531,7 @@ module virge #(
 
     // ================================================================ display
     // The streams timeout does not matter: the picture does not go through the MIU.
-    virge_display scanout (
+    virge_display #(.WITH_VOODOO(WITH_VOODOO)) scanout (
         .clk, .vga(vga_state), .cfg,
         .primary_control(streams[5'h00]), .primary_fb0(streams[5'h10]), .primary_fb1(streams[5'h11]),
         .primary_stride(streams[5'h12]), .buffer_control(streams[5'h13]), .primary_size(streams[5'h1D]),
@@ -533,7 +543,8 @@ module virge #(
         .request_count(display_count), .reply(display_reply), .reply_data(display_data), .urgent(display_urgent),
         .mode(video_mode), .restart(display_restart), .filter, .crt, .crt_write, .crt_address, .crt_data,
         .vblank(hdmi_vblank), .pixel_clk, .pixel_reset, .cx, .cy, .pixel_index(dac_index), .pixel_color(dac_color), .rgb, .underrun,
-        .double_clock
+        .double_clock, .read_voodoo(display_voodoo), .voodoo_on, .voodoo_width, .voodoo_height,
+        .gamma_write, .gamma_address, .gamma_data, .voodoo_vblank
     );
 
     virge_miu #(.OUTSTANDING(OUTSTANDING), .VRAM_PAGE(VRAM_PAGE)) miu (

@@ -133,7 +133,8 @@ module vga_display_tb;
         .request(), .request_ready(1'b0), .request_address(), .request_count(), .reply(1'b0), .reply_data('0), .urgent(),
         .pixel_clk(1'b0), .pixel_reset(1'b1), .cx('0), .cy('0), .pixel_index(), .pixel_color('0), .rgb(), .underrun(),
         .double_clock(), .mode(video_mode), .restart(1'b1), .filter, .crt, .crt_write(1'b0), .crt_address('0),
-        .crt_data('0), .vblank()
+        .crt_data('0), .vblank(), .read_voodoo(), .voodoo_on(1'b0), .voodoo_width('0), .voodoo_height('0),
+        .gamma_write(1'b0), .gamma_address('0), .gamma_data('0), .voodoo_vblank()
     );
     task automatic random_registers;
         dut.registers.subsystem_enable = 1'b1;

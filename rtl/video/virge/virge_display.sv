@@ -1,6 +1,8 @@
 // The ViRGE's display: turns its registers into the settings of display/display.sv, which reads the
 // picture through its own port, not the MIU, and scales it to the video mode of the HDMI output.
-module virge_display (
+module virge_display #(
+    parameter bit WITH_VOODOO = 0
+) (
     input  wire clk,
     input  virge_pkg::vga_state_t vga,
     input  virge_pkg::ext_config_t cfg,
@@ -26,6 +28,7 @@ module virge_display (
     input  wire reply,
     input  wire [127:0] reply_data,
     output wire urgent,
+    output wire read_voodoo,               // The address is one in the Voodoo's picture
 
     input  wire pixel_clk, pixel_reset,
     input  wire [12:0] cx,
@@ -42,7 +45,15 @@ module virge_display (
     input  wire crt, crt_write,                     // See crt_pkg.sv
     input  wire [4:0] crt_address,
     input  wire [15:0] crt_data,
-    output wire vblank
+    output wire vblank,
+
+    // The Voodoo's picture in place of the ViRGE's (WITH_VOODOO), see video_virge.sv
+    input  wire voodoo_on,
+    input  wire [10:0] voodoo_width, voodoo_height,
+    input  wire gamma_write,
+    input  wire [5:0] gamma_address,
+    input  wire [23:0] gamma_data,
+    output logic voodoo_vblank
 );
     import display_pkg::*;
 
@@ -147,21 +158,52 @@ module virge_display (
             foreground: cfg.hwc.fg, background: cfg.hwc.bg
         };
     end
-    always_ff @(posedge clk) settings <= next;
-    assign double_clock = settings.format == RGB555 || settings.format == RGB565;
+    // Settings are taken as a whole once per frame, so either card's picture is complete.
+    // Rows of the Voodoo have 2 KiB, and their addresses count from its buffer.
+    settings_t voodoo;
+    always_comb begin
+        voodoo = '0;
+        voodoo.enabled = voodoo_width != 0 && voodoo_height != 0;
+        voodoo.voodoo = 1'b1;
+        voodoo.format = RGB565;
+        voodoo.filter = filter;
+        voodoo.crt = crt;
+        voodoo.width = {1'b0, voodoo_width};
+        voodoo.height = voodoo_height;
+        voodoo.pitch = 16'd2048;
+        voodoo.split_line = '1;
+        voodoo.pointer = next.pointer;      // Taken before the rest, so it may already be for the ViRGE's picture
+    end
+    logic double_clock_q;
+    assign double_clock = double_clock_q;
+    always_ff @(posedge clk) begin
+        settings <= WITH_VOODOO && voodoo_on ? voodoo : next;
+        double_clock_q <= format == RGB555 || format == RGB565;
+    end
+
+    // From the last line to the taking of the settings: no row is read. The
+    // translator changes buffers in it.
+    wire taken;
+    logic last_vblank;
+    always_ff @(posedge clk) begin
+        last_vblank <= vblank;
+        if (vblank && !last_vblank) voodoo_vblank <= 1'b1;
+        else if (taken) voodoo_vblank <= 1'b0;
+        if (restart) voodoo_vblank <= 1'b0;
+    end
 
     wire unused_address;                    // The ViRGE has only 4 MiB
     wire [23:0] core_rgb;
     always_ff @(posedge pixel_clk) rgb <= core_rgb;
 
-    display core (
+    display #(.WITH_VOODOO(WITH_VOODOO)) core (
         .clk, .restart, .mode, .settings, .view(), .vblank, .underrun,
         .request, .request_ready, .request_address({unused_address, request_address}), .request_count,
-        .reply, .reply_data, .urgent,
+        .reply, .reply_data, .urgent, .taken, .read_voodoo,
         .font_write(font_write && font_line[17:14] == 0), .font_address(font_line[13:0]),
         .font_select({font_sel[14], font_sel[10], font_sel[6], font_sel[2]}),
         .font_data({font_data[112 +: 8], font_data[80 +: 8], font_data[48 +: 8], font_data[16 +: 8]}),
-        .crt_write, .crt_address, .crt_data,
+        .crt_write, .crt_address, .crt_data, .gamma_write, .gamma_address, .gamma_data,
         .pixel_clk, .pixel_reset, .cx, .cy, .rgb(core_rgb), .frame(),
         .palette_index(pixel_index), .palette_color(pixel_color)
     );

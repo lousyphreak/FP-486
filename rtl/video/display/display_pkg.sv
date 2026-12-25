@@ -24,6 +24,7 @@ package display_pkg;
 
     typedef struct packed {
         logic enabled;                  // Black if not
+        logic voodoo;                   // The picture is the Voodoo's: in its own memory, with its gamma table, and without the pointer
         format_t format;
         filter_t filter;
         logic crt;                      // Look of a tube monitor, with any filter
